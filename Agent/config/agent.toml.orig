@@ -1,0 +1,92 @@
+[paths]
+# Relative paths are resolved from the Agent directory. The action library is
+# always opened read-only; the Agent never creates files below this path.
+action_library = "../动作集"
+runtime = "runtime"
+
+[camera]
+enabled = true
+backend = "opencv"
+device = "auto"
+width = 640
+height = 360
+capture_fps = 15.0
+analysis_fps = 10.0
+rotation_degrees = 0
+yolo_image_size = 640
+yolo_model = "models/legacy_vision/yolov8n.pt"
+face_landmarker_model = "models/legacy_vision/face_landmarker.task"
+pose_landmarker_model = "models/legacy_vision/pose_landmarker_lite.task"
+share_annotated_frames = true
+jpeg_quality = 78
+reconnect_min_seconds = 0.5
+reconnect_max_seconds = 8.0
+
+[audio_input]
+enabled = true
+backend = "arecord"
+device = "default"
+sample_rate = 16000
+chunk_ms = 20
+publish_fps = 10.0
+calibration_seconds = 1.0
+clipping_ratio_limit = 0.05
+asr_enabled = true
+asr_model = "models/SenseVoiceSmall"
+intent_model = "models/bge-small-zh-v1.5"
+asr_device = "cpu"
+asr_threads = 4
+vad_threads = 1
+asr_language = "auto"
+asr_min_audio_seconds = 0.35
+asr_max_audio_seconds = 10.0
+asr_pre_roll_ms = 200
+asr_result_ttl_seconds = 5.0
+reconnect_min_seconds = 0.5
+reconnect_max_seconds = 8.0
+
+[physical_input]
+enabled = false
+backend = "disabled"
+device = "auto"
+publish_fps = 2.0
+
+[coordinator]
+publish_fps = 10.0
+camera_ttl_seconds = 1.0
+audio_ttl_seconds = 1.0
+physical_ttl_seconds = 2.0
+snapshot_heartbeat_seconds = 1.0
+
+[decision]
+update_fps = 10.0
+input_ttl_seconds = 1.5
+candidate_hold_seconds = 0.6
+weak_interaction_hold_seconds = 0.5
+state_time_constant_seconds = 0.8
+
+[output]
+# Actual ROS 2 output is safety-gated. Use --enable-hardware after checking
+# mechanical clearance, zero positions, CAN, serial devices and emergency stop.
+enabled = false
+update_fps = 100.0
+ear_publish_fps = 10.0
+display_publish_fps = 1.0
+ear_filter_seconds = 0.10
+ear_transition_seconds = 0.08
+motion_blend_seconds = 0.35
+stale_decision_seconds = 2.0
+body_topic = "/body_control/target"
+ear_topic = "/ear_servo/target"
+display_topic = "/esp32/display_command"
+speaker_topic = "/esp32/speaker_command"
+
+[api]
+enabled = true
+host = "127.0.0.1"
+port = 8878
+
+[supervisor]
+restart_min_seconds = 0.5
+restart_max_seconds = 8.0
+shutdown_timeout_seconds = 3.0

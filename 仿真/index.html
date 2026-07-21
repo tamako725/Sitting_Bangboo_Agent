@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#091015" />
+    <title>Bangboo 实际输出仿真</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">ROS 2 OUTPUT MONITOR</p>
+        <h1>Bangboo 实际输出仿真</h1>
+      </div>
+      <div class="top-actions">
+        <span id="connection-status" class="status-pill waiting">等待输出</span>
+        <button id="end-simulation" class="danger" type="button">结束仿真</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="model-panel" aria-label="七电机三维模型">
+        <div id="viewport"></div>
+        <div class="model-caption">
+          <span id="model-status">正在加载模型…</span>
+          <span id="active-motion">动作：—</span>
+        </div>
+        <div class="joint-strip" id="joint-strip"></div>
+      </section>
+
+      <aside class="dashboard">
+        <section id="panel-b" class="card vision-card collapsible-card" data-panel="b">
+          <div class="card-heading">
+            <div><span class="line-tag">B 线</span><h2>实际视频识别</h2></div>
+            <div class="card-tools">
+              <span id="vision-status" class="mini-status waiting">等待标注帧</span>
+              <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-b-body" title="缩小 B 线窗口">−</button>
+            </div>
+          </div>
+          <div id="panel-b-body" class="card-body">
+            <div class="vision-frame">
+              <img id="vision-image" alt="Agent B 线实时识别效果图" />
+              <div id="vision-placeholder">启动 Agent 后显示同一摄像头的识别效果图</div>
+            </div>
+            <div class="metrics compact-grid">
+              <div><span>人员</span><strong id="vision-person">—</strong></div>
+              <div><span>主用户</span><strong id="vision-primary">—</strong></div>
+              <div><span>眼神接触</span><strong id="vision-eye">—</strong></div>
+              <div><span>手势</span><strong id="vision-gesture">—</strong></div>
+              <div><span>距离</span><strong id="vision-distance">—</strong></div>
+              <div><span>置信度</span><strong id="vision-confidence">—</strong></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-c" class="card speech-card collapsible-card" data-panel="c">
+          <div class="card-heading">
+            <div><span class="line-tag audio">C 线</span><h2>语音识别信息</h2></div>
+            <div class="card-tools">
+              <span id="speech-status" class="mini-status waiting">等待输入</span>
+              <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-c-body" title="缩小 C 线窗口">−</button>
+            </div>
+          </div>
+          <div id="panel-c-body" class="card-body">
+            <div class="transcript" id="asr-text">尚未识别到语音</div>
+            <div class="metrics compact-grid">
+              <div><span>语音情绪</span><strong id="speech-emotion">—</strong></div>
+              <div><span>关键词</span><strong id="speech-keyword">—</strong></div>
+              <div><span>语义意图</span><strong id="speech-intent">—</strong></div>
+              <div><span>意图置信度</span><strong id="intent-confidence">—</strong></div>
+              <div><span>RMS</span><strong id="speech-rms">—</strong></div>
+              <div><span>面向机器人</span><strong id="speech-directed">—</strong></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-decision" class="card decision-card collapsible-card" data-panel="decision">
+          <div class="card-heading">
+            <div><span class="line-tag decision">DECISION</span><h2>当前决策</h2></div>
+            <div class="card-tools">
+              <span id="decision-fresh" class="mini-status waiting">等待决策</span>
+              <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-decision-body" title="缩小 DECISION 窗口">−</button>
+            </div>
+          </div>
+          <div id="panel-decision-body" class="card-body">
+            <div class="decision-evidence-panel">
+              <div class="decision-visual-top"><span>实时判定证据</span><strong id="decision-input-sequence">SEQ —</strong></div>
+              <div class="decision-evidence-row">
+                <span id="evidence-person">B 人员 —</span>
+                <span id="evidence-eye">B 对视 —</span>
+                <span id="evidence-speech">C 语音 —</span>
+                <span id="evidence-intent">C 意图 —</span>
+              </div>
+              <div class="decision-audio-evidence">
+                <span class="audio-pulse" id="decision-audio-pulse"></span>
+                <div><small>C 线共享文本</small><strong id="decision-transcript">尚无语音证据</strong></div>
+                <div class="level-track" aria-label="C 线实时声音电平"><i id="decision-audio-level"></i></div>
+              </div>
+              <div class="decision-result-overlay"><span>规则判定</span><strong id="decision-overlay-result">— · 未产生决策</strong></div>
+            </div>
+            <div class="decision-flow" aria-label="决策判定链">
+              <div><span>B 视觉</span><strong id="decision-flow-b">等待</strong></div><b>→</b>
+              <div><span>C 语音</span><strong id="decision-flow-c">等待</strong></div><b>→</b>
+              <div><span>规则通道</span><strong id="decision-flow-rule">—</strong></div><b>→</b>
+              <div><span>动作输出</span><strong id="decision-flow-output">—</strong></div>
+            </div>
+            <div class="decision-main"><strong id="decision-code">—</strong><span id="decision-name">未产生决策</span></div>
+            <div class="eui-row">
+              <div><span>E</span><strong id="decision-e">—</strong></div>
+              <div><span>U</span><strong id="decision-u">—</strong></div>
+              <div><span>I</span><strong id="decision-i">—</strong></div>
+            </div>
+            <p id="decision-detail" class="detail-line">通道 — · 事件 —</p>
+          </div>
+        </section>
+
+        <section id="panel-output" class="card output-card collapsible-card" data-panel="output">
+          <div class="card-heading">
+            <div><span class="line-tag output">OUTPUT</span><h2>实际输出通道</h2></div>
+            <div class="card-tools">
+              <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-output-body" title="缩小 OUTPUT 窗口">−</button>
+            </div>
+          </div>
+          <div id="panel-output-body" class="card-body">
+            <div id="channel-list" class="channel-list"></div>
+            <div class="media-row">
+              <div class="expression-preview"><img id="expression-image" alt="当前动态表情" /><span id="expression-name">无表情输出</span></div>
+              <div class="audio-output">
+                <span>声音</span><strong id="audio-name">无音频输出</strong>
+                <small id="audio-mode">主机实际播放</small>
+                <button id="browser-audio-toggle" type="button">网页声音：关</button>
+                <audio id="browser-audio"></audio>
+              </div>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <div id="stopped-overlay" class="stopped-overlay" hidden>
+      <div><p class="eyebrow">SIMULATION ENDED</p><h2>仿真已结束</h2><p>Agent 未被停止，可安全关闭此页面。</p></div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

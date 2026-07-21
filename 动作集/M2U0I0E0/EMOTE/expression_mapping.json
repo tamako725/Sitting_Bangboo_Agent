@@ -1,0 +1,141 @@
+{
+  "schema_version": 2,
+  "authority": "../index.json",
+  "action_code": "M2U0I0E0",
+  "action_directory": "M2-U0-I0-E0 低强度接收",
+  "status": "bvh_frame_bound",
+  "display": {
+    "source_frame_fps": 4,
+    "atomic_frame_fps": 2,
+    "bvh_expression_fps": 2,
+    "fallback_sequence": "open_ring"
+  },
+  "phases": {
+    "single": [
+      {
+        "local_bvh_frames": [
+          0,
+          null
+        ],
+        "source_sequence": "open_ring",
+        "source_frames": [
+          "normal_00",
+          "normal_01",
+          "normal_02",
+          "normal_03",
+          "normal_04",
+          "normal_05",
+          "normal_06",
+          "normal_07",
+          "normal_08",
+          "normal_09",
+          "normal_10",
+          "normal_11",
+          "normal_12",
+          "normal_13",
+          "normal_14",
+          "normal_15"
+        ],
+        "playback": "loop"
+      }
+    ]
+  },
+  "source_frames": [
+    {
+      "category": "normal",
+      "frame": 0,
+      "key": "normal_00",
+      "file": "source_frames/normal_00.png"
+    },
+    {
+      "category": "normal",
+      "frame": 1,
+      "key": "normal_01",
+      "file": "source_frames/normal_01.png"
+    },
+    {
+      "category": "normal",
+      "frame": 2,
+      "key": "normal_02",
+      "file": "source_frames/normal_02.png"
+    },
+    {
+      "category": "normal",
+      "frame": 3,
+      "key": "normal_03",
+      "file": "source_frames/normal_03.png"
+    },
+    {
+      "category": "normal",
+      "frame": 4,
+      "key": "normal_04",
+      "file": "source_frames/normal_04.png"
+    },
+    {
+      "category": "normal",
+      "frame": 5,
+      "key": "normal_05",
+      "file": "source_frames/normal_05.png"
+    },
+    {
+      "category": "normal",
+      "frame": 6,
+      "key": "normal_06",
+      "file": "source_frames/normal_06.png"
+    },
+    {
+      "category": "normal",
+      "frame": 7,
+      "key": "normal_07",
+      "file": "source_frames/normal_07.png"
+    },
+    {
+      "category": "normal",
+      "frame": 8,
+      "key": "normal_08",
+      "file": "source_frames/normal_08.png"
+    },
+    {
+      "category": "normal",
+      "frame": 9,
+      "key": "normal_09",
+      "file": "source_frames/normal_09.png"
+    },
+    {
+      "category": "normal",
+      "frame": 10,
+      "key": "normal_10",
+      "file": "source_frames/normal_10.png"
+    },
+    {
+      "category": "normal",
+      "frame": 11,
+      "key": "normal_11",
+      "file": "source_frames/normal_11.png"
+    },
+    {
+      "category": "normal",
+      "frame": 12,
+      "key": "normal_12",
+      "file": "source_frames/normal_12.png"
+    },
+    {
+      "category": "normal",
+      "frame": 13,
+      "key": "normal_13",
+      "file": "source_frames/normal_13.png"
+    },
+    {
+      "category": "normal",
+      "frame": 14,
+      "key": "normal_14",
+      "file": "source_frames/normal_14.png"
+    },
+    {
+      "category": "normal",
+      "frame": 15,
+      "key": "normal_15",
+      "file": "source_frames/normal_15.png"
+    }
+  ]
+}

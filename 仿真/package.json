@@ -1,0 +1,19 @@
+{
+  "name": "bangboo-ros2-output-simulator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone web simulator consuming Bangboo physical ROS 2 output topics",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "verify": "node scripts/verify.mjs && python3 -m unittest discover -s tests -v"
+  },
+  "dependencies": {
+    "three": "0.163.0",
+    "urdf-loader": "0.12.6"
+  },
+  "devDependencies": {
+    "vite": "8.1.5"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "bangboo-sitting-motion-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "用于审阅邦布坐姿 BVH 动作的独立网页播放器",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "verify": "node scripts/verify.mjs"
+  },
+  "dependencies": {
+    "three": "0.163.0",
+    "urdf-loader": "0.12.6"
+  },
+  "devDependencies": {
+    "vite": "8.1.5"
+  }
+}

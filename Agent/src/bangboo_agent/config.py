@@ -1,0 +1,46 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+import tomllib
+
+
+DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "agent.toml"
+
+
+def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
+    config_path = Path(path).expanduser().resolve()
+    with config_path.open("rb") as stream:
+        config = tomllib.load(stream)
+    root = config_path.parent.parent
+    for name in ("action_library", "runtime"):
+        value = Path(config["paths"][name]).expanduser()
+        config["paths"][name] = str((root / value).resolve() if not value.is_absolute() else value.resolve())
+    model_fields = {
+        "camera": ("yolo_model", "face_landmarker_model", "pose_landmarker_model"),
+        "audio_input": ("asr_model", "intent_model"),
+    }
+    for section, names in model_fields.items():
+        for name in names:
+            model = Path(config[section][name]).expanduser()
+            config[section][name] = str(
+                (root / model).resolve() if not model.is_absolute() else model.resolve()
+            )
+    config["config_path"] = str(config_path)
+    config["agent_root"] = str(root)
+    return config
+
+
+def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
+                           no_camera: bool = False, no_audio: bool = False,
+                           no_api: bool = False) -> dict:
+    result = deepcopy(config)
+    if enable_hardware:
+        result["output"]["enabled"] = True
+    if no_camera:
+        result["camera"]["enabled"] = False
+    if no_audio:
+        result["audio_input"]["enabled"] = False
+    if no_api:
+        result["api"]["enabled"] = False
+    return result

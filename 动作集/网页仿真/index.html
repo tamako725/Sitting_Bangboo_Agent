@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="description" content="邦布坐姿动作集的独立网页播放器" />
+  <title>邦布坐姿动作播放器</title>
+</head>
+<body>
+  <main id="viewport" aria-label="邦布三维模型"></main>
+
+  <nav class="view-tools card" aria-label="视图控制">
+    <button id="toggle-model" class="is-on" type="button">模型</button>
+    <button id="toggle-grid" class="is-on" type="button">网格</button>
+    <button id="toggle-axes" type="button">坐标轴</button>
+    <button id="reset-camera" type="button">复位视角</button>
+  </nav>
+
+  <aside class="player card" aria-label="动作播放控制">
+    <header>
+      <p class="eyebrow">MOTION LIBRARY</p>
+      <h1>邦布坐姿动作播放器</h1>
+      <p id="library-summary" class="muted">正在读取动作集…</p>
+    </header>
+
+    <label class="field">
+      <span>动作标签</span>
+      <select id="action-select" disabled></select>
+    </label>
+
+    <label class="field">
+      <span>播放范围</span>
+      <select id="segment-select" disabled></select>
+    </label>
+
+    <section class="now-playing" aria-live="polite">
+      <span class="caption">当前片段</span>
+      <strong id="clip-name">—</strong>
+      <span id="frame-detail" class="muted">—</span>
+      <span id="emote-detail" class="muted">表情：—</span>
+    </section>
+
+    <label class="progress-field">
+      <span class="sr-only">播放进度</span>
+      <input id="progress" type="range" min="0" max="1000" value="0" disabled />
+      <span class="time-row"><span id="current-time">00:00.0</span><span id="total-time">00:00.0</span></span>
+    </label>
+
+    <div class="transport">
+      <button id="restart" type="button" disabled>重新开始</button>
+      <button id="play-toggle" class="primary" type="button" disabled>暂停</button>
+    </div>
+
+    <div class="options">
+      <label>
+        <span>速度</span>
+        <select id="speed-select">
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1.0×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2.0×</option>
+        </select>
+      </label>
+      <label class="check-field">
+        <input id="loop" type="checkbox" checked />
+        <span>循环播放</span>
+      </label>
+    </div>
+
+    <p id="status" class="status">正在初始化…</p>
+  </aside>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

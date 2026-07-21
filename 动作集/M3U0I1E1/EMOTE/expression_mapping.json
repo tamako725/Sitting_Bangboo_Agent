@@ -1,0 +1,271 @@
+{
+  "schema_version": 2,
+  "authority": "../index.json",
+  "action_code": "M3U0I1E1",
+  "action_directory": "M3-U0-I1-E1 享受互动（被抚摸）",
+  "status": "bvh_frame_bound",
+  "display": {
+    "source_frame_fps": 4,
+    "atomic_frame_fps": 2,
+    "bvh_expression_fps": 2,
+    "fallback_sequence": "open_ring"
+  },
+  "phases": {
+    "entry": [
+      {
+        "local_bvh_frames": [
+          0,
+          9
+        ],
+        "source_sequence": "open_ring",
+        "source_frames": [
+          "normal_00",
+          "normal_01",
+          "normal_02",
+          "normal_03",
+          "normal_04",
+          "normal_05",
+          "normal_06",
+          "normal_07",
+          "normal_08",
+          "normal_09",
+          "normal_10",
+          "normal_11",
+          "normal_12",
+          "normal_13",
+          "normal_14",
+          "normal_15"
+        ],
+        "playback": "loop"
+      },
+      {
+        "local_bvh_frames": [
+          10,
+          null
+        ],
+        "source_sequence": "upper_arc",
+        "source_frames": [
+          "happy_03",
+          "happy_04",
+          "happy_05",
+          "happy_06",
+          "happy_07",
+          "happy_08",
+          "happy_09",
+          "happy_10",
+          "happy_11",
+          "happy_12"
+        ],
+        "playback": "loop"
+      }
+    ],
+    "loop": [
+      {
+        "local_bvh_frames": [
+          0,
+          null
+        ],
+        "source_sequence": "upper_arc",
+        "source_frames": [
+          "happy_03",
+          "happy_04",
+          "happy_05",
+          "happy_06",
+          "happy_07",
+          "happy_08",
+          "happy_09",
+          "happy_10",
+          "happy_11",
+          "happy_12"
+        ],
+        "playback": "loop"
+      }
+    ],
+    "exit": [
+      {
+        "local_bvh_frames": [
+          0,
+          null
+        ],
+        "source_sequence": "open_ring",
+        "source_frames": [
+          "normal_00",
+          "normal_01",
+          "normal_02",
+          "normal_03",
+          "normal_04",
+          "normal_05",
+          "normal_06",
+          "normal_07",
+          "normal_08",
+          "normal_09",
+          "normal_10",
+          "normal_11",
+          "normal_12",
+          "normal_13",
+          "normal_14",
+          "normal_15"
+        ],
+        "playback": "loop"
+      }
+    ]
+  },
+  "source_frames": [
+    {
+      "category": "happy",
+      "frame": 3,
+      "key": "happy_03",
+      "file": "source_frames/happy_03.png"
+    },
+    {
+      "category": "happy",
+      "frame": 4,
+      "key": "happy_04",
+      "file": "source_frames/happy_04.png"
+    },
+    {
+      "category": "happy",
+      "frame": 5,
+      "key": "happy_05",
+      "file": "source_frames/happy_05.png"
+    },
+    {
+      "category": "happy",
+      "frame": 6,
+      "key": "happy_06",
+      "file": "source_frames/happy_06.png"
+    },
+    {
+      "category": "happy",
+      "frame": 7,
+      "key": "happy_07",
+      "file": "source_frames/happy_07.png"
+    },
+    {
+      "category": "happy",
+      "frame": 8,
+      "key": "happy_08",
+      "file": "source_frames/happy_08.png"
+    },
+    {
+      "category": "happy",
+      "frame": 9,
+      "key": "happy_09",
+      "file": "source_frames/happy_09.png"
+    },
+    {
+      "category": "happy",
+      "frame": 10,
+      "key": "happy_10",
+      "file": "source_frames/happy_10.png"
+    },
+    {
+      "category": "happy",
+      "frame": 11,
+      "key": "happy_11",
+      "file": "source_frames/happy_11.png"
+    },
+    {
+      "category": "happy",
+      "frame": 12,
+      "key": "happy_12",
+      "file": "source_frames/happy_12.png"
+    },
+    {
+      "category": "normal",
+      "frame": 0,
+      "key": "normal_00",
+      "file": "source_frames/normal_00.png"
+    },
+    {
+      "category": "normal",
+      "frame": 1,
+      "key": "normal_01",
+      "file": "source_frames/normal_01.png"
+    },
+    {
+      "category": "normal",
+      "frame": 2,
+      "key": "normal_02",
+      "file": "source_frames/normal_02.png"
+    },
+    {
+      "category": "normal",
+      "frame": 3,
+      "key": "normal_03",
+      "file": "source_frames/normal_03.png"
+    },
+    {
+      "category": "normal",
+      "frame": 4,
+      "key": "normal_04",
+      "file": "source_frames/normal_04.png"
+    },
+    {
+      "category": "normal",
+      "frame": 5,
+      "key": "normal_05",
+      "file": "source_frames/normal_05.png"
+    },
+    {
+      "category": "normal",
+      "frame": 6,
+      "key": "normal_06",
+      "file": "source_frames/normal_06.png"
+    },
+    {
+      "category": "normal",
+      "frame": 7,
+      "key": "normal_07",
+      "file": "source_frames/normal_07.png"
+    },
+    {
+      "category": "normal",
+      "frame": 8,
+      "key": "normal_08",
+      "file": "source_frames/normal_08.png"
+    },
+    {
+      "category": "normal",
+      "frame": 9,
+      "key": "normal_09",
+      "file": "source_frames/normal_09.png"
+    },
+    {
+      "category": "normal",
+      "frame": 10,
+      "key": "normal_10",
+      "file": "source_frames/normal_10.png"
+    },
+    {
+      "category": "normal",
+      "frame": 11,
+      "key": "normal_11",
+      "file": "source_frames/normal_11.png"
+    },
+    {
+      "category": "normal",
+      "frame": 12,
+      "key": "normal_12",
+      "file": "source_frames/normal_12.png"
+    },
+    {
+      "category": "normal",
+      "frame": 13,
+      "key": "normal_13",
+      "file": "source_frames/normal_13.png"
+    },
+    {
+      "category": "normal",
+      "frame": 14,
+      "key": "normal_14",
+      "file": "source_frames/normal_14.png"
+    },
+    {
+      "category": "normal",
+      "frame": 15,
+      "key": "normal_15",
+      "file": "source_frames/normal_15.png"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+.venv/
+.venv-lite-backup/
+.local/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+runtime/*.json
+runtime/*.tmp
+runtime/*.log

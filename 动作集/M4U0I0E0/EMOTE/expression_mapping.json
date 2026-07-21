@@ -1,0 +1,165 @@
+{
+  "schema_version": 2,
+  "authority": "../index.json",
+  "action_code": "M4U0I0E0",
+  "action_directory": "M4-U0-I0-E0 睡觉",
+  "status": "bvh_frame_bound",
+  "display": {
+    "source_frame_fps": 4,
+    "atomic_frame_fps": 2,
+    "bvh_expression_fps": 2,
+    "fallback_sequence": "open_ring"
+  },
+  "phases": {
+    "entry": [
+      {
+        "local_bvh_frames": [
+          0,
+          null
+        ],
+        "source_sequence": "fall_asleep",
+        "source_frames": [
+          "sleepy_00",
+          "sleepy_01",
+          "sleepy_02",
+          "sleepy_03",
+          "sleepy_04",
+          "sleepy_05",
+          "sleepy_06"
+        ],
+        "playback": "loop"
+      }
+    ],
+    "loop": [
+      {
+        "local_bvh_frames": [
+          0,
+          null
+        ],
+        "source_sequence": "sleep_bar",
+        "source_frames": [
+          "sleepy_07",
+          "sleepy_08",
+          "sleepy_09",
+          "sleepy_10",
+          "sleepy_11",
+          "sleepy_12",
+          "sleepy_13",
+          "sleepy_14"
+        ],
+        "playback": "loop"
+      }
+    ],
+    "exit": [
+      {
+        "local_bvh_frames": [
+          0,
+          null
+        ],
+        "source_sequence": "fall_asleep",
+        "source_frames": [
+          "sleepy_00",
+          "sleepy_01",
+          "sleepy_02",
+          "sleepy_03",
+          "sleepy_04",
+          "sleepy_05",
+          "sleepy_06"
+        ],
+        "playback": "loop"
+      }
+    ]
+  },
+  "source_frames": [
+    {
+      "category": "sleepy",
+      "frame": 0,
+      "key": "sleepy_00",
+      "file": "source_frames/sleepy_00.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 1,
+      "key": "sleepy_01",
+      "file": "source_frames/sleepy_01.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 2,
+      "key": "sleepy_02",
+      "file": "source_frames/sleepy_02.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 3,
+      "key": "sleepy_03",
+      "file": "source_frames/sleepy_03.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 4,
+      "key": "sleepy_04",
+      "file": "source_frames/sleepy_04.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 5,
+      "key": "sleepy_05",
+      "file": "source_frames/sleepy_05.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 6,
+      "key": "sleepy_06",
+      "file": "source_frames/sleepy_06.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 7,
+      "key": "sleepy_07",
+      "file": "source_frames/sleepy_07.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 8,
+      "key": "sleepy_08",
+      "file": "source_frames/sleepy_08.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 9,
+      "key": "sleepy_09",
+      "file": "source_frames/sleepy_09.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 10,
+      "key": "sleepy_10",
+      "file": "source_frames/sleepy_10.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 11,
+      "key": "sleepy_11",
+      "file": "source_frames/sleepy_11.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 12,
+      "key": "sleepy_12",
+      "file": "source_frames/sleepy_12.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 13,
+      "key": "sleepy_13",
+      "file": "source_frames/sleepy_13.png"
+    },
+    {
+      "category": "sleepy",
+      "frame": 14,
+      "key": "sleepy_14",
+      "file": "source_frames/sleepy_14.png"
+    }
+  ]
+}

@@ -1,0 +1,254 @@
+{
+  "schema_version": 2,
+  "authority": "../index.json",
+  "action_code": "M2U0I1E1",
+  "action_directory": "M2-U0-I1-E1",
+  "status": "bvh_frame_bound",
+  "display": {
+    "source_frame_fps": 4,
+    "atomic_frame_fps": 2,
+    "bvh_expression_fps": 2,
+    "fallback_sequence": "upper_arc"
+  },
+  "phases": {
+    "entry": [
+      {
+        "local_bvh_frames": [
+          0,
+          19
+        ],
+        "source_sequence": "chevron",
+        "source_frames": [
+          "excited_03",
+          "excited_04",
+          "excited_05",
+          "excited_06",
+          "excited_07",
+          "excited_08",
+          "excited_09",
+          "excited_10",
+          "excited_11"
+        ],
+        "playback": "loop"
+      },
+      {
+        "local_bvh_frames": [
+          20,
+          null
+        ],
+        "source_sequence": "upper_arc",
+        "source_frames": [
+          "happy_03",
+          "happy_04",
+          "happy_05",
+          "happy_06",
+          "happy_07",
+          "happy_08",
+          "happy_09",
+          "happy_10",
+          "happy_11",
+          "happy_12"
+        ],
+        "playback": "loop"
+      }
+    ],
+    "loop": [
+      {
+        "local_bvh_frames": [
+          0,
+          50
+        ],
+        "source_sequence": "upper_arc",
+        "source_frames": [
+          "happy_03",
+          "happy_04",
+          "happy_05",
+          "happy_06",
+          "happy_07",
+          "happy_08",
+          "happy_09",
+          "happy_10",
+          "happy_11",
+          "happy_12"
+        ],
+        "playback": "loop"
+      },
+      {
+        "local_bvh_frames": [
+          51,
+          null
+        ],
+        "source_sequence": "chevron",
+        "source_frames": [
+          "excited_03",
+          "excited_04",
+          "excited_05",
+          "excited_06",
+          "excited_07",
+          "excited_08",
+          "excited_09",
+          "excited_10",
+          "excited_11"
+        ],
+        "playback": "loop"
+      }
+    ],
+    "exit": [
+      {
+        "local_bvh_frames": [
+          0,
+          18
+        ],
+        "source_sequence": "chevron",
+        "source_frames": [
+          "excited_03",
+          "excited_04",
+          "excited_05",
+          "excited_06",
+          "excited_07",
+          "excited_08",
+          "excited_09",
+          "excited_10",
+          "excited_11"
+        ],
+        "playback": "loop"
+      },
+      {
+        "local_bvh_frames": [
+          19,
+          null
+        ],
+        "source_sequence": "upper_arc",
+        "source_frames": [
+          "happy_03",
+          "happy_04",
+          "happy_05",
+          "happy_06",
+          "happy_07",
+          "happy_08",
+          "happy_09",
+          "happy_10",
+          "happy_11",
+          "happy_12"
+        ],
+        "playback": "loop"
+      }
+    ]
+  },
+  "source_frames": [
+    {
+      "category": "excited",
+      "frame": 3,
+      "key": "excited_03",
+      "file": "source_frames/excited_03.png"
+    },
+    {
+      "category": "excited",
+      "frame": 4,
+      "key": "excited_04",
+      "file": "source_frames/excited_04.png"
+    },
+    {
+      "category": "excited",
+      "frame": 5,
+      "key": "excited_05",
+      "file": "source_frames/excited_05.png"
+    },
+    {
+      "category": "excited",
+      "frame": 6,
+      "key": "excited_06",
+      "file": "source_frames/excited_06.png"
+    },
+    {
+      "category": "excited",
+      "frame": 7,
+      "key": "excited_07",
+      "file": "source_frames/excited_07.png"
+    },
+    {
+      "category": "excited",
+      "frame": 8,
+      "key": "excited_08",
+      "file": "source_frames/excited_08.png"
+    },
+    {
+      "category": "excited",
+      "frame": 9,
+      "key": "excited_09",
+      "file": "source_frames/excited_09.png"
+    },
+    {
+      "category": "excited",
+      "frame": 10,
+      "key": "excited_10",
+      "file": "source_frames/excited_10.png"
+    },
+    {
+      "category": "excited",
+      "frame": 11,
+      "key": "excited_11",
+      "file": "source_frames/excited_11.png"
+    },
+    {
+      "category": "happy",
+      "frame": 3,
+      "key": "happy_03",
+      "file": "source_frames/happy_03.png"
+    },
+    {
+      "category": "happy",
+      "frame": 4,
+      "key": "happy_04",
+      "file": "source_frames/happy_04.png"
+    },
+    {
+      "category": "happy",
+      "frame": 5,
+      "key": "happy_05",
+      "file": "source_frames/happy_05.png"
+    },
+    {
+      "category": "happy",
+      "frame": 6,
+      "key": "happy_06",
+      "file": "source_frames/happy_06.png"
+    },
+    {
+      "category": "happy",
+      "frame": 7,
+      "key": "happy_07",
+      "file": "source_frames/happy_07.png"
+    },
+    {
+      "category": "happy",
+      "frame": 8,
+      "key": "happy_08",
+      "file": "source_frames/happy_08.png"
+    },
+    {
+      "category": "happy",
+      "frame": 9,
+      "key": "happy_09",
+      "file": "source_frames/happy_09.png"
+    },
+    {
+      "category": "happy",
+      "frame": 10,
+      "key": "happy_10",
+      "file": "source_frames/happy_10.png"
+    },
+    {
+      "category": "happy",
+      "frame": 11,
+      "key": "happy_11",
+      "file": "source_frames/happy_11.png"
+    },
+    {
+      "category": "happy",
+      "frame": 12,
+      "key": "happy_12",
+      "file": "source_frames/happy_12.png"
+    }
+  ]
+}
