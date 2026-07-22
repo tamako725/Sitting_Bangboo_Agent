@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { lstat, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ACTION_ROOT, readActionLibrary } from '../lib/action-library.js';
+import { AUDIO_TIMING_PATH, ACTION_ROOT, readActionLibrary } from '../lib/action-library.js';
+import { timeAtActionFrame } from '../src/audio-timing.js';
 import {
   convertBvhToMotion,
   createReferencePose,
@@ -13,6 +14,7 @@ import {
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const library = await readActionLibrary();
+const audioTiming = JSON.parse(await readFile(AUDIO_TIMING_PATH, 'utf8'));
 
 const earRollFixture = parseBvh(`
 HIERARCHY
@@ -47,7 +49,21 @@ assert.ok(library.summary.actionCount > 0, '动作集必须至少包含一个可
 assert.equal(library.summary.actionCount, library.actions.length, '动作标签统计不一致');
 assert.equal(library.summary.clipCount, library.actions.reduce((total, action) => total + action.clips.length, 0), 'BVH 统计不一致');
 assert.equal(library.summary.emoteActionCount, library.actions.filter((action) => action.emote).length, '表情统计不一致');
+assert.equal(library.summary.audioActionCount, library.actions.filter((action) => action.audio).length, '音频统计不一致');
+assert.equal(library.summary.timedAudioActionCount, library.actions.filter((action) => action.audio?.timingSpecified).length, '已定时音频统计不一致');
+assert.equal(library.summary.documentedAudioRuleCount, Object.keys(audioTiming.rules).length, '文档声音规定统计不一致');
+assert.equal(library.audioTimingSource, audioTiming.source, '声音规定来源不一致');
 assert.ok(library.referenceUrl, '必须找到全局参考动作');
+
+const knownActionCodes = new Set(library.actions.map((action) => action.code));
+for (const [code, rule] of Object.entries(audioTiming.rules)) {
+  assert.ok(knownActionCodes.has(code), `声音规定引用了未知动作 ${code}`);
+  if (rule.enabled === false) {
+    assert.equal(rule.start_frame, undefined, `${code} 已规定无音频，不应再配置起声帧`);
+  } else {
+    assert.ok(Number.isInteger(rule.start_frame) && rule.start_frame >= 0, `${code} 的起声帧无效`);
+  }
+}
 
 function assetLocation(url) {
   const [code, file] = url.slice('/action-assets/'.length).split('/').map(decodeURIComponent);
@@ -63,9 +79,17 @@ for (const action of library.actions) {
   assert.match(action.code, /^M\d+U[01]I[01]E[01]$/);
   assert.ok(action.clips.length > 0, `${action.code} 必须至少包含一个 BVH`);
 
+  if (action.audio) {
+    assert.match(action.audio.file, /\.mp3$/i, `${action.code} 的音频必须是 MP3`);
+    const info = await lstat(resolve(ACTION_ROOT, action.code, 'MUSIC', action.audio.file));
+    assert.ok(info.isFile() && !info.isSymbolicLink(), `${action.code}/${action.audio.file} 必须是本地 MP3`);
+  }
+
+  const loadedClips = [];
   for (const clip of action.clips) {
     const bvh = parseBvh(await readFile(assetLocation(clip.url), 'utf8'));
     const motion = convertBvhToMotion(bvh, referencePose);
+    loadedClips.push({ ...clip, motion });
     assert.equal(motion.targets.length, bvh.frameCount, `${clip.file} 输出帧数错误`);
     assert.ok(motion.fps > 0 && Number.isFinite(motion.fps), `${clip.file} 帧率无效`);
 
@@ -79,6 +103,12 @@ for (const action of library.actions) {
       });
     });
     checkedMotionFrames += bvh.frameCount;
+  }
+
+  if (Number.isInteger(action.audioRule?.start_frame)) {
+    const startTime = timeAtActionFrame(loadedClips, action.audioRule.start_frame);
+    assert.ok(Number.isFinite(startTime), `${action.code} 的起声帧 ${action.audioRule.start_frame} 超出动作范围`);
+    if (action.audio) assert.equal(action.audio.startFrame, action.audioRule.start_frame, `${action.code} 未使用规定的起声帧`);
   }
 
   if (action.emote) {
@@ -133,4 +163,4 @@ for (const relativePath of modelFiles) {
   assert.ok(!info.isSymbolicLink(), `模型文件不能是外部符号链接：${relativePath}`);
 }
 
-console.log(`验证完成：${library.summary.actionCount} 个标签，${library.summary.clipCount} 个 BVH，${checkedMotionFrames} 个动作帧，${library.summary.emoteActionCount} 套表情，${checkedEmoteFrames} 张 PNG。`);
+console.log(`验证完成：${library.summary.actionCount} 个标签，${library.summary.clipCount} 个 BVH，${checkedMotionFrames} 个动作帧，${library.summary.emoteActionCount} 套表情，${checkedEmoteFrames} 张 PNG，${library.summary.audioActionCount} 段音频，${library.summary.documentedAudioRuleCount} 条文档声音规定。`);

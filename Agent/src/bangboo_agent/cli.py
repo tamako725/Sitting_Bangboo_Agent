@@ -50,6 +50,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--no-camera", action="store_true")
     run.add_argument("--no-audio", action="store_true")
     run.add_argument("--no-api", action="store_true")
+    run.add_argument("--physical-simulation", action="store_true",
+                     help="subscribe to the web simulator's D-line touch input")
     run.add_argument("--duration", type=float, help=argparse.SUPPRESS)
     check = subparsers.add_parser("check", help="deep-check configuration and all BVH assets")
     check.add_argument("--json", action="store_true")
@@ -61,13 +63,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         config = with_runtime_overrides(config, enable_hardware=args.enable_hardware,
                                         no_camera=args.no_camera, no_audio=args.no_audio,
-                                        no_api=args.no_api)
+                                        no_api=args.no_api,
+                                        physical_simulation=args.physical_simulation)
         Path(config["paths"]["runtime"]).mkdir(parents=True, exist_ok=True)
-        if config["output"]["enabled"]:
+        if config["output"]["enabled"] or args.physical_simulation:
             try:
                 import rclpy  # noqa: F401
             except ImportError as error:
-                parser.error(f"hardware output needs ROS 2 environment: {error}")
+                parser.error(f"ROS 2 output or physical simulation needs ROS 2 environment: {error}")
         return Supervisor(config).run(args.duration)
 
     report = inspect_assets(config, deep=args.command == "check" or args.deep)

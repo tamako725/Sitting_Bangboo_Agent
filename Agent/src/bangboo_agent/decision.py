@@ -11,6 +11,11 @@ _EVENT_KEYS = (
     "command_stop_just_detected",
     "environmental_play_just_detected",
 )
+_TOUCH_AREAS = {
+    "head_front", "cheek_left", "cheek_right", "head_top", "head_back",
+    "belly", "butt_left", "butt_right", "hand_left", "hand_right",
+}
+_BACK_TOUCH_AREAS = {"head_back", "butt_left", "butt_right"}
 
 
 def _fresh_data(snapshot: dict, line: str) -> dict:
@@ -28,6 +33,7 @@ class RuleEngine:
         self.engine = RuleBasedDecisionEngine()
         self.last_event_counters = {key: 0 for key in _EVENT_KEYS}
         self.previous_gesture = "none"
+        self.m3_motion_variant: str | None = None
 
     def _events(self, vision: dict, audio: dict) -> dict:
         counters = audio.get("event_counters", {})
@@ -65,11 +71,26 @@ class RuleEngine:
             events=events,
             now=now,
         )
+        touch_area = touch_state.get("touch_area", "none")
+        if not touch_state.get("touch_detected") or touch_area not in _TOUCH_AREAS:
+            touch_area = "none"
+        if result["action_code"] == "M3U0I0E0":
+            if touch_area in _TOUCH_AREAS:
+                self.m3_motion_variant = "back" if touch_area in _BACK_TOUCH_AREAS else "front"
+            # Keep the selected side while ActionSelector finishes the M3 clip
+            # after the touch itself has already been released.
+            self.m3_motion_variant = self.m3_motion_variant or "front"
+        else:
+            self.m3_motion_variant = None
         return {
             "schema_version": 1,
             **result,
             "channel": result["M"],
             "candidate_action": self.engine.action_selector.pending_code,
+            "touch_area": touch_area,
+            "touch_type": touch_state.get("touch_type", "none") if touch_area != "none" else "none",
+            "touch_force": float(touch_state.get("force", 0.0)) if touch_area != "none" else 0.0,
+            "motion_variant": self.m3_motion_variant,
             "events": events,
             "source_perception_sequence": snapshot.get("sequence"),
             "decided_at": time.time(),

@@ -11,12 +11,14 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from bangboo_agent.config import load_config
+from bangboo_agent.config import load_config, with_runtime_overrides
+from bangboo_agent.adapters.physical import simulation_payload_to_state
 from bangboo_agent.api import StateApiHandler
 from bangboo_agent.adapters.audio import AdaptiveAudioFeatures
 from bangboo_agent.asr import (UtteranceSegmenter, classify_intent, detect_keyword,
                                extract_emotion)
 from bangboo_agent.decision import RuleEngine
+from bangboo_agent.legacy_decision import action_code_to_audio_id
 from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS, MotionPlayer,
                                   expression_frame, load_bvh, validate_expression_mapping)
 from bangboo_agent.output_service import physical_targets
@@ -44,7 +46,7 @@ def test_all_bvh_and_expression_assets_are_valid():
     config = load_config(CONFIG)
     library = ActionLibrary(config["paths"]["action_library"])
     assert len(library.actions) == 32
-    assert sum(len(item.motions) for item in library.actions.values()) == 48
+    assert sum(len(item.motions) for item in library.actions.values()) == 51
     for assets in library.actions.values():
         for path in assets.motions:
             motion = library.motion(path)
@@ -54,6 +56,13 @@ def test_all_bvh_and_expression_assets_are_valid():
             assert np.all(motion["targets"] <= JOINT_LIMITS[:, 1])
         if assets.emote_mapping:
             assert validate_expression_mapping(assets, library.mapping(assets.emote_mapping)) == []
+
+
+def test_decision_audio_ids_match_action_music_assets():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    for code, assets in library.actions.items():
+        expected = int(assets.music[0].stem) if assets.music else None
+        assert action_code_to_audio_id(code) == expected
 
 
 def test_bvh_ear_roll_is_reversed_from_bone_local_x(tmp_path):
@@ -97,6 +106,20 @@ def test_expression_timeline_returns_real_file_for_sleep():
     assert "M4U0I0E0/EMOTE" in frame.as_posix()
 
 
+def test_m3_front_and_back_touch_select_mutually_exclusive_clips():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    player = MotionPlayer(library, blend_seconds=0.0)
+    player.request("M3U0I0E0", 10.0, "front")
+    front = player.sample(10.2)
+    assert front["phase"] == "front" and "正面" in front["motion_path"]
+    assert expression_frame(library, front).is_file()
+
+    player.request("M3U0I0E0", 10.3, "back")
+    back = player.sample(10.5)
+    assert back["phase"] == "back" and "背面" in back["motion_path"]
+    assert expression_frame(library, back).is_file()
+
+
 def test_ros2_output_leaves_signals_to_supervisor():
     import bangboo_agent.output_service as output_service
 
@@ -132,6 +155,52 @@ def test_safety_is_immediate_and_m2_requires_hold():
               "physical_state": {"fall_detected": False}, "touch_state": {}}
     urgent = engine.update(_snapshot(physical=safety), 1.61)
     assert urgent["action_code"] == "SAFETY_OVERRIDE"
+
+
+def test_simulated_touch_reaches_m3_and_latches_selected_side_until_action_changes():
+    engine = RuleEngine(load_config(CONFIG)["decision"])
+    front_touch = {
+        "touch_state": {"touch_detected": True, "touch_type": "stroke",
+                        "touch_area": "head_front", "duration_ms": 100, "force": 0.0},
+        "physical_state": {"physical_state": "neutral"},
+        "safety_state": {"is_triggered": False},
+    }
+    front = engine.update(_snapshot(physical=front_touch), 10.0)
+    assert front["action_code"] == "M3U0I0E0"
+    assert front["touch_area"] == "head_front" and front["motion_variant"] == "front"
+
+    back_touch = {**front_touch, "touch_state": {**front_touch["touch_state"],
+                                                   "touch_area": "head_back", "force": 0.65}}
+    back = engine.update(_snapshot(physical=back_touch), 10.1)
+    assert back["touch_area"] == "head_back" and back["touch_force"] == 0.65
+    assert back["motion_variant"] == "back"
+    released = engine.update(_snapshot(), 10.2)
+    assert released["touch_area"] == "none"
+    assert released["action_code"] == "M3U0I0E0" and released["motion_variant"] == "back"
+
+
+def test_simulation_physical_packet_is_static_and_runtime_override_is_non_mutating():
+    packet = {"schema_version": 1, "sequence": 7,
+              "touch": {"detected": True, "type": "stroke", "area": "belly",
+                        "duration_ms": 250, "force": 0.4}, "imu": [0, 0, 0, 0, 0, 0]}
+    state = simulation_payload_to_state(packet, captured_at=1.0, monotonic_at=2.0)
+    assert state["touch_state"]["touch_area"] == "belly"
+    assert state["touch_state"]["force"] == 0.4
+    assert state["physical_state"]["physical_state"] == "neutral"
+    assert state["physical_state"]["imu_six_axis"] == [0.0] * 6
+    bad = {**packet, "imu": [0, 0, 0, 0, 0, 0.1]}
+    with np.testing.assert_raises(ValueError):
+        simulation_payload_to_state(bad)
+    unsupported_force = {**packet, "touch": {**packet["touch"],
+                                               "area": "hand_left", "force": 0.4}}
+    with np.testing.assert_raises(ValueError):
+        simulation_payload_to_state(unsupported_force)
+
+    original = load_config(CONFIG)
+    simulated = with_runtime_overrides(original, physical_simulation=True)
+    assert original["physical_input"]["backend"] == "disabled"
+    assert simulated["physical_input"]["backend"] == "ros2_simulation"
+    assert simulated["physical_input"]["publish_fps"] == 20.0
 
 
 def test_eui_uses_original_per_update_pursuit_at_configured_10hz():

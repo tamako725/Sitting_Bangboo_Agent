@@ -6,6 +6,20 @@ import './styles.css';
 
 const JOINTS = ['pitch_link', 'roll_link', 'yaw_link', 'leftear_pitch_link', 'leftear_roll_link', 'rightear_pitch_link', 'rightear_roll_link'];
 const LABELS = ['头俯仰', '头横滚', '头偏航', '左耳俯仰', '左耳横滚', '右耳俯仰', '右耳横滚'];
+const TOUCH_AREA_INFO = {
+  head_front: { label: '显示屏/正脸', link: 'yaw_link', position: [0.096, 0, 0.035], scale: [0.010, 0.043, 0.035] },
+  cheek_left: { label: '左侧脸', link: 'yaw_link', position: [0.050, 0.094, 0.030], scale: [0.020, 0.012, 0.029] },
+  cheek_right: { label: '右侧脸', link: 'yaw_link', position: [0.050, -0.094, 0.030], scale: [0.020, 0.012, 0.029] },
+  head_top: { label: '头顶', force: true, link: 'yaw_link', position: [0.010, 0, 0.089], scale: [0.034, 0.034, 0.011] },
+  head_back: { label: '后脑勺', force: true, link: 'yaw_link', position: [-0.074, 0, 0.035], scale: [0.011, 0.043, 0.035] },
+  belly: { label: '肚子', force: true, link: 'base_link', position: [0.101, -0.010, -0.005], scale: [0.010, 0.055, 0.044] },
+  butt_left: { label: '左屁股', link: 'base_link', position: [-0.101, 0.042, -0.025], scale: [0.010, 0.033, 0.026] },
+  butt_right: { label: '右屁股', link: 'base_link', position: [-0.101, -0.042, -0.025], scale: [0.010, 0.033, 0.026] },
+  hand_left: { label: '左手', link: 'base_link', position: [0.012, 0.126, -0.006], scale: [0.029, 0.011, 0.038] },
+  hand_right: { label: '右手', link: 'base_link', position: [0.012, -0.126, -0.006], scale: [0.029, 0.011, 0.038] },
+};
+const FORCE_TOUCH_AREAS = new Set(Object.entries(TOUCH_AREA_INFO).filter(([, info]) => info.force).map(([area]) => area));
+const touchAreaLabel = (area) => TOUCH_AREA_INFO[area]?.label ?? (area === 'none' ? '无' : String(area ?? '—'));
 const $ = (id) => document.getElementById(id);
 const yesNo = (value) => value == null ? '—' : value === 'unknown' ? '未知' : value ? '是' : '否';
 const shown = (value, fallback = '—') => value == null || value === '' ? fallback : String(value);
@@ -22,6 +36,9 @@ class Viewer {
     this.face = null;
     this.targets = new Float64Array(7);
     this.current = new Float64Array(7);
+    this.touchHotspots = [];
+    this.raycaster = new THREE.Raycaster();
+    this.pointer = new THREE.Vector2();
     this.lastTime = performance.now();
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.4));
     $('viewport').append(this.renderer.domElement);
@@ -43,9 +60,76 @@ class Viewer {
         this.robot = robot;
         this.face = new FaceDisplay(robot);
         this.scene.add(robot);
-        $('model-status').textContent = '模型就绪 · 仅响应 ROS2 实际输出';
+        this.addTouchHotspots();
+        this.installTouchInteraction();
+        $('model-status').textContent = '模型就绪 · 红色=位置/时间 · 橙色=含力度';
         resolve();
       }, undefined, reject);
+    });
+  }
+
+  addTouchHotspots() {
+    const geometry = new THREE.SphereGeometry(1, 24, 16);
+    Object.entries(TOUCH_AREA_INFO).forEach(([area, info]) => {
+      const parent = this.robot.links?.[info.link] ?? this.robot.getObjectByName(info.link);
+      if (!parent) return;
+      const color = info.force ? 0xffa34f : 0xff497f;
+      const marker = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+        color, transparent: true, opacity: 0.34, depthWrite: false,
+      }));
+      marker.name = `touch_hotspot_${area}`;
+      marker.position.set(...info.position);
+      marker.scale.set(...info.scale);
+      marker.renderOrder = 20;
+      marker.userData.touchArea = area;
+      marker.userData.baseColor = color;
+      const outline = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+        color, transparent: true, opacity: 0.9, wireframe: true, depthWrite: false,
+      }));
+      marker.add(outline);
+      parent.add(marker);
+      this.touchHotspots.push(marker);
+    });
+  }
+
+  hotspotAt(event) {
+    const bounds = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.set(
+      ((event.clientX - bounds.left) / bounds.width) * 2 - 1,
+      -((event.clientY - bounds.top) / bounds.height) * 2 + 1,
+    );
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    return this.raycaster.intersectObjects(this.touchHotspots, false)[0]?.object ?? null;
+  }
+
+  installTouchInteraction() {
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener('pointermove', (event) => {
+      const marker = this.hotspotAt(event);
+      canvas.style.cursor = marker ? 'pointer' : 'grab';
+      $('touch-model-hint').textContent = marker
+        ? `模型触摸点：${touchAreaLabel(marker.userData.touchArea)}${FORCE_TOUCH_AREAS.has(marker.userData.touchArea) ? ' · 支持力度' : ''}`
+        : '旋转模型查看并按住彩色触摸点';
+    });
+    canvas.addEventListener('pointerdown', (event) => {
+      const marker = this.hotspotAt(event);
+      if (!marker) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.controls.enabled = false;
+      canvas.setPointerCapture?.(event.pointerId);
+      startTouch(marker.userData.touchArea, null, event.pointerId);
+    }, true);
+    const release = () => { this.controls.enabled = true; stopTouch(); };
+    canvas.addEventListener('pointerup', release, true);
+    canvas.addEventListener('pointercancel', release, true);
+  }
+
+  setActiveTouch(area) {
+    this.touchHotspots.forEach((marker) => {
+      const active = marker.userData.touchArea === area;
+      marker.material.opacity = active ? 0.82 : 0.34;
+      marker.material.color.setHex(active ? 0xffffff : marker.userData.baseColor);
     });
   }
 
@@ -99,6 +183,9 @@ let lastExpression = -1;
 let lastAudio = -1;
 let browserAudioEnabled = false;
 let visionReconnectTimer = null;
+let activeTouchArea = null;
+let activeTouchForce = 0;
+let touchHeartbeatTimer = null;
 
 const panelStateKey = 'bangboo-simulation-panels-v1';
 let savedPanels = {};
@@ -169,6 +256,30 @@ function renderSpeech(perception) {
   $('speech-directed').textContent = yesNo(speech.speech_directed_to_robot);
 }
 
+function renderTouch(simulationTouch, perception) {
+  const dLine = perception?.lines?.D;
+  const physical = lineData(perception, 'D');
+  const touch = physical.touch_state ?? {};
+  const meta = physical.meta ?? {};
+  const active = Boolean(simulationTouch?.active);
+  viewer.setActiveTouch?.(active ? simulationTouch.area : 'none');
+  $('touch-active').textContent = active ? `正在抚摸${touchAreaLabel(simulationTouch.area)}` : '未触摸';
+  $('touch-duration').textContent = `${simulationTouch?.duration_ms ?? 0} ms`;
+  $('touch-agent-force').textContent = fixed(touch.force, 2);
+  $('touch-imu').textContent = (simulationTouch?.imu ?? [0, 0, 0, 0, 0, 0]).join(' ');
+  $('touch-agent-area').textContent = touch.touch_detected ? touchAreaLabel(touch.touch_area) : '无';
+  document.querySelectorAll('.touch-button').forEach((button) => {
+    button.classList.toggle('active', active && button.dataset.touchArea === simulationTouch.area);
+  });
+  if (touch.touch_detected && dLine?.available) {
+    setStatus($('touch-status'), `Agent 已识别${touchAreaLabel(touch.touch_area)}`, 'ok');
+  } else if (active && !dLine?.available) {
+    setStatus($('touch-status'), `等待 Agent D 线 · ${shown(meta.status)}`, 'bad');
+  } else {
+    setStatus($('touch-status'), dLine?.available ? '已连接 · 未抚摸' : '未抚摸', dLine?.available ? 'ok' : 'waiting');
+  }
+}
+
 function setEvidence(id, label, value, active) {
   const element = $(id);
   element.textContent = `${label} ${value}`;
@@ -178,9 +289,11 @@ function setEvidence(id, label, value, active) {
 function renderDecision(decision, perception) {
   const bLine = perception?.lines?.B;
   const cLine = perception?.lines?.C;
+  const dLine = perception?.lines?.D;
   const vision = lineData(perception, 'B');
   const audio = lineData(perception, 'C');
   const speech = audio.state ?? {};
+  const touch = lineData(perception, 'D').touch_state ?? {};
   const actionCode = shown(decision?.action_code);
   const actionName = shown(decision?.action_name, '未产生决策');
   const speaking = Boolean(speech.speech_detected);
@@ -202,17 +315,19 @@ function renderDecision(decision, perception) {
   setEvidence('evidence-eye', 'B 对视', yesNo(vision.eye_contact), vision.eye_contact);
   setEvidence('evidence-speech', 'C 语音', speaking ? '活动' : hasSpeechEvidence ? '已识别' : '否', hasSpeechEvidence);
   setEvidence('evidence-intent', 'C 意图', intent, hasIntent);
+  setEvidence('evidence-touch', 'D 触摸', touch.touch_detected ? touchAreaLabel(touch.touch_area) : '否', touch.touch_detected);
   $('decision-audio-pulse').classList.toggle('active', speaking);
   const rms = Math.max(0, Number(speech.rms) || 0);
   $('decision-audio-level').style.width = `${Math.min(100, Math.sqrt(rms / 4000) * 100).toFixed(1)}%`;
 
   $('decision-flow-b').textContent = bLine?.available ? `${vision.person_present ? '有人' : '无人'} / ${vision.eye_contact ? '对视' : '未对视'}` : '不可用';
   $('decision-flow-c').textContent = cLine?.available ? speaking ? '语音活动' : hasSpeechEvidence ? '文本就绪' : '静音' : '不可用';
+  $('decision-flow-d').textContent = dLine?.available ? touch.touch_detected ? `抚摸${touchAreaLabel(touch.touch_area)}` : '静止' : '不可用';
   $('decision-flow-rule').textContent = shown(decision?.channel);
   $('decision-flow-output').textContent = actionCode;
 
   const events = Object.entries(decision?.events ?? {}).filter(([, active]) => active).map(([name]) => name);
-  $('decision-detail').textContent = `通道 ${shown(decision?.channel)} · 事件 ${events.length ? events.join('、') : '无'} · 输入${decision?.input_stale ? '已过期' : '有效'}`;
+  $('decision-detail').textContent = `通道 ${shown(decision?.channel)} · 触摸 ${touchAreaLabel(decision?.touch_area ?? 'none')} · 片段 ${shown(decision?.motion_variant, '无')} · 事件 ${events.length ? events.join('、') : '无'} · 输入${decision?.input_stale ? '已过期' : '有效'}`;
   if (!decision) setStatus($('decision-fresh'), '等待决策', 'waiting');
   else setStatus($('decision-fresh'), decision.input_stale ? '输入过期' : '实时', decision.input_stale ? 'bad' : 'ok');
 }
@@ -260,6 +375,7 @@ function render(state) {
   const agent = state.agent ?? {};
   renderVision(agent.perception);
   renderSpeech(agent.perception);
+  renderTouch(state.touch_input, agent.perception);
   renderDecision(agent.decision, agent.perception);
   renderChannels(state.channels);
   renderMedia(state);
@@ -269,6 +385,72 @@ function render(state) {
   const fresh = essential.some((name) => state.channels?.[name]?.fresh);
   setStatus($('connection-status'), fresh ? 'ROS2 输出实时' : agent.error ? '等待 Agent' : '等待 ROS2 输出', fresh ? 'ok' : 'waiting');
 }
+
+async function sendTouch(active, area = 'none', force = 0, keepalive = false) {
+  try {
+    const response = await fetch('/api/touch-input', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active, area, force }),
+      cache: 'no-store',
+      keepalive,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  } catch (error) {
+    if (!stopped) setStatus($('touch-status'), `触摸发送失败：${error.message}`, 'bad');
+  }
+}
+
+function stopTouch() {
+  if (activeTouchArea === null) return;
+  activeTouchArea = null;
+  activeTouchForce = 0;
+  clearInterval(touchHeartbeatTimer);
+  touchHeartbeatTimer = null;
+  document.querySelectorAll('.touch-button').forEach((button) => button.classList.remove('active'));
+  void sendTouch(false);
+}
+
+function startTouch(area, button, pointerId) {
+  if (activeTouchArea && activeTouchArea !== area) stopTouch();
+  activeTouchArea = area;
+  activeTouchForce = FORCE_TOUCH_AREAS.has(area) ? Number($('touch-force').value) : 0;
+  button?.classList.add('active');
+  if (pointerId != null) button?.setPointerCapture?.(pointerId);
+  void sendTouch(true, area, activeTouchForce);
+  clearInterval(touchHeartbeatTimer);
+  touchHeartbeatTimer = setInterval(() => {
+    if (activeTouchArea) void sendTouch(true, activeTouchArea, activeTouchForce);
+  }, 100);
+}
+
+document.querySelectorAll('.touch-button').forEach((button) => {
+  button.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    startTouch(button.dataset.touchArea, button, event.pointerId);
+  });
+  button.addEventListener('pointerup', stopTouch);
+  button.addEventListener('pointercancel', stopTouch);
+  button.addEventListener('lostpointercapture', stopTouch);
+  button.addEventListener('contextmenu', (event) => event.preventDefault());
+});
+
+window.addEventListener('pointerup', stopTouch);
+window.addEventListener('blur', stopTouch);
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopTouch(); });
+window.addEventListener('pagehide', () => {
+  clearInterval(touchHeartbeatTimer);
+  const payload = new Blob([JSON.stringify({ active: false, area: 'none', force: 0 })], { type: 'application/json' });
+  navigator.sendBeacon?.('/api/touch-input', payload);
+});
+
+$('touch-force').addEventListener('input', () => {
+  $('touch-force-value').textContent = Number($('touch-force').value).toFixed(2);
+  if (activeTouchArea && FORCE_TOUCH_AREAS.has(activeTouchArea)) {
+    activeTouchForce = Number($('touch-force').value);
+    void sendTouch(true, activeTouchArea, activeTouchForce);
+  }
+});
 
 async function pollState() {
   while (!stopped) {
@@ -314,6 +496,7 @@ $('browser-audio-toggle').addEventListener('click', () => {
 $('end-simulation').addEventListener('click', async () => {
   if (!confirm('结束当前网页仿真？这不会停止 Agent。')) return;
   $('end-simulation').disabled = true;
+  stopTouch();
   try { await fetch('/api/shutdown', { method: 'POST' }); } catch { /* server may close first */ }
   stopped = true;
   $('stopped-overlay').hidden = false;

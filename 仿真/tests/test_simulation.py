@@ -55,6 +55,39 @@ class SimulationTests(unittest.TestCase):
             self.assertEqual(snapshot["expression"]["name"], "face.png")
             self.assertEqual(snapshot["audio"]["name"], "voice.mp3")
 
+    def test_touch_input_supports_front_back_and_deadman_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
+            state.update_touch_input({"active": True, "area": "head_front"}, now=10.0)
+            front = state.physical_input_payload(now=10.2)
+            self.assertTrue(front["touch"]["detected"])
+            self.assertEqual(front["touch"]["area"], "head_front")
+            self.assertEqual(front["touch"]["duration_ms"], 199)
+            self.assertEqual(front["imu"], [0.0] * 6)
+
+            state.update_touch_input({"active": True, "area": "head_back", "force": 0.7}, now=10.25)
+            back = state.physical_input_payload(now=10.3)
+            self.assertTrue(back["touch"]["detected"])
+            self.assertEqual(back["touch"]["area"], "head_back")
+            self.assertEqual(back["touch"]["force"], 0.7)
+            expired = state.physical_input_payload(now=10.8)
+            self.assertFalse(expired["touch"]["detected"])
+            self.assertEqual(expired["touch"]["area"], "none")
+
+    def test_touch_input_rejects_unknown_area(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
+            with self.assertRaises(ValueError):
+                state.update_touch_input({"active": True, "area": "left"})
+
+    def test_force_is_limited_to_top_back_head_and_belly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
+            with self.assertRaises(ValueError):
+                state.update_touch_input({"active": True, "area": "hand_left", "force": 0.5})
+            state.update_touch_input({"active": True, "area": "belly", "force": 0.5})
+            self.assertEqual(state.physical_input_payload()["touch"]["force"], 0.5)
+
     def test_vision_relay_cache_is_shared_and_wakes_stream_readers(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))

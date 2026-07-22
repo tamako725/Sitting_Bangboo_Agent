@@ -82,7 +82,7 @@ select {
 .now-playing {
   display: grid;
   gap: 4px;
-  min-height: 82px;
+  min-height: 101px;
   margin-top: 15px;
   padding: 13px;
   background: rgba(4, 10, 13, .38);

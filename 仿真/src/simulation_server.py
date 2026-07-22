@@ -36,6 +36,13 @@ TOPICS = {
     "display": "/esp32/display_command",
     "speaker": "/esp32/speaker_command",
 }
+TOUCH_INPUT_TOPIC = "/bangboo/simulation/physical_input"
+TOUCH_AREAS = (
+    "head_front", "cheek_left", "cheek_right", "head_top", "head_back",
+    "belly", "butt_left", "butt_right", "hand_left", "hand_right",
+)
+FORCE_TOUCH_AREAS = {"head_top", "head_back", "belly"}
+TOUCH_HEARTBEAT_TTL_SECONDS = 0.45
 
 
 def clamp(value: float, limits: tuple[float, float]) -> float:
@@ -154,6 +161,83 @@ class SimulationState:
         self.agent_decision: dict | None = None
         self.agent_output: dict | None = None
         self.agent_api_error: str | None = "waiting for Agent API"
+        self.touch_active = False
+        self.touch_area = "none"
+        self.touch_force = 0.0
+        self.touch_started_at: float | None = None
+        self.touch_heartbeat_at: float | None = None
+        self.touch_sequence = 0
+
+    def update_touch_input(self, value: dict, now: float | None = None) -> None:
+        if not isinstance(value, dict) or not isinstance(value.get("active"), bool):
+            raise ValueError("active must be a boolean")
+        now = time.monotonic() if now is None else now
+        active = value["active"]
+        area = value.get("area", "none")
+        if active and area not in TOUCH_AREAS:
+            raise ValueError(f"area must be one of {TOUCH_AREAS}")
+        force = float(value.get("force", 0.0))
+        if not math.isfinite(force) or force < 0.0 or force > 1.0:
+            raise ValueError("force must be between 0 and 1")
+        if active and area not in FORCE_TOUCH_AREAS and force:
+            raise ValueError("force is unsupported for this touch area")
+        with self.lock:
+            if active:
+                if not self.touch_active or self.touch_area != area:
+                    self.touch_started_at = now
+                self.touch_active = True
+                self.touch_area = area
+                self.touch_force = force if area in FORCE_TOUCH_AREAS else 0.0
+                self.touch_heartbeat_at = now
+            else:
+                self.touch_active = False
+                self.touch_area = "none"
+                self.touch_force = 0.0
+                self.touch_started_at = None
+                self.touch_heartbeat_at = now
+
+    def _expire_touch_locked(self, now: float) -> None:
+        if (self.touch_active and self.touch_heartbeat_at is not None
+                and now - self.touch_heartbeat_at > TOUCH_HEARTBEAT_TTL_SECONDS):
+            self.touch_active = False
+            self.touch_area = "none"
+            self.touch_force = 0.0
+            self.touch_started_at = None
+
+    def _touch_value_locked(self, now: float) -> dict:
+        self._expire_touch_locked(now)
+        duration_ms = (int(max(0.0, now - self.touch_started_at) * 1000)
+                       if self.touch_active and self.touch_started_at is not None else 0)
+        heartbeat_age = (None if self.touch_heartbeat_at is None
+                         else round(max(0.0, now - self.touch_heartbeat_at), 3))
+        return {
+            "active": self.touch_active,
+            "area": self.touch_area,
+            "type": "stroke" if self.touch_active else "none",
+            "duration_ms": duration_ms,
+            "force": self.touch_force if self.touch_active else 0.0,
+            "force_supported": self.touch_active and self.touch_area in FORCE_TOUCH_AREAS,
+            "imu": [0.0] * 6,
+            "heartbeat_age_seconds": heartbeat_age,
+            "topic": TOUCH_INPUT_TOPIC,
+        }
+
+    def physical_input_payload(self, now: float | None = None) -> dict:
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            value = self._touch_value_locked(now)
+            self.touch_sequence += 1
+            return {
+                "schema_version": 1,
+                "source": "web_simulation",
+                "sequence": self.touch_sequence,
+                "touch": {
+                    "detected": value["active"], "type": value["type"],
+                    "area": value["area"], "duration_ms": value["duration_ms"],
+                    "force": value["force"],
+                },
+                "imu": list(value["imu"]),
+            }
 
     def _channel(self, name: str, payload: str, error: str | None = None) -> None:
         channel = self.channels[name]
@@ -223,6 +307,7 @@ class SimulationState:
     def snapshot(self) -> dict:
         now = time.monotonic()
         with self.lock:
+            touch_input = self._touch_value_locked(now)
             channels = {}
             for name, value in self.channels.items():
                 item = dict(value)
@@ -238,6 +323,7 @@ class SimulationState:
                 "physical_inputs": {"body_rad": dict(self.body_physical),
                                     "ears_degree": dict(self.ears_physical),
                                     "ear_transition_seconds": self.ear_transition_seconds},
+                "touch_input": touch_input,
                 "channels": channels,
                 "expression": {"active": self.expression_path is not None,
                                "name": self.expression_path.name if self.expression_path else None,
@@ -265,6 +351,14 @@ def create_ros_node(state: SimulationState):
             self.create_subscription(String, TOPICS["ears"], lambda msg: state.update_ears(msg.data), 10)
             self.create_subscription(String, TOPICS["display"], lambda msg: state.update_display(msg.data), 10)
             self.create_subscription(String, TOPICS["speaker"], lambda msg: state.update_speaker(msg.data), 10)
+            self.touch_publisher = self.create_publisher(String, TOUCH_INPUT_TOPIC, 10)
+            self.create_timer(0.05, self._publish_touch_input)
+
+        def _publish_touch_input(self):
+            message = String()
+            message.data = json.dumps(state.physical_input_payload(), ensure_ascii=False,
+                                      separators=(",", ":"))
+            self.touch_publisher.publish(message)
 
     return OutputReceiver()
 
@@ -386,6 +480,18 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data))); self.send_header("Cache-Control", "no-store")
         self.end_headers(); self.wfile.write(data)
 
+    def _request_json(self, limit: int = 4096) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as error:
+            raise ValueError("invalid Content-Length") from error
+        if length <= 0 or length > limit:
+            raise ValueError(f"JSON body must contain 1-{limit} bytes")
+        value = json.loads(self.rfile.read(length))
+        if not isinstance(value, dict):
+            raise ValueError("JSON body must be an object")
+        return value
+
     def _vision_frame(self) -> None:
         frame, captured_at, error = self.context.vision_snapshot()
         if frame is None:
@@ -447,10 +553,20 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/api/shutdown":
-            self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"}); return
-        self._json(HTTPStatus.ACCEPTED, {"ok": True, "message": "simulation stopping"})
-        self.context.stop()
+        path = urlparse(self.path).path
+        if path == "/api/touch-input":
+            try:
+                self.context.state.update_touch_input(self._request_json())
+            except (ValueError, json.JSONDecodeError) as error:
+                self._json(HTTPStatus.BAD_REQUEST,
+                           {"ok": False, "error": f"{type(error).__name__}: {error}"})
+                return
+            self._json(HTTPStatus.OK, {"ok": True}); return
+        if path == "/api/shutdown":
+            self.context.state.update_touch_input({"active": False})
+            self._json(HTTPStatus.ACCEPTED, {"ok": True, "message": "simulation stopping"})
+            self.context.stop(); return
+        self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -501,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     url = f"http://{args.host}:{args.port}"
     print(f"[simulation] web={url}", flush=True)
     print("[simulation] receiving " + ", ".join(TOPICS.values()), flush=True)
+    print(f"[simulation] publishing touch input {TOUCH_INPUT_TOPIC}", flush=True)
     if not args.no_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:

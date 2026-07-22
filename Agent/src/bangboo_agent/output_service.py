@@ -99,7 +99,7 @@ def output_worker(config: dict, stop_event) -> None:
     next_ear = next_display = 0.0
     filtered_ears = None
     filtered_at = time.monotonic()
-    last_action = last_audio = last_display = None
+    last_action = last_display = None
     decision = {}
     next_decision_read = 0.0
     next_snapshot = 0.0
@@ -111,9 +111,11 @@ def output_worker(config: dict, stop_event) -> None:
                 next_decision_read = started + 0.05
             decision_age = started - float(decision.get("monotonic_at", started))
             requested = decision.get("action_code", "M4U0I0E1")
+            requested_variant = decision.get("motion_variant")
             if decision_age > float(output_config["stale_decision_seconds"]):
                 requested = "COMMAND_STOP"
-            player.request(requested, started)
+                requested_variant = None
+            player.request(requested, started, requested_variant)
             sample = player.sample(started)
             targets = physical_targets(sample["joints"], float(output_config["ear_transition_seconds"]))
             dt = max(0.001, min(started - filtered_at, 0.1)); filtered_at = started
@@ -139,9 +141,9 @@ def output_worker(config: dict, stop_event) -> None:
                     next_display = started + display_period
                 if sample.get("code") != last_action:
                     if audio:
-                        publisher.send("speaker", f"play {audio}"); last_audio = audio
-                    elif last_audio:
-                        publisher.send("speaker", "stop"); last_audio = None
+                        publisher.send("speaker", f"play {audio}")
+                    else:
+                        publisher.send("speaker", "stop")
                     if not face and last_display:
                         publisher.send("display", "clear"); last_display = None
                     last_action = sample.get("code")
@@ -150,6 +152,7 @@ def output_worker(config: dict, stop_event) -> None:
             snapshot = {
                 "schema_version": 1, "hardware_enabled": bool(publisher),
                 "requested_action": requested, "active_action": sample.get("code"),
+                "requested_variant": requested_variant, "active_variant": sample.get("variant"),
                 "phase": sample["phase"], "frame": sample["frame"], "fps": sample["fps"],
                 "motion_path": sample["motion_path"], "expression_path": str(face) if face else None,
                 "audio_path": str(audio) if audio else None,

@@ -1,0 +1,15 @@
+{
+  "source": "《坐姿布动画交付文档》声音栏（2026-07-22 PDF）",
+  "rules": {
+    "M1U0I1E0": { "start_frame": 63 },
+    "M1U0I1E1": { "start_frame": 23 },
+    "M2U0I0E0": { "enabled": false },
+    "M2U0I0E1": { "start_frame": 87 },
+    "M2U0I1E0": { "start_frame": 69 },
+    "M2U0I1E1": { "start_frame": 20 },
+    "M2U1I0E0": { "enabled": false },
+    "M2U1I0E1": { "start_frame": 51 },
+    "M2U1I1E0": { "enabled": false },
+    "M2U1I1E1": { "start_frame": 88 }
+  }
+}

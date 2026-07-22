@@ -33,7 +33,7 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
 
 def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
                            no_camera: bool = False, no_audio: bool = False,
-                           no_api: bool = False) -> dict:
+                           no_api: bool = False, physical_simulation: bool = False) -> dict:
     result = deepcopy(config)
     if enable_hardware:
         result["output"]["enabled"] = True
@@ -43,4 +43,10 @@ def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
         result["audio_input"]["enabled"] = False
     if no_api:
         result["api"]["enabled"] = False
+    if physical_simulation:
+        result["physical_input"].update({
+            "enabled": True,
+            "backend": "ros2_simulation",
+            "publish_fps": 20.0,
+        })
     return result

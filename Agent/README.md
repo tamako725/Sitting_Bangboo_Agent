@@ -10,7 +10,7 @@ Agent负责：
 
 - B线：摄像头、人体/主用户、人脸、表情、对视、距离、手势和遮挡识别。
 - C线：麦克风、VAD、近场语音、ASR、语音情绪、关键词、语义意图、巨响和节拍事件。
-- D线：保留触摸、运动姿态和安全状态接口；当前明确禁用。
+- D线：生产配置默认禁用；网页联调时可显式启用ROS2仿真触摸输入。
 - Coordinator：只采集和标记B/C/D新鲜度，不做决策。
 - Decision：使用旧规则引擎产生M、E/U/I和动作码。
 - Output：读取动作包，播放BVH/表情/音频时间线，产生7电机目标；可选发布真实ROS2命令。
@@ -18,7 +18,7 @@ Agent负责：
 
 Agent不负责：
 
-- 网页中的动作选择或传感器注入。
+- 网页中的动作选择，以及任意或生产传感器数据注入；仅支持显式开启的、固定协议的ROS2网页触摸仿真。
 - 绕过决策直接执行任意动作的HTTP控制接口。
 - 修改、补全或自动迁移动作集资源。
 - D线硬件识别；必须另行实现适配器后才能启用。
@@ -33,7 +33,7 @@ Agent不负责：
                                                         |
 默认麦克风 -> C线：VAD + SenseVoice + BGE -------------|-> Coordinator
                                                         |      |
-D线占位（disabled） ------------------------------------┘      v
+D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
                                                    perception_snapshot.json
                                                                |
                                                                v
@@ -59,7 +59,7 @@ D线占位（disabled） ------------------------------------┘      v
 |---|---|
 | `line-b-camera` | 摄像头采集、MediaPipe/DeepFace、异步YOLO协调和标注JPEG |
 | `line-c-audio` | 麦克风采集、VAD、ASR、情绪、关键词和语义意图 |
-| `line-d-physical` | 当前周期发布D线禁用状态 |
+| `line-d-physical` | 默认发布D线禁用状态；仿真模式校验并接收ROS2网页触摸包 |
 | `perception-coordinator` | 汇总B/C/D并写感知快照 |
 | `decision-service` | 独占旧规则引擎并写决策快照 |
 | `physical-output` | 预载动作资源、生成软件输出；按安全门决定是否发布ROS2 |
@@ -147,11 +147,11 @@ C线核心算法位于 `legacy_audio.py`，输入适配与状态发布位于 `ad
 
 D线协议已保留以下结构：
 
-- `touch_state`：触摸存在、类型、区域、持续时间。
-- `physical_state`：移动、晃动、姿态、跌落及物理状态。
+- `touch_state`：触摸存在、类型、区域、持续时间、力度及力度是否可用。
+- `physical_state`：移动、晃动、姿态、跌落、物理状态及六轴IMU。
 - `safety_state.is_triggered`：规则决策的最高优先级安全输入。
 
-当前 `physical_input.enabled=false`、`backend="disabled"`。不能仅把配置改为 `true`；现有代码会主动报错并重启，以防把占位数据误当真实传感器。接入外设时应新增适配器，保持上述输出契约，再切换配置。
+生产配置保持 `physical_input.enabled=false`、`backend="disabled"`。不能仅把配置改为 `true`。网页联调时可用 `--physical-simulation` 临时启用 `ros2_simulation` 后端，订阅 `/bangboo/simulation/physical_input`；该覆盖不改写配置文件。仿真支持显示屏/正脸、左右侧脸、头顶、后脑勺、肚子、左右屁股和左右手共10个触摸点，六轴IMU固定为零并带0.5秒输入超时。头顶、后脑勺和肚子额外提供0–1归一化力度；其他区域的非零力度会被拒绝。超时、非零IMU、未知区域或无效JSON都不会进入决策。接入真实外设时仍应新增独立适配器并保持上述输出契约。
 
 ## 7. Coordinator与状态时效
 
@@ -166,7 +166,7 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 
 ## 8. 决策引擎
 
-`src/bangboo_agent/legacy_decision.py` 与旧工程 `decision_engine.py` 规则实现一致。`decision.py` 只是当前B/C/D快照到旧引擎参数的适配器，`decision_service.py` 是唯一的决策快照写入者。
+`src/bangboo_agent/legacy_decision.py` 保留旧工程 `decision_engine.py` 的规则结构，并接入了D线M3触觉通道。`decision.py` 负责当前B/C/D快照适配、触摸位置归一化和M3动作分支选择，`decision_service.py` 是唯一的决策快照写入者。
 
 旧引擎包含：
 
@@ -176,7 +176,7 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 - `M4IdleCycler`：保留的M4空闲循环逻辑。
 - `ActionSelector`：优先级、动作时长、候选确认和立即打断。
 
-决策输出包括：`M`、`E/U/I`、三个位、`action_code`、`action_name`、`audio_id`、事件、候选动作、输入序号和 `input_stale`。
+决策输出包括：`M`、`E/U/I`、三个位、`action_code`、`action_name`、`audio_id`、事件、候选动作、输入序号和 `input_stale`。触觉输入还会输出 `touch_area`、`touch_type`、`touch_force` 与 `motion_variant`。`M3U0I0E0` 中，后脑勺和左右屁股选择 `back`，其他有效触摸点选择 `front`；触摸释放后，已选分支会保持到该M3动作结束。
 
 当前服务固定10 Hz调用旧引擎。Coordinator快照超过1.5秒时，决策服务向引擎提供空线路数据并标记 `input_stale=true`。配置中的 `decision.update_fps` 和 `input_ttl_seconds` 当前有效；`candidate_hold_seconds`、`weak_interaction_hold_seconds`、`state_time_constant_seconds` 是保留字段，不会覆盖 `legacy_decision.py` 内部常量。
 
@@ -202,7 +202,7 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 
 - `MOTION/*.bvh` 按文件名中的帧范围起点排序。
 - 1段BVH视为 `once`。
-- 2段BVH视为 `entry + loop`。
+- 2段BVH通常视为 `entry + loop`；`M3U0I0E0` 例外，它通过 `clip_phases` 将两段绑定为互斥的 `front/back` 变体。
 - 3段及以上视为 `entry + loop... + exit`。
 - 切换带退出段的动作时，先播放当前动作exit，再激活待切换动作。
 - `expression_mapping.json` 按BVH阶段和局部帧范围选择PNG序列。
@@ -217,7 +217,7 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 - 没有MP3：不输出音频；若上个动作有音频，发布 `stop`。
 - `SAFETY_OVERRIDE` 和 `COMMAND_STOP`：进入软件安全零位。
 
-当前验证库存：32个动作标签、48个BVH、12个有效表情映射、15个MP3。
+当前验证库存（2026-07-22）：32个动作标签、51个BVH、25个有效表情映射、21个MP3。
 
 ## 10. BVH到7轴输出
 
@@ -271,7 +271,7 @@ right_pitch= +degrees(rightear_pitch_link)
 | right roll | -82.441406° | 19.775391° |
 | right pitch | -49.218750° | 34.453125° |
 
-右耳roll正上限19.775391°来自当前机械限制；换算中右耳roll使用负号、右耳pitch使用正号。
+右耳roll正上限19.775391°来自当前机械限制。左右耳roll都以同号下发；BVH骨骼局部X轴到关节坐标的取反已在BVH解析层完成，这里不再额外取反。左耳pitch下发取反，右耳pitch同号下发。
 
 如果决策快照超过2秒，输出服务把请求动作切换为 `COMMAND_STOP`。注意：终止Agent时只保证发送扬声器 `stop` 并关闭ROS上下文，不应把软件退出当作物理急停；真实系统仍必须有独立急停和下游超时归零机制。
 
@@ -339,7 +339,7 @@ right_pitch= +degrees(rightear_pitch_link)
 | `[paths]` | 动作库只读路径与runtime写入目录 |
 | `[camera]` | 启用、设备、镜像/旋转、模型、JPEG质量和重连退避 |
 | `[audio_input]` | ALSA设备、采样、VAD/ASR、模型、线程和语句时长 |
-| `[physical_input]` | D线占位；当前必须保持禁用 |
+| `[physical_input]` | D线生产默认、仿真topic、发布频率和0.5秒输入超时 |
 | `[coordinator]` | 汇总频率、B/C/D TTL与快照心跳 |
 | `[decision]` | 决策调用频率和输入TTL；其余字段为保留项 |
 | `[output]` | 硬件门、播放/发布频率、滤波、限制前过渡和topic |
@@ -386,6 +386,14 @@ cd /home/zero/桌面/bangboo_sitting_sp/Agent
 ./start.sh --enable-hardware
 ```
 
+### 网页抚摸联调
+
+```bash
+ROS_DOMAIN_ID=77 ./start.sh --enable-hardware --physical-simulation
+```
+
+仿真进程需使用相同的 `ROS_DOMAIN_ID`。独立Domain可避免实体硬件订阅到测试动作。
+
 ### 关闭部分输入/接口
 
 ```bash
@@ -418,6 +426,7 @@ ros2 topic echo /body_control/target
 ros2 topic echo /ear_servo/target
 ros2 topic echo /esp32/display_command
 ros2 topic echo /esp32/speaker_command
+ros2 topic echo /bangboo/simulation/physical_input
 ```
 
 未使用 `--enable-hardware` 时看不到Agent发布器属于正常行为。
@@ -452,7 +461,7 @@ curl -s http://127.0.0.1:8878/api/v1/decision | python3 -m json.tool
 curl -s http://127.0.0.1:8878/api/v1/output | python3 -m json.tool
 ```
 
-API没有POST控制接口，不能通过网页选择动作、伪造传感器或绕过硬件安全门。
+Agent API没有POST控制接口，不能通过它选择动作、写入决策或绕过硬件安全门。D线联调输入只经由显式启用的ROS2仿真后端。
 
 ## 16. 与网页仿真联调
 
@@ -460,17 +469,17 @@ API没有POST控制接口，不能通过网页选择动作、伪造传感器或�
 
 ```bash
 cd /home/zero/桌面/bangboo_sitting_sp/Agent
-./start.sh --enable-hardware
+ROS_DOMAIN_ID=77 ./start.sh --enable-hardware --physical-simulation
 ```
 
 终端二：
 
 ```bash
 cd /home/zero/桌面/bangboo_sitting_sp/仿真
-./start.sh
+ROS_DOMAIN_ID=77 ./start.sh
 ```
 
-仿真默认读取Agent的 `127.0.0.1:8878` API，并订阅四个ROS2话题。B线视频只在B面板显示；DECISION面板展示判定证据但不重复视频。仿真的“结束仿真”按钮不会停止Agent。
+仿真默认读取Agent的 `127.0.0.1:8878` API，订阅四个ROS2输出topic，并向 `/bangboo/simulation/physical_input` 发布D线触摸心跳。B线视频只在B面板显示；DECISION面板展示判定证据但不重复视频。“结束仿真”会先释放触摸再停止仿真服务，不会停止Agent。
 
 如果只需要检查感知/决策JSON和B线画面，不需要ROS2模型动作，可使用普通 `./start.sh` 启动Agent；此时仿真能看到API数据，但收不到四个ROS2输出topic。
 
@@ -499,7 +508,7 @@ Output service实际硬依赖 `action_code` 和 `monotonic_at`，不会导入决
 
 ### 接入D线
 
-实现新的physical adapter，输出现有 `touch_state/physical_state/safety_state/meta` 契约；验证真实数据后再修改 `[physical_input]`。不要直接删除禁用保护。
+实现新的physical adapter，输出现有 `touch_state/physical_state/safety_state/meta` 契约；验证真实数据后再修改 `[physical_input]`。保留 `disabled` 生产默认和未知后端拒绝保护，不要将 `ros2_simulation` 当作真实IMU或安全信号来源。
 
 ## 18. 常见日志与故障排查
 
@@ -572,7 +581,7 @@ ffmpeg是项目局部部署，只由 `start.sh` 注入PATH。Agent运行时可�
 | `legacy_vision.py` | 旧B线视觉算法 |
 | `adapters/audio.py` / `asr.py` | C线采集、状态和异步ASR |
 | `legacy_audio.py` | 旧C线算法与语义锚点 |
-| `adapters/physical.py` | D线禁用占位与未来接口 |
+| `adapters/physical.py` | D线禁用默认、ROS2仿真包校验、超时和未来真实外设接口 |
 | `coordinator.py` | B/C/D汇总和TTL |
 | `legacy_decision.py` | 旧规则决策算法 |
 | `decision.py` / `decision_service.py` | 当前快照适配、调度和唯一决策写入 |

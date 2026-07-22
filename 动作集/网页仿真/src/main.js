@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import URDFLoader from 'urdf-loader';
+import { timeAtActionFrame } from './audio-timing.js';
 import { convertBvhToMotion, createReferencePose, JOINT_NAMES, parseBvh } from './bvh.js';
 import { FaceDisplay } from './face-display.js';
 import './styles.css';
@@ -36,8 +37,12 @@ class MotionViewer {
     this.playlist = [];
     this.clipCache = new Map();
     this.emoteCache = new Map();
+    this.audio = new Audio();
+    this.audio.preload = 'auto';
+    this.audioOffset = 0;
+    this.audioStartTime = 0;
     this.playbackTime = 0;
-    this.playing = true;
+    this.playing = false;
     this.speed = 1;
     this.loadVersion = 0;
     this.lastPoseKey = null;
@@ -51,6 +56,7 @@ class MotionViewer {
       clip: document.querySelector('#clip-name'),
       detail: document.querySelector('#frame-detail'),
       emote: document.querySelector('#emote-detail'),
+      audio: document.querySelector('#audio-detail'),
       progress: document.querySelector('#progress'),
       currentTime: document.querySelector('#current-time'),
       totalTime: document.querySelector('#total-time'),
@@ -88,14 +94,20 @@ class MotionViewer {
   setupEvents() {
     addEventListener('resize', () => this.resize());
     this.elements.action.addEventListener('change', () => this.selectAction(this.elements.action.value));
-    this.elements.segment.addEventListener('change', () => this.selectSegment(this.elements.segment.value));
+    this.elements.segment.addEventListener('change', () => this.selectSegment(this.elements.segment.value, true));
     this.elements.play.addEventListener('click', () => this.togglePlayback());
     this.elements.restart.addEventListener('click', () => this.restart());
-    this.elements.speed.addEventListener('change', () => { this.speed = Number(this.elements.speed.value); });
+    this.elements.speed.addEventListener('change', () => {
+      this.speed = Number(this.elements.speed.value);
+      this.audio.playbackRate = this.speed;
+      this.syncAudio(true);
+    });
     this.elements.progress.addEventListener('input', () => {
       this.playbackTime = (Number(this.elements.progress.value) / 1000) * this.totalDuration();
       this.lastPoseKey = null;
+      this.syncAudio(true);
       this.updatePose();
+      if (this.playing) this.playAudio();
     });
 
     this.bindVisibilityButton('#toggle-model', () => this.robot);
@@ -124,7 +136,7 @@ class MotionViewer {
       this.populateActions();
       const firstWithEmote = library.actions.find((action) => action.emote) ?? library.actions[0];
       await this.selectAction(firstWithEmote.code);
-      this.setStatus('动作、模型与表情已就绪。');
+      this.setStatus('动作、模型、表情与音频已就绪，点击播放开始。');
     } catch (error) {
       console.error(error);
       this.setStatus(`初始化失败：${error.message}`, true);
@@ -156,17 +168,22 @@ class MotionViewer {
     this.elements.action.replaceChildren();
     this.library.actions.forEach((action) => {
       const emoteLabel = action.emote ? ' · 表情' : '';
-      this.elements.action.add(new Option(`${action.code} · ${action.clips.length} 段${emoteLabel}`, action.code));
+      const audioLabel = action.audio ? ' · 音频' : '';
+      this.elements.action.add(new Option(`${action.code} · ${action.clips.length} 段${emoteLabel}${audioLabel}`, action.code));
     });
     this.elements.action.disabled = false;
-    const { actionCount, clipCount, emoteActionCount } = this.library.summary;
-    this.elements.summary.textContent = `${actionCount} 个动作 · ${clipCount} 个 BVH · ${emoteActionCount} 套表情`;
+    const {
+      actionCount, clipCount, emoteActionCount, audioActionCount, documentedAudioRuleCount,
+    } = this.library.summary;
+    this.elements.summary.textContent = `${actionCount} 个动作 · ${clipCount} 个 BVH · ${emoteActionCount} 套表情 · ${audioActionCount} 段音频 · ${documentedAudioRuleCount} 条声音规定`;
   }
 
   async selectAction(code) {
     const action = this.library.actions.find((item) => item.code === code);
     if (!action) return;
     const version = ++this.loadVersion;
+    this.pauseAudio();
+    this.playing = false;
     this.setControlsEnabled(false);
     this.setStatus(`正在加载 ${code}…`);
     this.elements.action.value = code;
@@ -178,11 +195,16 @@ class MotionViewer {
       ]);
       if (version !== this.loadVersion) return;
       this.loadedAction = { ...action, clips, emoteData: emote };
+      this.loadAudio(action.audio);
       if (emote) this.faceDisplay.preload([...emote.frames.values()]);
       else this.faceDisplay.clear();
       this.populateSegments();
-      this.selectSegment('all');
-      this.setStatus(`${code} 已加载${emote ? '，表情同步已启用' : '，该动作无表情数据'}。`);
+      this.selectSegment('all', false);
+      const emoteStatus = emote ? '表情同步已启用' : '无表情数据';
+      const audioStatus = action.audio
+        ? `音频 ${action.audio.file} 已就绪，${this.audioTimingLabel(action.audio)}`
+        : this.missingAudioLabel(action.audioRule);
+      this.setStatus(`${code} 已加载，${emoteStatus}，${audioStatus}。点击播放开始。`);
     } catch (error) {
       if (version !== this.loadVersion) return;
       console.error(error);
@@ -228,31 +250,119 @@ class MotionViewer {
     this.elements.segment.value = 'all';
   }
 
-  selectSegment(value) {
+  loadAudio(audio) {
+    this.pauseAudio();
+    this.audio.removeAttribute('src');
+    this.audio.load();
+    this.audio.muted = false;
+    this.audio.loop = false;
+    this.audioOffset = 0;
+    this.audioStartTime = audio ? timeAtActionFrame(this.loadedAction.clips, audio.startFrame) : 0;
+    this.elements.audio.textContent = audio
+      ? `音频：${audio.file} · ${this.audioTimingLabel(audio)}`
+      : `音频：${this.missingAudioLabel(this.loadedAction?.audioRule)}`;
+    if (!audio) return;
+    this.audio.src = audio.url;
+    this.audio.playbackRate = this.speed;
+    this.audio.load();
+  }
+
+  audioTimingLabel(audio) {
+    return audio.timingSpecified ? `第 ${audio.startFrame} 帧起声` : '起声帧待补（暂从第 0 帧）';
+  }
+
+  missingAudioLabel(rule) {
+    if (rule?.enabled === false) return '文档规定无音频';
+    if (Number.isInteger(rule?.start_frame)) return `待补音频文件（已规定第 ${rule.start_frame} 帧起声）`;
+    return '该动作无对应文件，起声规定待补';
+  }
+
+  selectSegment(value, autoplay = false) {
     if (!this.loadedAction) return;
+    this.pauseAudio();
     this.playlist = value === 'all'
       ? [...this.loadedAction.clips]
       : [this.loadedAction.clips[Number(value)]].filter(Boolean);
+    this.audioOffset = value === 'all'
+      ? 0
+      : this.loadedAction.clips
+        .slice(0, Number(value))
+        .reduce((total, clip) => total + clip.motion.duration, 0);
     this.playbackTime = 0;
-    this.playing = true;
+    this.playing = autoplay;
     this.lastPoseKey = null;
-    this.elements.play.textContent = '暂停';
+    this.elements.play.textContent = autoplay ? '暂停' : '播放';
+    this.syncAudio(true);
     this.updatePose();
+    if (autoplay) this.playAudio();
   }
 
   togglePlayback() {
     if (!this.playlist.length) return;
-    if (!this.playing && this.playbackTime >= this.totalDuration() - 1e-6) this.playbackTime = 0;
+    if (!this.playing && this.playbackTime >= this.totalDuration() - 1e-6) {
+      this.playbackTime = 0;
+      this.lastPoseKey = null;
+    }
     this.playing = !this.playing;
     this.elements.play.textContent = this.playing ? '暂停' : '继续';
+    if (this.playing) this.playAudio();
+    else this.pauseAudio();
   }
 
   restart() {
+    this.pauseAudio();
     this.playbackTime = 0;
     this.playing = true;
     this.lastPoseKey = null;
     this.elements.play.textContent = '暂停';
+    this.syncAudio(true);
     this.updatePose();
+    this.playAudio();
+  }
+
+  pauseAudio() {
+    this.audio.pause();
+  }
+
+  syncAudio(force = false) {
+    if (!this.loadedAction?.audio || !this.audio.src) return;
+    const targetTime = this.audioOffset + this.playbackTime - this.audioStartTime;
+    if (targetTime < 0) {
+      this.audio.muted = true;
+      this.audio.loop = true;
+      if (force) {
+        try {
+          this.audio.currentTime = 0;
+        } catch {
+          // 元数据尚未加载时由后续播放同步补齐。
+        }
+      }
+      return;
+    }
+
+    const startingNow = this.audio.muted;
+    this.audio.muted = false;
+    this.audio.loop = false;
+    if (force || startingNow || Math.abs(this.audio.currentTime - targetTime) > 0.15) {
+      try {
+        this.audio.currentTime = targetTime;
+      } catch {
+        // 元数据尚未加载时由后续播放同步补齐。
+      }
+    }
+  }
+
+  async playAudio() {
+    if (!this.loadedAction?.audio || !this.audio.src) return;
+    this.audio.playbackRate = this.speed;
+    this.syncAudio(true);
+    try {
+      await this.audio.play();
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      console.error(error);
+      this.setStatus(`音频播放失败：${error.message}。请检查浏览器声音权限和系统默认输出设备。`, true);
+    }
   }
 
   totalDuration() {
@@ -383,13 +493,19 @@ class MotionViewer {
     if (this.playing && duration > 0) {
       this.playbackTime += delta * this.speed;
       if (this.playbackTime >= duration) {
-        if (this.elements.loop.checked) this.playbackTime %= duration;
+        if (this.elements.loop.checked) {
+          this.playbackTime %= duration;
+          this.syncAudio(true);
+          this.playAudio();
+        }
         else {
           this.playbackTime = duration;
           this.playing = false;
+          this.pauseAudio();
           this.elements.play.textContent = '重新播放';
         }
       }
+      this.syncAudio();
       this.updatePose();
     }
     this.controls.update();

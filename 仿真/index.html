@@ -24,6 +24,7 @@
         <div class="model-caption">
           <span id="model-status">正在加载模型…</span>
           <span id="active-motion">动作：—</span>
+          <span id="touch-model-hint">加载触摸点…</span>
         </div>
         <div class="joint-strip" id="joint-strip"></div>
       </section>
@@ -74,6 +75,42 @@
           </div>
         </section>
 
+        <section id="panel-d" class="card touch-card collapsible-card" data-panel="d">
+          <div class="card-heading">
+            <div><span class="line-tag touch">D 线</span><h2>仿真抚摸输入</h2></div>
+            <div class="card-tools">
+              <span id="touch-status" class="mini-status waiting">未抚摸</span>
+              <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-d-body" title="缩小 D 线窗口">−</button>
+            </div>
+          </div>
+          <div id="panel-d-body" class="card-body">
+            <div class="touch-controls" aria-label="触摸区域测试按钮">
+              <button id="touch-head-front" class="touch-button" type="button" data-touch-area="head_front">显示屏/正脸</button>
+              <button id="touch-cheek-left" class="touch-button" type="button" data-touch-area="cheek_left">左侧脸</button>
+              <button id="touch-cheek-right" class="touch-button" type="button" data-touch-area="cheek_right">右侧脸</button>
+              <button id="touch-head-top" class="touch-button force-capable" type="button" data-touch-area="head_top">头顶 · 力度</button>
+              <button id="touch-head-back" class="touch-button force-capable" type="button" data-touch-area="head_back">后脑勺 · 力度</button>
+              <button id="touch-belly" class="touch-button force-capable" type="button" data-touch-area="belly">肚子 · 力度</button>
+              <button id="touch-butt-left" class="touch-button" type="button" data-touch-area="butt_left">左屁股</button>
+              <button id="touch-butt-right" class="touch-button" type="button" data-touch-area="butt_right">右屁股</button>
+              <button id="touch-hand-left" class="touch-button" type="button" data-touch-area="hand_left">左手</button>
+              <button id="touch-hand-right" class="touch-button" type="button" data-touch-area="hand_right">右手</button>
+            </div>
+            <label class="force-control" for="touch-force">
+              <span>力度（仅头顶、后脑勺、肚子）</span>
+              <input id="touch-force" type="range" min="0" max="1" step="0.05" value="0.5" />
+              <strong id="touch-force-value">0.50</strong>
+            </label>
+            <div class="metrics compact-grid touch-metrics">
+              <div><span>仿真输入</span><strong id="touch-active">未触摸</strong></div>
+              <div><span>Agent 识别区域</span><strong id="touch-agent-area">—</strong></div>
+              <div><span>持续时间</span><strong id="touch-duration">0 ms</strong></div>
+              <div><span>Agent 力度</span><strong id="touch-agent-force">0.00</strong></div>
+              <div class="imu-metric"><span>六轴 IMU</span><strong id="touch-imu">0 0 0 0 0 0</strong></div>
+            </div>
+          </div>
+        </section>
+
         <section id="panel-decision" class="card decision-card collapsible-card" data-panel="decision">
           <div class="card-heading">
             <div><span class="line-tag decision">DECISION</span><h2>当前决策</h2></div>
@@ -90,6 +127,7 @@
                 <span id="evidence-eye">B 对视 —</span>
                 <span id="evidence-speech">C 语音 —</span>
                 <span id="evidence-intent">C 意图 —</span>
+                <span id="evidence-touch">D 触摸 —</span>
               </div>
               <div class="decision-audio-evidence">
                 <span class="audio-pulse" id="decision-audio-pulse"></span>
@@ -101,6 +139,7 @@
             <div class="decision-flow" aria-label="决策判定链">
               <div><span>B 视觉</span><strong id="decision-flow-b">等待</strong></div><b>→</b>
               <div><span>C 语音</span><strong id="decision-flow-c">等待</strong></div><b>→</b>
+              <div><span>D 触觉</span><strong id="decision-flow-d">等待</strong></div><b>→</b>
               <div><span>规则通道</span><strong id="decision-flow-rule">—</strong></div><b>→</b>
               <div><span>动作输出</span><strong id="decision-flow-output">—</strong></div>
             </div>

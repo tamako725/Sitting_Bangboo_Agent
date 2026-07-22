@@ -48,6 +48,8 @@ enabled = false
 backend = "disabled"
 device = "auto"
 publish_fps = 2.0
+simulation_topic = "/bangboo/simulation/physical_input"
+input_ttl_seconds = 0.5
 
 [coordinator]
 publish_fps = 10.0

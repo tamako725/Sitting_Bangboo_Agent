@@ -98,6 +98,20 @@ class ActionLibrary:
             self._mapping_cache[path] = json.loads(path.read_text(encoding="utf-8"))
         return self._mapping_cache[path]
 
+    def variant_motion(self, code: str, variant: str | None) -> tuple[Path | None, str | None]:
+        """Resolve mutually exclusive clips without treating them as entry/loop phases."""
+        if code != "M3U0I0E0":
+            return None, None
+        assets = self.actions.get(code)
+        mapping = self.mapping(assets.emote_mapping) if assets else None
+        clip_phases = mapping.get("clip_phases", {}) if mapping else {}
+        available = tuple(dict.fromkeys(clip_phases.values()))
+        selected = variant if variant in available else (available[0] if available else None)
+        if not assets or selected is None:
+            return None, None
+        path = next((item for item in assets.motions if clip_phases.get(item.name) == selected), None)
+        return path, selected
+
 
 @dataclass
 class _Joint:
@@ -233,36 +247,40 @@ class MotionPlayer:
         self.library = library
         self.blend_seconds = blend_seconds
         self.code: str | None = None
-        self.pending: str | None = None
+        self.variant: str | None = None
+        self.pending: tuple[str, str | None] | None = None
         self.segment_index = 0
         self.started_at = 0.0
         self.last_pose = np.zeros(7)
         self.blend_from = np.zeros(7)
         self.blend_at = 0.0
 
-    def _activate(self, code: str, now: float) -> None:
+    def _activate(self, code: str, now: float, variant: str | None = None) -> None:
         self.code = code
+        _, self.variant = self.library.variant_motion(code, variant)
         self.pending = None
         self.segment_index = 0
         self.started_at = now
         self.blend_from = self.last_pose.copy()
         self.blend_at = now
 
-    def request(self, code: str, now: float) -> None:
+    def request(self, code: str, now: float, variant: str | None = None) -> None:
+        _, selected_variant = self.library.variant_motion(code, variant)
         if code in {"SAFETY_OVERRIDE", "COMMAND_STOP"}:
             self._activate(code, now)
             return
-        if code == self.code or code == self.pending:
+        request = (code, selected_variant)
+        if request == (self.code, self.variant) or request == self.pending:
             return
         if self.code is None or self.code in {"SAFETY_OVERRIDE", "COMMAND_STOP"}:
-            self._activate(code, now); return
+            self._activate(code, now, selected_variant); return
         current = self.library.actions.get(self.code)
         if current and len(current.motions) >= 3 and self.segment_index < len(current.motions) - 1:
-            self.pending = code
+            self.pending = request
             self.segment_index = len(current.motions) - 1
             self.started_at = now
         else:
-            self._activate(code, now)
+            self._activate(code, now, selected_variant)
 
     def sample(self, now: float) -> dict:
         if self.code in {None, "SAFETY_OVERRIDE", "COMMAND_STOP"}:
@@ -272,32 +290,44 @@ class MotionPlayer:
             if assets is None or not assets.motions:
                 pose, phase, frame, fps, path = np.zeros(7), "unavailable", 0, 100.0, None
             else:
-                while True:
-                    path = assets.motions[self.segment_index]
+                variant_path, selected_variant = self.library.variant_motion(self.code, self.variant)
+                if variant_path is not None:
+                    path = variant_path
                     motion = self.library.motion(path)
                     elapsed = max(0.0, now - self.started_at)
-                    frame = int(elapsed * motion["fps"])
-                    if frame < len(motion["targets"]):
+                    frame = min(int(elapsed * motion["fps"]), len(motion["targets"]) - 1)
+                    pose = motion["targets"][frame]
+                    phase, fps = selected_variant, motion["fps"]
+                else:
+                    while True:
+                        path = assets.motions[self.segment_index]
+                        motion = self.library.motion(path)
+                        elapsed = max(0.0, now - self.started_at)
+                        frame = int(elapsed * motion["fps"])
+                        if frame < len(motion["targets"]):
+                            break
+                        phase_now = assets.phases[self.segment_index]
+                        if phase_now == "loop":
+                            frame %= len(motion["targets"])
+                            self.started_at = now - frame / motion["fps"]
+                            break
+                        if phase_now == "entry" and self.segment_index + 1 < len(assets.motions):
+                            self.segment_index += 1; self.started_at += motion["duration"]; continue
+                        if phase_now == "exit" and self.pending:
+                            target, target_variant = self.pending
+                            self._activate(target, now, target_variant)
+                            return self.sample(now)
+                        frame = len(motion["targets"]) - 1
                         break
-                    phase_now = assets.phases[self.segment_index]
-                    if phase_now == "loop":
-                        frame %= len(motion["targets"])
-                        self.started_at = now - frame / motion["fps"]
-                        break
-                    if phase_now == "entry" and self.segment_index + 1 < len(assets.motions):
-                        self.segment_index += 1; self.started_at += motion["duration"]; continue
-                    if phase_now == "exit" and self.pending:
-                        target = self.pending; self._activate(target, now); return self.sample(now)
-                    frame = len(motion["targets"]) - 1
-                    break
-                pose = motion["targets"][frame]
-                phase, fps = assets.phases[self.segment_index], motion["fps"]
+                    pose = motion["targets"][frame]
+                    phase, fps = assets.phases[self.segment_index], motion["fps"]
         if now - self.blend_at < self.blend_seconds and self.blend_seconds > 0:
             ratio = np.clip((now - self.blend_at) / self.blend_seconds, 0.0, 1.0)
             smooth = ratio * ratio * (3.0 - 2.0 * ratio)
             pose = self.blend_from + smooth * (pose - self.blend_from)
         self.last_pose = np.asarray(pose, dtype=np.float64)
-        return {"code": self.code, "phase": phase, "frame": int(frame), "fps": float(fps),
+        return {"code": self.code, "variant": self.variant, "phase": phase,
+                "frame": int(frame), "fps": float(fps),
                 "motion_path": str(path) if path else None, "joints": self.last_pose.copy()}
 
 
