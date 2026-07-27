@@ -228,7 +228,7 @@ PYTHONPATH=src python run_agent.py profiles remove known01 --yes
 - 2段BVH通常视为 `entry + loop`；`M3U0I0E0` 例外，它通过 `clip_phases` 将两段绑定为互斥的 `front/back` 变体。
 - 3段及以上视为 `entry + loop... + exit`。
 - 切换带退出段的动作时，先播放当前动作exit，再激活待切换动作。
-- `M1U0I1E0`、`M1U0I1E1`、`M2U0I1E0`、`M2U1I1E0`、`M2U1I1E1`、`M4U0I0E0`、`M4U0I0E1`、`M4U0I1E0` 使用各自动作目录内的专用 Lottie。
+- `M1U0I1E0`、`M1U0I1E1`、`M2U0I1E0`、`M2U1I1E0`、`M2U1I1E1`、`M3U1I1E0`、`M3U1I1E1`、`M4U0I0E0`、`M4U0I0E1`、`M4U0I1E0` 使用各自动作目录内的专用 Lottie。
 - 动作专用 Lottie 按 BVH 文件名中的全局帧起点逐帧锁定；超过 Lottie `[ip, op)` 后保持最后一个合法帧。
 - 其余每个可播放动作都必须存在于 `lottie-expression-mapping.json`；缺少专用 Lottie 或共享 profile 会使动作库校验失败，不会回退到旧 PNG。
 - profile 按 BVH phase/局部帧区间选择共享源码片段：`hold` 固定片段首帧，`source_time` 按 `source_fps / bvh_fps` 采样并循环，`fit` 将过渡首尾压配到动作区间。
@@ -245,7 +245,7 @@ PYTHONPATH=src python run_agent.py profiles remove known01 --yes
 - 没有MP3：不输出音频；若上个动作有音频，发布 `stop`。
 - `SAFETY_OVERRIDE` 和 `COMMAND_STOP`：进入软件安全零位。
 
-当前验证库存（2026-07-24）：30个实际动作目录、51个BVH、17个共享 Lottie profile、8个动作专用 Lottie、7个共享源码。
+当前验证库存（2026-07-27）：31个实际动作目录、55个BVH、17个共享 Lottie profile、10个动作专用 Lottie、7个共享源码。
 
 ## 10. BVH到7轴输出
 
@@ -274,11 +274,11 @@ M1在20秒互动窗口内保持M1，不因单次动作结束而提前切换到M4
 | 表情屏 | `/esp32/display_command` | `image <PNG绝对路径>`、`lottie <JSON绝对路径> <帧号>` 或 `clear` | 变化时，最高30 Hz |
 | 扬声器 | `/esp32/speaker_command` | `play <MP3绝对路径>` 或 `stop` | 动作变化或退出时 |
 
-PNG命令仅保留协议兼容；当前25个可播放动作均输出 Lottie。Lottie命令每当解析出的源码帧变化时发送，接收端应加载JSON并将动画直接定位到给定绝对帧；路径可能包含中文，帧号是最后一个空格后的十进制整数。
+PNG命令仅保留协议兼容；当前27个可播放动作均输出 Lottie。Lottie命令每当解析出的源码帧变化时发送，接收端应加载JSON并将动画直接定位到给定绝对帧；路径可能包含中文，帧号是最后一个空格后的十进制整数。
 
 共享普通 Lottie 是25 FPS，现有BVH均为约23.9998 FPS。`source_time` 通过动作帧时间计算源码帧，`fit` 通过动作区间计算过渡帧；两者始终由 BVH 主动 seek，并不让25 FPS时钟自行播放。真实ESP32或其主机桥接节点需另行适配该命令，本轮未修改ESP32工程。
 
-8个动作专用 Lottie 均为25 FPS，BVH约为24 FPS；运行时不按两个时钟换算，而是使用动作全局帧号直接 seek。单段 BVH 的全局起点为0；分段 BVH 从文件名中的范围起点继续，例如 `M4U0I0E0` 的三段从0、22、208帧继续，`M4U0I1E0` 从0、110、287帧继续。这样既避免循环段跳回表情第0帧，也保证睡眠唤醒直接从半梦半醒渐出表情第287帧开始。超过 Lottie 最后一个合法帧时保持末帧。`output_snapshot.json` 的 `display` 会记录 `motion_frame`、`motion_start_frame`、`action_frame`、源码帧率、实际驱动帧率和末帧策略。
+动作专用 Lottie 均为25 FPS，现有BVH约为24 FPS；运行时不按两个时钟换算，而是使用动作全局帧号直接 seek。单段 BVH 的全局起点为0；分段 BVH 从文件名中的范围起点继续，例如 `M3U1I1E0` 从0、108、168帧继续，`M3U1I1E1` 从0、122、182帧继续，`M4U0I0E0` 从0、22、208帧继续，`M4U0I1E0` 从0、110、287帧继续。这样既避免循环段跳回表情第0帧，也保证睡眠唤醒直接从半梦半醒渐出表情第287帧开始。超过 Lottie 最后一个合法帧时保持末帧。`output_snapshot.json` 的 `display` 会记录 `motion_frame`、`motion_start_frame`、`action_frame`、源码帧率、实际驱动帧率和末帧策略。
 
 身体方向换算：
 

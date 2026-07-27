@@ -79,20 +79,21 @@ assert.deepEqual(library.lottieCatalog.timing, {
 assert.equal(library.lottieCatalog.sourceCount, lottieCatalog.sources.size);
 assert.equal(library.lottieCatalog.profileCount, Object.keys(lottieCatalog.actions).length);
 assert.ok(library.referenceUrl, '必须找到全局参考动作');
-const directLottieCodes = new Set([
+const playableDirectLottieCodes = new Set([
   'M1U0I1E0', 'M1U0I1E1', 'M2U0I1E0', 'M2U1I1E0',
-  'M2U1I1E1', 'M4U0I0E0', 'M4U0I0E1', 'M4U0I1E0',
+  'M2U1I1E1', 'M3U1I1E0', 'M3U1I1E1', 'M4U0I0E0',
+  'M4U0I0E1', 'M4U0I1E0',
 ]);
 assert.deepEqual(
   new Set(library.actions
     .filter((action) => action.emote?.kind === 'lottie')
     .map((action) => action.code)),
-  directLottieCodes,
-  '8 个新动作专用 Lottie 必须替换旧 profile',
+  playableDirectLottieCodes,
+  '10 个可播放动作专用 Lottie 必须替换旧 profile',
 );
 assert.ok(
   library.actions
-    .filter((action) => !directLottieCodes.has(action.code))
+    .filter((action) => !playableDirectLottieCodes.has(action.code))
     .every((action) => action.emote?.kind === 'lottie-profile'),
   '非专用动作必须继续使用共享 Lottie profile',
 );
@@ -412,7 +413,7 @@ for (const action of library.actions) {
 }
 
 assert.equal(checkedPngFrames, 0, 'catalog 动作不得再加载 PNG mapping');
-assert.equal(checkedLottieFrames, 1512, '应验证 8 个新动作专用 Lottie 的全部帧');
+assert.equal(checkedLottieFrames, 1976, '应验证 10 个可播放动作专用 Lottie 的全部帧');
 assert.ok(checkedProfileFrames > 0, '必须逐帧验证共享 Lottie profile');
 assert.ok(checkedSharedLottieFrames > 0, '必须验证共享 Lottie 源码 metadata');
 

@@ -166,19 +166,23 @@ test('action API returns catalog profiles with only their required shared source
   assert.equal(action.emote.timing.frame_ranges, 'inclusive');
 });
 
-test('action API exposes the eight replacement animations as direct Lottie', async () => {
+test('action API exposes the ten replacement animations as direct Lottie', async () => {
   const library = await readActionLibrary();
   const direct = library.actions.filter(({ emote }) => emote?.kind === 'lottie');
   assert.deepEqual(
     direct.map(({ code }) => code),
     [
       'M1U0I1E0', 'M1U0I1E1', 'M2U0I1E0', 'M2U1I1E0',
-      'M2U1I1E1', 'M4U0I0E0', 'M4U0I0E1', 'M4U0I1E0',
+      'M2U1I1E1', 'M3U1I1E0', 'M3U1I1E1', 'M4U0I0E0',
+      'M4U0I0E1', 'M4U0I1E0',
     ],
   );
   assert.deepEqual(
     direct.map(({ label }) => label),
-    ['温和找人', '主动邀请关注', '温柔回应', '戒备偷看', '慌张害羞', '睡觉', '常态循环', '半梦半醒'],
+    [
+      '温和找人', '主动邀请关注', '温柔回应', '戒备偷看', '慌张害羞',
+      '害羞接受', '慌张被摸', '睡觉', '常态循环', '半梦半醒',
+    ],
   );
 });
 

@@ -85,6 +85,14 @@
     }
   },
   "actions": {
+    "M1U0I0E0": {
+      "label": "低能主动环境确认",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
     "M2U0I0E0": {
       "label": "低强度接收",
       "phases": {
@@ -241,24 +249,6 @@
           {"local_bvh_frames": [21, 33], "source": "serious", "clip": "active", "playback": "source_time"},
           {"local_bvh_frames": [34, 39], "source": "serious", "clip": "exit", "playback": "fit"},
           {"local_bvh_frames": [40, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
-        ]
-      }
-    },
-    "M3U1I1E0": {
-      "label": "害羞接受",
-      "phases": {
-        "entry": [
-          {"local_bvh_frames": [0, 17], "source": "normal", "clip": "cycle", "playback": "source_time"},
-          {"local_bvh_frames": [18, 24], "source": "happy", "clip": "enter", "playback": "fit"},
-          {"local_bvh_frames": [25, 36], "source": "happy", "clip": "active", "playback": "source_time"},
-          {"local_bvh_frames": [37, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
-        ],
-        "loop": [
-          {"local_bvh_frames": [0, null], "source": "happy", "clip": "active", "playback": "source_time"}
-        ],
-        "exit": [
-          {"local_bvh_frames": [0, 15], "source": "happy", "clip": "exit", "playback": "fit"},
-          {"local_bvh_frames": [16, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
         ]
       }
     },

@@ -55,10 +55,10 @@ def test_paths_resolve_outside_agent_but_action_library_is_not_copied():
 def test_all_bvh_and_expression_assets_are_valid():
     config = load_config(CONFIG)
     library = ActionLibrary(config["paths"]["action_library"])
-    # Two of the 32 logical labels have no assets, so Git does not materialize
-    # directories for them in a clean checkout.
-    assert len(library.actions) == 30
-    assert sum(len(item.motions) for item in library.actions.values()) == 51
+    # One of the 32 logical labels has no assets, so Git does not materialize
+    # its directory in a clean checkout.
+    assert len(library.actions) == 31
+    assert sum(len(item.motions) for item in library.actions.values()) == 55
     assert library.catalog_errors == []
     assert library.catalog_source_ids() == (
         "aggrieved", "dizzy", "excited", "happy", "normal", "serious", "sleepy",
@@ -67,7 +67,8 @@ def test_all_bvh_and_expression_assets_are_valid():
         code for code, assets in library.actions.items() if assets.emote_lottie
     } == {
         "M1U0I1E0", "M1U0I1E1", "M2U0I1E0", "M2U1I1E0",
-        "M2U1I1E1", "M4U0I0E0", "M4U0I0E1", "M4U0I1E0",
+        "M2U1I1E1", "M3U1I1E0", "M3U1I1E1", "M4U0I0E0",
+        "M4U0I0E1", "M4U0I1E0",
     }
     for assets in library.actions.values():
         for path in assets.motions:
@@ -482,6 +483,8 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert timing["end_behavior"] == "hold_last"
     assert checks["lottie_catalog"]["action_count"] == 17
     assert checks["lottie_catalog"]["source_count"] == 7
+    assert checks["lottie_timing"]["M3U1I1E0"]["frame_count"] == 193
+    assert checks["lottie_timing"]["M3U1I1E1"]["frame_count"] == 271
     sleep_timing = checks["lottie_timing"]["M4U0I0E0"]
     assert sleep_timing["frame_count"] == 240
     assert sleep_timing["sync_mode"] == "bvh_frame"
