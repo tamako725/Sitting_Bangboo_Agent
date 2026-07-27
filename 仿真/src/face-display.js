@@ -25,14 +25,14 @@ function createScreenGeometry() {
 
 export class FaceDisplay {
   constructor(robot) {
-    const canvas = document.createElement('canvas');
-    canvas.width = 640;
-    canvas.height = 262;
-    this.context = canvas.getContext('2d', { alpha: false });
-    this.texture = new THREE.CanvasTexture(canvas);
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 640;
+    this.canvas.height = 262;
+    this.context = this.canvas.getContext('2d', { alpha: false });
+    this.texture = new THREE.CanvasTexture(this.canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.minFilter = THREE.LinearFilter;
-    this.version = -1;
+    this.currentKey = null;
     this.clear();
 
     const link = robot.getLink?.('yaw_link')?.threeObject ?? robot.links?.yaw_link;
@@ -52,25 +52,34 @@ export class FaceDisplay {
     link.add(mount);
   }
 
-  show(url, version) {
-    if (!url || version === this.version) return;
-    this.version = version;
-    const image = new Image();
-    image.decoding = 'async';
-    image.onload = () => {
-      if (version !== this.version) return;
-      this.context.fillStyle = '#000';
-      this.context.fillRect(0, 0, 640, 262);
-      this.context.drawImage(image, 0, 0, 640, 262);
-      this.texture.needsUpdate = true;
+  showImage(image, key) {
+    if (!image || key === this.currentKey) return;
+    this.currentKey = key;
+    const draw = () => {
+      if (key !== this.currentKey || !image.naturalWidth) return;
+      this.drawSurface(image);
     };
-    image.src = url;
+    if (image.complete) draw();
+    else image.addEventListener('load', draw, { once: true });
+  }
+
+  showCanvas(canvas, key) {
+    if (!canvas || key === this.currentKey) return;
+    this.currentKey = key;
+    this.drawSurface(canvas);
+  }
+
+  drawSurface(surface) {
+    this.context.fillStyle = '#000';
+    this.context.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    this.context.drawImage(surface, 0, 0, this.canvas.width, this.canvas.height);
+    this.texture.needsUpdate = true;
   }
 
   clear() {
-    this.version = -1;
+    this.currentKey = null;
     this.context.fillStyle = '#000';
-    this.context.fillRect(0, 0, 640, 262);
+    this.context.fillRect(0, 0, this.canvas.width, this.canvas.height);
     this.texture.needsUpdate = true;
   }
 }

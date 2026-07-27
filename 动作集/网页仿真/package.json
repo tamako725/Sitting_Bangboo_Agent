@@ -8,9 +8,11 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "node --test tests/*.test.mjs",
     "verify": "node scripts/verify.mjs"
   },
   "dependencies": {
+    "lottie-web": "5.13.0",
     "three": "0.163.0",
     "urdf-loader": "0.12.6"
   },

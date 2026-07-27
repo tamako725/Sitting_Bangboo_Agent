@@ -43,6 +43,13 @@ TOUCH_AREAS = (
 )
 FORCE_TOUCH_AREAS = {"head_top", "head_back", "belly"}
 TOUCH_HEARTBEAT_TTL_SECONDS = 0.45
+ROS_CHANNEL_FRESH_SECONDS = 1.5
+ROS_WATCHDOG_STALE_SECONDS = 3.0
+ROS_WATCHDOG_RESTART_COOLDOWN_SECONDS = 5.0
+ROS_WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
+AGENT_API_FRESH_SECONDS = 1.5
+MAX_LOTTIE_BYTES = 2_000_000
+SHARED_LOTTIE_DIRECTORY = "邦布面部表情Lottie动画"
 
 
 def clamp(value: float, limits: tuple[float, float]) -> float:
@@ -92,15 +99,58 @@ def ears_to_model(payload: str) -> tuple[dict, dict, float | None]:
     return physical, model, transition
 
 
-def resolve_asset(root: Path, candidate: str, suffix: str) -> Path:
+def resolve_asset(root: Path | tuple[Path, ...], candidate: str, suffix: str) -> Path:
     path = Path(candidate).expanduser().resolve(strict=True)
-    try:
-        path.relative_to(root)
-    except ValueError as error:
-        raise ValueError("asset path is outside the configured action library") from error
+    roots = (root,) if isinstance(root, Path) else root
+    if not any(path.is_relative_to(allowed_root.resolve()) for allowed_root in roots):
+        raise ValueError("asset path is outside the configured asset roots")
     if not path.is_file() or path.suffix.lower() != suffix:
         raise ValueError(f"asset must be an existing {suffix} file")
     return path
+
+
+def load_lottie_metadata(path: Path) -> dict:
+    if path.stat().st_size > MAX_LOTTIE_BYTES:
+        raise ValueError(f"Lottie JSON exceeds {MAX_LOTTIE_BYTES} bytes")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid Lottie JSON: {error}") from error
+    if not isinstance(value, dict):
+        raise ValueError("Lottie JSON root must be an object")
+    if not isinstance(value.get("layers"), list) or not value["layers"]:
+        raise ValueError("Lottie JSON must contain at least one layer")
+    if not isinstance(value.get("assets", []), list):
+        raise ValueError("Lottie assets must be an array")
+    if any(isinstance(asset, dict) and (asset.get("p") or asset.get("u"))
+           for asset in value.get("assets", [])):
+        raise ValueError("Lottie JSON must be self-contained without external assets")
+
+    numbers = {}
+    for name in ("fr", "ip", "op", "w", "h"):
+        raw = value.get(name)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            raise ValueError(f"Lottie field {name!r} must be a finite number")
+        numbers[name] = float(raw)
+    if numbers["fr"] <= 0 or numbers["fr"] > 240:
+        raise ValueError("Lottie frame rate must be between 0 and 240")
+    if not numbers["ip"].is_integer() or not numbers["op"].is_integer():
+        raise ValueError("Lottie in/out points must be integer frames")
+    if numbers["op"] <= numbers["ip"]:
+        raise ValueError("Lottie out point must be greater than its in point")
+    if numbers["w"] <= 0 or numbers["h"] <= 0 or numbers["w"] > 8192 or numbers["h"] > 8192:
+        raise ValueError("Lottie dimensions must be between 1 and 8192 pixels")
+    frame_count = int(numbers["op"] - numbers["ip"])
+    if frame_count > 100_000:
+        raise ValueError("Lottie animation exceeds 100000 frames")
+    return {
+        "source_fps": numbers["fr"],
+        "in_point": int(numbers["ip"]),
+        "out_point": int(numbers["op"]),
+        "frame_count": frame_count,
+        "width": int(numbers["w"]),
+        "height": int(numbers["h"]),
+    }
 
 
 class HostAudioPlayer:
@@ -144,6 +194,10 @@ class HostAudioPlayer:
 class SimulationState:
     def __init__(self, action_root: Path, audio: HostAudioPlayer):
         self.action_root = action_root.resolve()
+        self.shared_lottie_root = (
+            self.action_root.parent / SHARED_LOTTIE_DIRECTORY
+        ).resolve()
+        self.lottie_roots = (self.action_root, self.shared_lottie_root)
         self.audio_player = audio
         self.lock = threading.Lock()
         self.joints = {name: 0.0 for name in JOINT_NAMES}
@@ -154,13 +208,22 @@ class SimulationState:
         self.channels = {name: {"received": False, "count": 0, "monotonic_at": None,
                                 "payload": None, "error": None} for name in TOPICS}
         self.expression_path: Path | None = None
-        self.expression_version = 0
+        self.expression_type: str | None = None
+        self.expression_frame: int | None = None
+        self.expression_metadata: dict | None = None
+        self.expression_asset_version = 0
+        self.expression_frame_sequence = 0
         self.audio_path: Path | None = None
         self.audio_version = 0
         self.agent_perception: dict | None = None
         self.agent_decision: dict | None = None
         self.agent_output: dict | None = None
         self.agent_api_error: str | None = "waiting for Agent API"
+        self.agent_api_updated_at: float | None = None
+        self.agent_hardware_output_since: float | None = None
+        self.ros_receiver_restart_count = 0
+        self.ros_receiver_last_restart_at: float | None = None
+        self.ros_receiver_last_restart_reason: str | None = None
         self.touch_active = False
         self.touch_area = "none"
         self.touch_force = 0.0
@@ -266,14 +329,45 @@ class SimulationState:
     def update_display(self, payload: str) -> None:
         try:
             command, _, argument = payload.strip().partition(" ")
-            if command.lower() == "clear":
+            command = command.lower()
+            metadata = None
+            frame = None
+            if command == "clear" and not argument:
                 path = None
-            elif command.lower() == "image" and argument:
+                expression_type = None
+            elif command == "image" and argument:
                 path = resolve_asset(self.action_root, argument, ".png")
+                expression_type = "image"
+            elif command == "lottie" and argument:
+                candidate, separator, frame_text = argument.rpartition(" ")
+                if not separator or not candidate:
+                    raise ValueError("expected 'lottie <json> <frame>'")
+                try:
+                    frame = int(frame_text)
+                except ValueError as error:
+                    raise ValueError("Lottie frame must be an integer") from error
+                path = resolve_asset(self.lottie_roots, candidate, ".json")
+                expression_type = "lottie"
+                with self.lock:
+                    if self.expression_type == "lottie" and self.expression_path == path:
+                        metadata = self.expression_metadata
+                metadata = metadata or load_lottie_metadata(path)
+                if frame < metadata["in_point"] or frame >= metadata["out_point"]:
+                    raise ValueError(
+                        "Lottie absolute frame must be between "
+                        f"{metadata['in_point']} and {metadata['out_point'] - 1}")
             else:
-                raise ValueError("expected 'image <png>' or 'clear'")
+                raise ValueError("expected 'image <png>', 'lottie <json> <frame>', or 'clear'")
             with self.lock:
-                self.expression_path = path; self.expression_version += 1
+                asset_changed = (self.expression_path != path
+                                 or self.expression_type != expression_type)
+                self.expression_path = path
+                self.expression_type = expression_type
+                self.expression_frame = frame
+                self.expression_metadata = metadata
+                if asset_changed:
+                    self.expression_asset_version += 1
+                self.expression_frame_sequence += 1
                 self._channel("display", payload)
         except Exception as error:
             with self.lock:
@@ -297,15 +391,78 @@ class SimulationState:
                 self._channel("speaker", payload, f"{type(error).__name__}: {error}")
 
     def update_agent(self, perception: dict | None, decision: dict | None,
-                     output: dict | None, error: str | None) -> None:
+                     output: dict | None, error: str | None,
+                     now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
         with self.lock:
             if perception is not None: self.agent_perception = perception
             if decision is not None: self.agent_decision = decision
-            if output is not None: self.agent_output = output
+            if output is not None:
+                self.agent_output = output
+                self.agent_api_updated_at = now
+                if output.get("hardware_enabled"):
+                    if self.agent_hardware_output_since is None:
+                        self.agent_hardware_output_since = now
+                else:
+                    self.agent_hardware_output_since = None
             self.agent_api_error = error
 
-    def snapshot(self) -> dict:
-        now = time.monotonic()
+    def ros_recovery_needed(self, now: float | None = None,
+                            stale_seconds: float = ROS_WATCHDOG_STALE_SECONDS) -> bool:
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            if (
+                self.agent_api_error is not None
+                or self.agent_api_updated_at is None
+                or now - self.agent_api_updated_at > AGENT_API_FRESH_SECONDS
+                or not self.agent_output
+                or not self.agent_output.get("hardware_enabled")
+                or self.agent_hardware_output_since is None
+            ):
+                return False
+            for name in ("body", "ears"):
+                received_at = self.channels[name]["monotonic_at"]
+                reference = (
+                    self.agent_hardware_output_since
+                    if received_at is None else received_at
+                )
+                if now - reference > stale_seconds:
+                    return True
+            return False
+
+    def record_ros_receiver_restart(self, reason: str,
+                                    now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            self.ros_receiver_restart_count += 1
+            self.ros_receiver_last_restart_at = now
+            self.ros_receiver_last_restart_reason = reason
+
+    def _agent_fallback_targets_locked(self, now: float) -> list[float] | None:
+        if (
+            self.agent_api_error is not None
+            or self.agent_api_updated_at is None
+            or now - self.agent_api_updated_at > AGENT_API_FRESH_SECONDS
+            or not self.agent_output
+            or not self.agent_output.get("hardware_enabled")
+        ):
+            return None
+        raw = (self.agent_output.get("targets") or {}).get("raw_joints_rad")
+        if not isinstance(raw, dict):
+            return None
+        try:
+            values = [float(raw[name]) for name in JOINT_NAMES]
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not all(math.isfinite(value) for value in values):
+            return None
+        return [
+            clamp(value, JOINT_LIMITS[name])
+            for name, value in zip(JOINT_NAMES, values)
+        ]
+
+    def snapshot(self, now: float | None = None) -> dict:
+        now = time.monotonic() if now is None else now
         with self.lock:
             touch_input = self._touch_value_locked(now)
             channels = {}
@@ -314,21 +471,40 @@ class SimulationState:
                 item["topic"] = TOPICS[name]
                 item["age_seconds"] = (None if value["monotonic_at"] is None
                                        else round(max(0.0, now - value["monotonic_at"]), 3))
-                item["fresh"] = item["age_seconds"] is not None and item["age_seconds"] < 1.5
+                item["fresh"] = (
+                    item["age_seconds"] is not None
+                    and item["age_seconds"] < ROS_CHANNEL_FRESH_SECONDS
+                )
                 channels[name] = item
+            targets = [self.joints[name] for name in JOINT_NAMES]
+            target_source = "ros2"
+            if not (channels["body"]["fresh"] and channels["ears"]["fresh"]):
+                fallback = self._agent_fallback_targets_locked(now)
+                if fallback is not None:
+                    targets = fallback
+                    target_source = "agent_api_fallback"
             return {
                 "schema_version": 1, "updated_at": time.time(),
                 "joint_names": list(JOINT_NAMES),
-                "targets": [self.joints[name] for name in JOINT_NAMES],
+                "targets": targets,
+                "target_source": target_source,
                 "physical_inputs": {"body_rad": dict(self.body_physical),
                                     "ears_degree": dict(self.ears_physical),
                                     "ear_transition_seconds": self.ear_transition_seconds},
                 "touch_input": touch_input,
                 "channels": channels,
-                "expression": {"active": self.expression_path is not None,
-                               "name": self.expression_path.name if self.expression_path else None,
-                               "version": self.expression_version,
-                               "url": f"/api/expression?v={self.expression_version}" if self.expression_path else None},
+                "expression": {
+                    "active": self.expression_path is not None,
+                    "type": self.expression_type,
+                    "name": self.expression_path.name if self.expression_path else None,
+                    "version": self.expression_asset_version,
+                    "asset_version": self.expression_asset_version,
+                    "frame_sequence": self.expression_frame_sequence,
+                    "frame": self.expression_frame,
+                    **(self.expression_metadata or {}),
+                    "url": (f"/api/expression?v={self.expression_asset_version}"
+                            if self.expression_path else None),
+                },
                 "audio": {"active": self.audio_path is not None,
                           "name": self.audio_path.name if self.audio_path else None,
                           "version": self.audio_version,
@@ -337,6 +513,11 @@ class SimulationState:
                           "error": self.audio_player.error},
                 "agent": {"perception": self.agent_perception, "decision": self.agent_decision,
                           "output": self.agent_output, "error": self.agent_api_error},
+                "ros_receiver": {
+                    "restart_count": self.ros_receiver_restart_count,
+                    "last_restart_at": self.ros_receiver_last_restart_at,
+                    "last_restart_reason": self.ros_receiver_last_restart_reason,
+                },
             }
 
 
@@ -361,6 +542,115 @@ def create_ros_node(state: SimulationState):
             self.touch_publisher.publish(message)
 
     return OutputReceiver()
+
+
+class RosReceiverManager:
+    """Own a restartable ROS node/executor without stopping the web process."""
+
+    def __init__(self, state: SimulationState, executor_type):
+        self.state = state
+        self.executor_type = executor_type
+        self.lock = threading.RLock()
+        self.node = None
+        self.executor = None
+        self.thread: threading.Thread | None = None
+        self.last_error: str | None = None
+
+    def _spin(self, executor) -> None:
+        try:
+            executor.spin()
+        except Exception as error:
+            self.last_error = f"{type(error).__name__}: {error}"
+            print(f"[simulation] ROS receiver stopped: {self.last_error}", flush=True)
+
+    def start(self) -> None:
+        with self.lock:
+            if self.thread is not None and self.thread.is_alive():
+                return
+            node = create_ros_node(self.state)
+            executor = self.executor_type()
+            executor.add_node(node)
+            thread = threading.Thread(
+                target=self._spin, args=(executor,),
+                name="ros2-receiver", daemon=True,
+            )
+            self.node = node
+            self.executor = executor
+            self.thread = thread
+            self.last_error = None
+            thread.start()
+
+    def is_alive(self) -> bool:
+        with self.lock:
+            return self.thread is not None and self.thread.is_alive()
+
+    def stop(self) -> None:
+        with self.lock:
+            executor, node, thread = self.executor, self.node, self.thread
+            self.executor = None
+            self.node = None
+            self.thread = None
+        if executor is not None:
+            try:
+                executor.shutdown(timeout_sec=1.0)
+            except Exception:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+
+class RosReceiverWatchdog:
+    """Rebuild the ROS receiver when Agent output is live but ROS is stale."""
+
+    def __init__(
+        self,
+        state: SimulationState,
+        receiver,
+        stale_seconds: float = ROS_WATCHDOG_STALE_SECONDS,
+        restart_cooldown_seconds: float = ROS_WATCHDOG_RESTART_COOLDOWN_SECONDS,
+    ):
+        self.state = state
+        self.receiver = receiver
+        self.stale_seconds = stale_seconds
+        self.restart_cooldown_seconds = restart_cooldown_seconds
+        self.last_restart_at = -math.inf
+
+    def check(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        thread_stopped = not self.receiver.is_alive()
+        ros_stale = self.state.ros_recovery_needed(now, self.stale_seconds)
+        if not thread_stopped and not ros_stale:
+            return False
+        if now - self.last_restart_at < self.restart_cooldown_seconds:
+            return False
+        reason = "executor thread stopped" if thread_stopped else "Agent API live, ROS body/ears stale"
+        print(f"[simulation] ROS receiver watchdog restarting: {reason}", flush=True)
+        self.last_restart_at = now
+        try:
+            self.receiver.restart()
+        except Exception as error:
+            failure = f"{reason}; restart failed: {type(error).__name__}: {error}"
+            self.state.record_ros_receiver_restart(failure, now)
+            print(f"[simulation] ROS receiver watchdog error: {failure}", flush=True)
+            return False
+        self.state.record_ros_receiver_restart(reason, now)
+        return True
+
+    def run(self, stopping) -> None:
+        while not stopping():
+            self.check()
+            deadline = time.monotonic() + ROS_WATCHDOG_CHECK_INTERVAL_SECONDS
+            while not stopping() and time.monotonic() < deadline:
+                time.sleep(0.05)
 
 
 class AgentApiPoller:
@@ -478,6 +768,7 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         data = path.read_bytes()
         self.send_response(HTTPStatus.OK); self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data))); self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers(); self.wfile.write(data)
 
     def _request_json(self, limit: int = 4096) -> dict:
@@ -541,8 +832,16 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             self._json(HTTPStatus.OK if fresh else HTTPStatus.SERVICE_UNAVAILABLE,
                        {"ok": fresh, "channels": state["channels"]}); return
         if path == "/api/expression":
-            with self.context.state.lock: asset = self.context.state.expression_path
-            self._asset(asset, "image/png"); return
+            with self.context.state.lock:
+                asset = self.context.state.expression_path
+                expression_type = self.context.state.expression_type
+            content_type = {
+                "image": "image/png",
+                "lottie": "application/json; charset=utf-8",
+            }.get(expression_type)
+            if content_type is None:
+                self._json(HTTPStatus.NOT_FOUND, {"error": "asset_not_available"}); return
+            self._asset(asset, content_type); return
         if path == "/api/audio":
             with self.context.state.lock: asset = self.context.state.audio_path
             self._asset(asset, "audio/mpeg"); return
@@ -596,10 +895,14 @@ def main(argv: list[str] | None = None) -> int:
     state = SimulationState(action_root, audio)
     context = WebContext(state, args.agent_api)
     rclpy.init(args=None)
-    node = create_ros_node(state)
-    executor = SingleThreadedExecutor(); executor.add_node(node)
-    ros_thread = threading.Thread(target=executor.spin, name="ros2-receiver", daemon=True)
-    ros_thread.start()
+    ros_receiver = RosReceiverManager(state, SingleThreadedExecutor)
+    ros_receiver.start()
+    watchdog = RosReceiverWatchdog(state, ros_receiver)
+    watchdog_thread = threading.Thread(
+        target=watchdog.run, args=(lambda: context.stopping,),
+        name="ros2-receiver-watchdog", daemon=True,
+    )
+    watchdog_thread.start()
     poller = AgentApiPoller(state, args.agent_api, lambda: context.stopping)
     poller_thread = threading.Thread(target=poller.run, name="agent-api-poller", daemon=True)
     poller_thread.start()
@@ -626,9 +929,10 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN)
         context.stop(); httpd.server_close(); audio.stop()
-        executor.shutdown(timeout_sec=1.0); node.destroy_node()
+        watchdog_thread.join(timeout=1.0)
+        ros_receiver.stop()
         if rclpy.ok(): rclpy.shutdown()
-        ros_thread.join(timeout=1.0); poller_thread.join(timeout=1.0); vision_thread.join(timeout=1.0)
+        poller_thread.join(timeout=1.0); vision_thread.join(timeout=1.0)
         print("[simulation] stopped", flush=True)
     return 0
 

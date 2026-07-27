@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import pickle
 import queue
@@ -8,8 +9,27 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
-from ..ipc import put_latest
+from ..ipc import drain_latest, put_latest
+
+
+def _identity_state(
+    status: str = "disabled",
+    *,
+    session_id: str | None = None,
+    stale: bool = False,
+) -> dict:
+    return {
+        "status": status,
+        "display_label": None,
+        "friendliness": {"score": 3.0, "tier": "清晰信号"},
+        "familiarity": {"coefficient": 1.0, "tier": "访客权限"},
+        "enrollment": "disabled" if status == "disabled" else "no_primary",
+        "profile_revision": 0,
+        "session_id": session_id,
+        "stale": stale,
+    }
 
 
 def _stamp(state: dict, status: str = "ok", error: str | None = None) -> dict:
@@ -21,7 +41,12 @@ def _stamp(state: dict, status: str = "ok", error: str | None = None) -> dict:
     return state
 
 
-def neutral_state(status: str = "disabled", error: str | None = None) -> dict:
+def neutral_state(
+    status: str = "disabled",
+    error: str | None = None,
+    *,
+    identity_status: str = "disabled",
+) -> dict:
     return _stamp({
         "person_present": False,
         "primary_user_detected": False,
@@ -29,11 +54,56 @@ def neutral_state(status: str = "disabled", error: str | None = None) -> dict:
         "face_emotion": "unknown",
         "eye_contact": False,
         "gesture": "none",
+        "hand_gesture": "none",
+        "hand_gesture_score": 0.0,
         "distance_trend": "unknown",
         "distance_level": "unknown",
         "confidence": 0.0,
         "target_horizontal": None,
+        "face_target_screen": None,
+        "identity": _identity_state(identity_status),
     }, status, error)
+
+
+def face_target_screen(
+    face_bbox,
+    frame_width: int,
+    frame_height: int,
+    horizontal_fov_degrees: float,
+) -> dict:
+    """Convert a face-box centre into normalized screen offsets and ray angles.
+
+    The image has already passed through the configured rotation and mirror.
+    Positive X/azimuth therefore means screen-right; positive Y/elevation
+    means screen-up. Square pixels are assumed when deriving vertical FOV.
+    """
+    width = float(frame_width)
+    height = float(frame_height)
+    horizontal_fov = float(horizontal_fov_degrees)
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError("camera frame dimensions must be positive")
+    if not math.isfinite(horizontal_fov) or not 0.0 < horizontal_fov < 180.0:
+        raise ValueError("camera.horizontal_fov_degrees must be between 0 and 180")
+    if not isinstance(face_bbox, (tuple, list)) or len(face_bbox) != 4:
+        raise ValueError("face_bbox must contain x1, y1, x2, y2")
+    x1, y1, x2, y2 = (float(value) for value in face_bbox)
+    if not all(math.isfinite(value) for value in (x1, y1, x2, y2)):
+        raise ValueError("face_bbox values must be finite")
+
+    center_x = (x1 + x2) * 0.5
+    center_y = (y1 + y2) * 0.5
+    focal_pixels = width * 0.5 / math.tan(math.radians(horizontal_fov) * 0.5)
+    vertical_fov = math.degrees(2.0 * math.atan(height * 0.5 / focal_pixels))
+    azimuth = math.degrees(math.atan((center_x - width * 0.5) / focal_pixels))
+    elevation = math.degrees(math.atan((height * 0.5 - center_y) / focal_pixels))
+    return {
+        "x_normalized": round((center_x / width - 0.5) * 2.0, 4),
+        "y_normalized": round((0.5 - center_y / height) * 2.0, 4),
+        "azimuth_degrees": round(azimuth, 4),
+        "elevation_degrees": round(elevation, 4),
+        "horizontal_fov_degrees": round(horizontal_fov, 4),
+        "vertical_fov_degrees": round(vertical_fov, 4),
+    }
 
 
 def _device_candidates(value) -> list[int | str]:
@@ -53,10 +123,16 @@ def _device_candidates(value) -> list[int | str]:
 class YoloInferenceWorker:
     """Original Bombu single-slot asynchronous YOLO subprocess."""
 
-    def __init__(self, model_name: str, confidence: float):
+    def __init__(self, model_name: str, confidence: float, inference_imgsz: int):
         worker_path = Path(__file__).with_name("yolo_process_worker.py")
         self._process = subprocess.Popen(
-            [sys.executable, str(worker_path), model_name, str(confidence)],
+            [
+                sys.executable,
+                str(worker_path),
+                model_name,
+                str(confidence),
+                str(inference_imgsz),
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             start_new_session=True,
@@ -142,14 +218,40 @@ class YoloInferenceWorker:
 class OpenCVCameraAdapter:
     """Current camera acquisition wrapped around the original full B-line recognizer."""
 
-    def __init__(self, config: dict):
+    def __init__(
+        self,
+        config: dict,
+        profile_config: dict,
+        identity_queue,
+        profile_result_queue,
+    ):
         from .. import legacy_vision as legacy
 
         self.legacy = legacy
         self.cv2 = legacy.cv2
         self.config = config
-        legacy.ensure_face_landmarker_model()
-        legacy.ensure_pose_landmarker_model()
+        self.profile_config = profile_config
+        self.identity_queue = identity_queue
+        self.profile_result_queue = profile_result_queue
+        self.profile_enabled = bool(profile_config.get("enabled", False))
+        self.camera_epoch = uuid.uuid4().hex
+        self.identity_sequence = 0
+        self.last_identity_publish_at = float("-inf")
+        self.last_identity_session_id: str | None = None
+        self.last_identity_primary_present: bool | None = None
+        self.identity_heartbeat_seconds = 0.5
+        self.latest_profile_result: dict | None = None
+        self.profile_received_at = 0.0
+        self.last_embedding_at = float("-inf")
+        self.recognition_interval = max(
+            0.1, float(profile_config.get("recognition_interval_seconds", 1.0))
+        )
+        self.profile_result_ttl = max(
+            0.1, float(profile_config.get("result_ttl_seconds", 2.0))
+        )
+        if not Path(config["face_landmarker_model"]).exists():
+            raise FileNotFoundError(config["face_landmarker_model"])
+        legacy.ensure_gesture_recognizer_model(config["gesture_recognizer_model"])
 
         face_options = legacy.mp_vision.FaceLandmarkerOptions(
             base_options=legacy.mp_tasks.BaseOptions(
@@ -162,31 +264,143 @@ class OpenCVCameraAdapter:
             min_tracking_confidence=legacy.FACE_MIN_TRACKING_CONFIDENCE,
         )
         self.face_landmarker = legacy.mp_vision.FaceLandmarker.create_from_options(face_options)
-        pose_options = legacy.mp_vision.PoseLandmarkerOptions(
+
+        face_scout_options = legacy.mp_vision.FaceLandmarkerOptions(
             base_options=legacy.mp_tasks.BaseOptions(
-                model_asset_path=str(config["pose_landmarker_model"])
+                model_asset_path=str(config["face_landmarker_model"])
+            ),
+            running_mode=legacy.mp_vision.RunningMode.IMAGE,
+            num_faces=1,
+            min_face_detection_confidence=legacy.FACE_MIN_DETECTION_CONFIDENCE,
+            min_face_presence_confidence=legacy.FACE_MIN_PRESENCE_CONFIDENCE,
+        )
+        self.face_scout_landmarker = legacy.mp_vision.FaceLandmarker.create_from_options(
+            face_scout_options
+        )
+        gesture_options = legacy.mp_vision.GestureRecognizerOptions(
+            base_options=legacy.mp_tasks.BaseOptions(
+                model_asset_path=str(config["gesture_recognizer_model"])
             ),
             running_mode=legacy.mp_vision.RunningMode.VIDEO,
-            num_poses=1,
-            min_pose_detection_confidence=legacy.POSE_MIN_DETECTION_CONFIDENCE,
-            min_pose_presence_confidence=legacy.POSE_MIN_PRESENCE_CONFIDENCE,
-            min_tracking_confidence=legacy.POSE_MIN_TRACKING_CONFIDENCE,
+            num_hands=1,
+            min_hand_detection_confidence=legacy.HAND_GESTURE_MIN_HAND_DETECTION_CONFIDENCE,
+            min_hand_presence_confidence=legacy.HAND_GESTURE_MIN_HAND_PRESENCE_CONFIDENCE,
+            min_tracking_confidence=legacy.HAND_GESTURE_MIN_TRACKING_CONFIDENCE,
         )
-        self.pose_landmarker = legacy.mp_vision.PoseLandmarker.create_from_options(pose_options)
+        self.gesture_recognizer = legacy.mp_vision.GestureRecognizer.create_from_options(
+            gesture_options
+        )
 
         self.tracker = legacy.PrimaryUserTracker()
-        self.emotion = legacy.EmotionRecognizer()
+        self.emotion = legacy.EmotionRecognizer(config["hsemotion_model"])
         self.eye_contact = legacy.EyeContactDetector()
-        self.gesture = legacy.GestureDetector()
+        self.hand_gesture = legacy.HandGestureRecognizer(self.gesture_recognizer)
+        self.face_embedding = (
+            legacy.FaceEmbeddingExtractor(
+                model_name=str(profile_config.get("recognition_model", "SFace")),
+                fallback_detector=str(
+                    profile_config.get("fallback_detector", "centerface")
+                ),
+            )
+            if self.profile_enabled
+            else None
+        )
         self.occlusion = legacy.CameraOcclusionDetector()
+        self.candidate_scout_last_time = 0.0
+        self.candidate_scout_cache: list[dict] = []
         self.previous_identity_version = self.tracker.identity_version
         self.started_at = time.time()
         self.last_timestamp_ms = -1
         self.capture = None
         self.device = None
         self.yolo_worker = YoloInferenceWorker(
-            str(config["yolo_model"]), legacy.CONF_THRESHOLD
+            str(config["yolo_model"]),
+            legacy.CONF_THRESHOLD,
+            int(config.get("yolo_inference_imgsz", legacy.YOLO_INFERENCE_IMGSZ)),
         )
+
+    def _session_id(self) -> str:
+        return f"{self.camera_epoch}:{self.tracker.identity_version}"
+
+    def _publish_identity_observation(
+        self,
+        *,
+        primary_present: bool,
+        face_area_ratio: float,
+        embedding,
+        face_jpeg: bytes | None,
+        monotonic_at: float,
+        captured_at: float,
+    ) -> str:
+        session_id = self._session_id()
+        state_changed = (
+            session_id != self.last_identity_session_id
+            or primary_present != self.last_identity_primary_present
+        )
+        should_publish = (
+            embedding is not None
+            or face_jpeg is not None
+            or state_changed
+            or monotonic_at - self.last_identity_publish_at
+            >= self.identity_heartbeat_seconds
+        )
+        if not should_publish:
+            return session_id
+        self.identity_sequence += 1
+        message = {
+            "session_id": session_id,
+            "sequence": self.identity_sequence,
+            "primary_present": primary_present,
+            "face_area_ratio": float(face_area_ratio),
+            "monotonic_at": monotonic_at,
+            "captured_at": captured_at,
+        }
+        if embedding is not None:
+            message["embedding"] = [float(value) for value in embedding]
+        if face_jpeg is not None:
+            message["face_jpeg"] = face_jpeg
+        put_latest(self.identity_queue, message)
+        self.last_identity_publish_at = monotonic_at
+        self.last_identity_session_id = session_id
+        self.last_identity_primary_present = primary_present
+        return session_id
+
+    def _current_identity(
+        self, session_id: str, primary_present: bool, monotonic_at: float
+    ) -> dict:
+        latest = drain_latest(self.profile_result_queue, None)
+        if latest is not None and latest.get("session_id") == session_id:
+            self.latest_profile_result = latest
+            self.profile_received_at = monotonic_at
+
+        if not self.profile_enabled:
+            return _identity_state("disabled", session_id=session_id)
+        if not primary_present:
+            return _identity_state("unknown", session_id=session_id)
+        if (
+            self.latest_profile_result is None
+            or self.latest_profile_result.get("session_id") != session_id
+        ):
+            return _identity_state("pending", session_id=session_id)
+        if monotonic_at - self.profile_received_at > self.profile_result_ttl:
+            return _identity_state("pending", session_id=session_id, stale=True)
+
+        allowed = {
+            "status",
+            "display_label",
+            "friendliness",
+            "familiarity",
+            "enrollment",
+            "profile_revision",
+            "session_id",
+        }
+        sanitized = {
+            key: value
+            for key, value in self.latest_profile_result.items()
+            if key in allowed
+        }
+        sanitized["stale"] = False
+        return sanitized
 
     def open(self) -> None:
         cv2 = self.cv2
@@ -205,7 +419,8 @@ class OpenCVCameraAdapter:
             self.capture.release()
             self.capture = None
         self.face_landmarker.close()
-        self.pose_landmarker.close()
+        self.face_scout_landmarker.close()
+        self.gesture_recognizer.close()
         self.yolo_worker.close()
 
     def _orient(self, frame):
@@ -233,6 +448,13 @@ class OpenCVCameraAdapter:
             is_primary = primary_user is not None and person["bbox"] == primary_user["bbox"]
             color = (0, 0, 255) if is_primary else (0, 255, 0)
             cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3 if is_primary else 1)
+            candidate_face = person.get("face_bbox")
+            if candidate_face is not None:
+                fx1, fy1, fx2, fy2 = (int(value) for value in candidate_face)
+                cv2.rectangle(
+                    annotated, (fx1, fy1), (fx2, fy2),
+                    (0, 255, 255) if is_primary else (255, 255, 0), 2 if is_primary else 1,
+                )
         if face_bbox is not None:
             fx1, fy1, fx2, fy2 = (int(value) for value in face_bbox)
             cv2.rectangle(annotated, (fx1, fy1), (fx2, fy2), (255, 235, 80), 2)
@@ -240,7 +462,7 @@ class OpenCVCameraAdapter:
                        5, (255, 235, 80), -1)
 
         overlay = annotated.copy()
-        cv2.rectangle(overlay, (0, 0), (900, 100), (0, 0, 0), -1)
+        cv2.rectangle(overlay, (0, 0), (900, 150), (0, 0, 0), -1)
         cv2.addWeighted(overlay, 0.5, annotated, 0.5, 0, annotated)
         lost = state.get("lost_for_seconds")
         lost_status = "" if lost is None else f"  lost_for={lost:.1f}s"
@@ -252,11 +474,24 @@ class OpenCVCameraAdapter:
             f"distance_trend={state['distance_trend']}  "
             f"distance_level={state['distance_level']}  gesture={state['gesture']}"
         )
-        target = state.get("target_horizontal")
-        target_text = "none" if target is None else f"{target:.2f}"
+        target = state.get("face_target_screen")
+        target_text = (
+            "none" if target is None
+            else f"az={target['azimuth_degrees']:.1f} el={target['elevation_degrees']:.1f}"
+        )
         line3 = (
             f"face_emotion={state['face_emotion']}  eye_contact={state['eye_contact']}  "
-            f"target_x={target_text}"
+            f"face_ray={target_text}"
+        )
+        line4 = (
+            f"hand_gesture={state['hand_gesture']}  "
+            f"score={state['hand_gesture_score']:.2f}"
+        )
+        identity = state.get("identity", {})
+        line5 = (
+            f"identity={identity.get('display_label') or identity.get('status', 'unknown')}  "
+            f"friendliness={identity.get('friendliness', {}).get('score', 3.0):.2f}  "
+            f"familiarity={identity.get('familiarity', {}).get('coefficient', 1.0):.1f}"
         )
         cv2.putText(annotated, line1, (10, 25), cv2.FONT_HERSHEY_SIMPLEX,
                     0.55, (255, 255, 255), 1)
@@ -264,6 +499,10 @@ class OpenCVCameraAdapter:
                     0.55, (0, 255, 255), 1)
         cv2.putText(annotated, line3, (10, 75), cv2.FONT_HERSHEY_SIMPLEX,
                     0.55, (0, 200, 255), 1)
+        cv2.putText(annotated, line4, (10, 100), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (255, 220, 100), 1)
+        cv2.putText(annotated, line5, (10, 125), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (180, 255, 180), 1)
         quality = max(35, min(95, int(self.config.get("jpeg_quality", 78))))
         ok, encoded = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
@@ -281,49 +520,96 @@ class OpenCVCameraAdapter:
         cv2 = self.cv2
         frame_height, frame_width = frame.shape[:2]
         now = time.time()
+        monotonic_now = time.monotonic()
         raw_timestamp_ms = int((now - self.started_at) * 1000)
         timestamp_ms = max(raw_timestamp_ms, self.last_timestamp_ms + 1)
         self.last_timestamp_ms = timestamp_ms
 
-        # Match bombu_live_demo.py: enqueue the newest frame and consume the
-        # most recent completed detection without blocking this visual loop.
+        # Candidate face scouting is throttled, except for the current primary.
+        should_scout_candidates = (
+            now - self.candidate_scout_last_time
+            >= legacy.CANDIDATE_FACE_SCOUT_INTERVAL_SECONDS
+        )
+        if should_scout_candidates:
+            self.candidate_scout_last_time = now
+        new_candidate_scout_cache = []
+
         self.yolo_worker.submit(frame)
         persons = []
         for detection in self.yolo_worker.latest_persons():
             bbox = detection["bbox"]
+            area_ratio = legacy.compute_area_ratio(bbox, frame_width, frame_height)
+            face_bbox = None
+            face_area_ratio = 0.0
+            if area_ratio > legacy.AREA_THRESHOLD:
+                is_current_primary = (
+                    self.tracker.primary_user is not None
+                    and legacy.compute_iou(
+                        self.tracker.primary_user["bbox"], bbox
+                    ) > legacy.IOU_MATCH_THRESHOLD
+                )
+                if is_current_primary or should_scout_candidates:
+                    face_bbox = legacy.detect_candidate_face_bbox(
+                        frame, bbox, self.face_scout_landmarker
+                    )
+                    if face_bbox is not None:
+                        face_area_ratio = legacy.compute_area_ratio(
+                            face_bbox, frame_width, frame_height
+                        )
+                    new_candidate_scout_cache.append({
+                        "bbox": bbox,
+                        "face_area_ratio": face_area_ratio,
+                    })
+                else:
+                    face_area_ratio = legacy.lookup_cached_face_area_ratio(
+                        self.candidate_scout_cache, bbox
+                    )
             persons.append({
                 "bbox": bbox,
-                "area_ratio": legacy.compute_area_ratio(bbox, frame_width, frame_height),
+                "area_ratio": area_ratio,
+                "face_bbox": face_bbox,
+                "face_area_ratio": face_area_ratio,
                 "conf": detection["conf"],
             })
 
-        primary = self.tracker.update(persons, legacy.AREA_THRESHOLD, now)
+        if should_scout_candidates:
+            self.candidate_scout_cache = new_candidate_scout_cache
+
+        primary = self.tracker.update(persons, legacy.FACE_AREA_THRESHOLD, now)
         distance_trend = self.tracker.get_distance_trend()
-        distance_level = self.tracker.get_distance_level(frame_height)
+        distance_level = self.tracker.get_distance_level()
         person_present = bool(persons)
-        is_occluded, _ = self.occlusion.update(frame, person_present, now)
+        primary_face_area_ratio = (
+            primary.get("face_area_ratio", 0.0) if primary is not None else 0.0
+        )
+        is_occluded, _ = self.occlusion.update(
+            frame, person_present, now, primary_face_area_ratio
+        )
 
         if self.tracker.identity_version != self.previous_identity_version:
             self.emotion.reset()
             self.eye_contact.reset()
-            self.gesture.reset()
+            self.hand_gesture.reset()
             self.previous_identity_version = self.tracker.identity_version
 
         face_detected = False
         face_emotion = "unknown"
         eye_contact = False
         gesture = "none"
+        hand_gesture = "none"
+        hand_gesture_score = 0.0
         head_pose = None
         face_bbox = None
+        face_embedding = None
+        face_jpeg = None
 
         if primary is not None:
             crop_box = legacy.crop_primary_user_region(frame, primary["bbox"])
             cropped_bgr, landmarks = legacy.detect_face_landmarks(
                 frame, crop_box, self.face_landmarker, timestamp_ms
             )
-            # Keep the original alias and drawing order. The old pipeline drew
-            # face landmarks before DeepFace and drew head direction before Pose.
-            cropped_display = cropped_bgr
+            # Debug drawing must never contaminate HSEmotion/SFace/gesture input.
+            cropped_display = cropped_bgr.copy()
             if landmarks is not None:
                 face_detected = True
                 legacy.draw_face_landmarks_manual(cropped_display, landmarks)
@@ -333,8 +619,9 @@ class OpenCVCameraAdapter:
                 )
                 cx1, cy1, _, _ = crop_box
                 face_bbox = (cx1 + x1, cy1 + y1, cx1 + x2, cy1 + y2)
+                face_only_crop = cropped_bgr[y1:y2, x1:x2]
                 face_emotion = self.emotion.maybe_update(
-                    cropped_bgr[y1:y2, x1:x2], now
+                    face_only_crop, now
                 )
                 eye_contact, head_pose = self.eye_contact.update(
                     landmarks, crop_w, crop_h, now
@@ -342,70 +629,140 @@ class OpenCVCameraAdapter:
                 if head_pose is not None:
                     cv2.line(cropped_display, head_pose["nose_2d"],
                              head_pose["direction_end_2d"], (0, 220, 255), 2)
+                if (
+                    self.face_embedding is not None
+                    and face_only_crop.size > 0
+                    and monotonic_now - self.last_embedding_at
+                    >= self.recognition_interval
+                ):
+                    eye_points = legacy.estimate_eye_centers_from_landmarks(
+                        landmarks, crop_w, crop_h, offset_x=x1, offset_y=y1
+                    )
+                    face_embedding = self.face_embedding.extract(
+                        face_only_crop, eye_points=eye_points
+                    )
+                    self.last_embedding_at = monotonic_now
+                    if (
+                        face_embedding is not None
+                        and bool(self.profile_config.get("store_photos", False))
+                    ):
+                        ok, encoded = cv2.imencode(".jpg", face_only_crop)
+                        if ok:
+                            face_jpeg = encoded.tobytes()
             else:
                 face_emotion = self.emotion.maybe_update(None, now)
                 eye_contact, head_pose = self.eye_contact.update(None, 0, 0, now)
 
             if is_occluded:
                 gesture = "cover_camera"
-            else:
-                crop_h, crop_w = cropped_display.shape[:2]
-                pose = legacy.detect_pose_landmarks(
-                    cropped_display, self.pose_landmarker, timestamp_ms
+                hand_gesture, hand_gesture_score = self.hand_gesture.update(
+                    None, now, timestamp_ms
                 )
-                if pose is not None:
-                    legacy.draw_wrist_and_shoulder_manual(cropped_display, pose)
-                gesture, _ = self.gesture.update(pose, crop_w, crop_h, now)
-        elif is_occluded:
-            gesture = "cover_camera"
+            else:
+                hand_gesture, hand_gesture_score = self.hand_gesture.update(
+                    cropped_bgr, now, timestamp_ms
+                )
         else:
-            gesture, _ = self.gesture.update(None, 0, 0, now)
+            if is_occluded:
+                gesture = "cover_camera"
+            hand_gesture, hand_gesture_score = self.hand_gesture.update(
+                None, now, timestamp_ms
+            )
 
         state = legacy.build_vision_state(
             person_present, primary, self.tracker, distance_trend, distance_level,
             face_detected, face_emotion, eye_contact, gesture,
+            hand_gesture, hand_gesture_score,
         )
-        center_x = None
-        if face_bbox is not None:
-            center_x = ((face_bbox[0] + face_bbox[2]) * 0.5 / frame_width - 0.5) * 2.0
+        face_target = (
+            face_target_screen(
+                face_bbox,
+                frame_width,
+                frame_height,
+                float(self.config.get("horizontal_fov_degrees", 90.0)),
+            )
+            if face_bbox is not None else None
+        )
         state.update({
-            "target_horizontal": round(center_x, 3) if center_x is not None else None,
+            "target_horizontal": (
+                round(face_target["x_normalized"], 3)
+                if face_target is not None else None
+            ),
+            "face_target_screen": face_target,
             "lost_for_seconds": (
                 round(now - self.tracker.lost_since, 3)
                 if self.tracker.lost_since is not None else None
             ),
             "device": str(self.device),
-            "recognizer": "legacy_bombu_async_yolov8_mediapipe_deepface",
+            "recognizer": "yolov8_mediapipe_face_gesture_hsemotion",
         })
+        session_id = self._publish_identity_observation(
+            primary_present=primary is not None,
+            face_area_ratio=primary_face_area_ratio,
+            embedding=face_embedding,
+            face_jpeg=face_jpeg,
+            monotonic_at=monotonic_now,
+            captured_at=now,
+        )
+        state["identity"] = self._current_identity(
+            session_id, primary is not None, monotonic_now
+        )
         stamped = _stamp(state)
         return stamped, self._jpeg(frame, persons, primary, face_bbox, stamped)
 
 
-def camera_worker(config: dict, output_queue, video_queue, stop_event) -> None:
-    if not config["enabled"]:
-        put_latest(output_queue, neutral_state())
+def camera_worker(
+    config: dict,
+    output_queue,
+    video_queue,
+    identity_queue,
+    profile_result_queue,
+    stop_event,
+) -> None:
+    camera_config = config["camera"]
+    profile_config = config["user_library"]
+    if not camera_config["enabled"]:
+        put_latest(
+            output_queue,
+            neutral_state(
+                identity_status="disabled"
+                if not profile_config.get("enabled", False)
+                else "unknown"
+            ),
+        )
         stop_event.wait()
         return
-    if config["backend"] != "opencv":
-        raise ValueError(f"unsupported camera backend: {config['backend']}")
-    delay = float(config["reconnect_min_seconds"])
+    if camera_config["backend"] != "opencv":
+        raise ValueError(f"unsupported camera backend: {camera_config['backend']}")
+    delay = float(camera_config["reconnect_min_seconds"])
     while not stop_event.is_set():
         adapter = None
         try:
-            adapter = OpenCVCameraAdapter(config)
+            adapter = OpenCVCameraAdapter(
+                camera_config,
+                profile_config,
+                identity_queue,
+                profile_result_queue,
+            )
             adapter.open()
-            delay = float(config["reconnect_min_seconds"])
+            delay = float(camera_config["reconnect_min_seconds"])
             while not stop_event.is_set():
                 state, jpeg = adapter.read()
                 put_latest(output_queue, state)
-                if config.get("share_annotated_frames", True):
+                if camera_config.get("share_annotated_frames", True):
                     put_latest(video_queue, (state["meta"]["captured_at"], jpeg))
         except Exception as error:
             put_latest(output_queue, neutral_state(
-                "reconnecting", f"{type(error).__name__}: {error}"
+                "reconnecting",
+                f"{type(error).__name__}: {error}",
+                identity_status="pending"
+                if profile_config.get("enabled", False)
+                else "disabled",
             ))
             stop_event.wait(delay)
-            delay = min(float(config["reconnect_max_seconds"]), delay * 2.0)
+            delay = min(
+                float(camera_config["reconnect_max_seconds"]), delay * 2.0
+            )
         finally:
             if adapter is not None:
                 adapter.close()

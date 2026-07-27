@@ -8,3 +8,4 @@ __pycache__/
 runtime/*.json
 runtime/*.tmp
 runtime/*.log
+private/user_library/

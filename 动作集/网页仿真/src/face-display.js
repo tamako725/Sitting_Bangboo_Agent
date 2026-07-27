@@ -1,7 +1,10 @@
 import * as THREE from 'three';
+import lottie from 'lottie-web/build/player/lottie_light_canvas';
 
 const SCREEN_WIDTH = 0.148;
 const SCREEN_HEIGHT = SCREEN_WIDTH * (262 / 640);
+const CANVAS_WIDTH = 640;
+const CANVAS_HEIGHT = 262;
 
 function screenGeometry() {
   const halfWidth = SCREEN_WIDTH / 2;
@@ -26,11 +29,13 @@ export class FaceDisplay {
     this.robot = robot;
     this.currentKey = null;
     this.imageCache = new Map();
+    this.lottieAnimation = null;
+    this.lottieAnimations = new Map();
+    this.activeLottieSource = null;
+    this.lottieReady = false;
+    this.pendingLottieFrame = 0;
     this.canvas = document.createElement('canvas');
-    this.canvas.width = 640;
-    this.canvas.height = 262;
-    this.context = this.canvas.getContext('2d', { alpha: false });
-    this.context.imageSmoothingEnabled = true;
+    this.resetDrawingContext();
     this.texture = new THREE.CanvasTexture(this.canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.minFilter = THREE.LinearFilter;
@@ -61,6 +66,7 @@ export class FaceDisplay {
   }
 
   show(frame) {
+    if (this.lottieAnimation) return;
     if (!frame?.url || frame.key === this.currentKey) return;
     this.currentKey = frame.key;
     const image = this.imageFor(frame.url);
@@ -79,9 +85,107 @@ export class FaceDisplay {
     frames.forEach((frame) => { if (frame?.url) this.imageFor(frame.url); });
   }
 
-  clear() {
-    if (this.currentKey === null) return;
+  preparePngSequence() {
+    this.destroyLottie();
     this.currentKey = null;
+    this.resetDrawingContext();
+    this.drawBlack();
+  }
+
+  loadLottie(animationData) {
+    this.loadLottieSources([{
+      id: 'direct',
+      animationData,
+    }]);
+  }
+
+  loadLottieSources(sources) {
+    this.destroyLottie();
+    this.currentKey = null;
+    this.lottieReady = false;
+    this.pendingLottieFrame = 0;
+    this.resetDrawingContext();
+    this.drawBlack();
+
+    this.activeLottieSource = sources[0]?.id ?? null;
+    sources.forEach(({ id, animationData }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = CANVAS_WIDTH;
+      canvas.height = CANVAS_HEIGHT;
+      const context = canvas.getContext('2d', { alpha: false });
+      context.fillStyle = '#000';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      const surface = {
+        id,
+        canvas,
+        context,
+        player: null,
+        ready: false,
+        pendingFrame: 0,
+        listeners: null,
+      };
+      const player = lottie.loadAnimation({
+        renderer: 'canvas',
+        loop: false,
+        autoplay: false,
+        animationData: structuredClone(animationData),
+        rendererSettings: {
+          context,
+          clearCanvas: true,
+          preserveAspectRatio: 'xMidYMid meet',
+          dpr: 1,
+        },
+      });
+      const drawActiveSurface = () => {
+        if (this.activeLottieSource === id) this.drawLottieSurface(surface);
+      };
+      const showPendingFrame = () => {
+        if (this.lottieAnimations.get(id) !== surface) return;
+        surface.ready = true;
+        player.goToAndStop(surface.pendingFrame, true);
+        drawActiveSurface();
+      };
+      player.addEventListener('drawnFrame', drawActiveSurface);
+      player.addEventListener('DOMLoaded', showPendingFrame);
+      surface.player = player;
+      surface.listeners = { drawActiveSurface, showPendingFrame };
+      this.lottieAnimations.set(id, surface);
+    });
+    this.lottieAnimation = this.lottieAnimations.get('direct')?.player ?? null;
+  }
+
+  showLottie(frameIndex) {
+    this.showLottieSource('direct', frameIndex);
+  }
+
+  showLottieSource(sourceId, frameIndex) {
+    const surface = this.lottieAnimations.get(sourceId);
+    if (!surface) return;
+    const key = `lottie:${sourceId}:${frameIndex}`;
+    if (key === this.currentKey) return;
+    this.currentKey = key;
+    this.activeLottieSource = sourceId;
+    this.pendingLottieFrame = frameIndex;
+    surface.pendingFrame = frameIndex;
+    this.lottieReady = surface.ready;
+    if (surface.ready) {
+      surface.player.goToAndStop(frameIndex, true);
+      this.drawLottieSurface(surface);
+    }
+  }
+
+  drawLottieSurface(surface) {
+    if (this.activeLottieSource !== surface.id) return;
+    this.context.fillStyle = '#000';
+    this.context.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    this.context.drawImage(surface.canvas, 0, 0, this.canvas.width, this.canvas.height);
+    this.texture.needsUpdate = true;
+  }
+
+  clear() {
+    this.destroyLottie();
+    this.currentKey = null;
+    this.resetDrawingContext();
     this.drawBlack();
   }
 
@@ -99,5 +203,30 @@ export class FaceDisplay {
       this.imageCache.set(url, image);
     }
     return this.imageCache.get(url);
+  }
+
+  destroyLottie() {
+    for (const surface of this.lottieAnimations.values()) {
+      const { drawActiveSurface, showPendingFrame } = surface.listeners ?? {};
+      if (drawActiveSurface) {
+        surface.player.removeEventListener('drawnFrame', drawActiveSurface);
+      }
+      if (showPendingFrame) {
+        surface.player.removeEventListener('DOMLoaded', showPendingFrame);
+      }
+      surface.player.destroy();
+    }
+    this.lottieAnimations.clear();
+    this.lottieAnimation = null;
+    this.lottieListeners = null;
+    this.activeLottieSource = null;
+    this.lottieReady = false;
+  }
+
+  resetDrawingContext() {
+    this.canvas.width = CANVAS_WIDTH;
+    this.canvas.height = CANVAS_HEIGHT;
+    this.context = this.canvas.getContext('2d', { alpha: false });
+    this.context.imageSmoothingEnabled = true;
   }
 }

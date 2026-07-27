@@ -8,7 +8,7 @@ import time
 
 import numpy as np
 
-from ..asr import AsyncSenseVoice, UtteranceSegmenter
+from ..asr import AsyncSenseVoice, UtteranceSegmenter, _install_torchaudio_compat
 from ..ipc import put_latest
 
 
@@ -152,6 +152,7 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
     if config["backend"] != "arecord":
         raise ValueError(f"unsupported audio backend: {config['backend']}")
 
+    _install_torchaudio_compat()
     from .. import legacy_audio as legacy
     import torch
     from silero_vad import load_silero_vad

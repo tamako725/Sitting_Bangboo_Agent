@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import URDFLoader from 'urdf-loader';
+import { ExpressionDisplay } from './expression-display.js';
 import { FaceDisplay } from './face-display.js';
+import { FaceTargetOverlay } from './face-target-overlay.js';
 import './styles.css';
 
 const JOINTS = ['pitch_link', 'roll_link', 'yaw_link', 'leftear_pitch_link', 'leftear_roll_link', 'rightear_pitch_link', 'rightear_roll_link'];
@@ -24,6 +26,35 @@ const $ = (id) => document.getElementById(id);
 const yesNo = (value) => value == null ? '—' : value === 'unknown' ? '未知' : value ? '是' : '否';
 const shown = (value, fallback = '—') => value == null || value === '' ? fallback : String(value);
 const fixed = (value, digits = 2) => Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : '—';
+const IDENTITY_STATUS_LABELS = {
+  disabled: "身份库未启用",
+  pending: "识别中",
+  unknown: "未知用户",
+  recognized: "已识别",
+};
+const ENROLLMENT_LABELS = {
+  disabled: "未启用",
+  no_primary: "等待主用户",
+  waiting_duration: "等待互动时长",
+  waiting_interaction: "等待有效互动",
+  waiting_quality: "等待人脸质量",
+  enrolled: "已注册",
+  recognized: "已有档案",
+  failed: "注册失败",
+};
+const M_REASON_LABELS = {
+  primary_user_detected: "检测到主用户",
+  "distance_trend=approaching": "用户正在靠近",
+  loud_noise: "检测到巨响",
+  "beat_detected(刚开始)": "检测到节拍开始",
+  environmental_play_just_detected: "检测到环境播放事件",
+  command_stop_just_detected: "检测到停止指令",
+  "safety_state.is_triggered": "物理安全状态已触发",
+  "无信号(默认兜底)": "当前没有有效交互信号，进入默认待机",
+  M2: "检测到非接触互动信号",
+};
+const STATE_POLL_INTERVAL_MS = 20;
+let expressionDisplay = null;
 
 class Viewer {
   constructor() {
@@ -34,6 +65,7 @@ class Viewer {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.robot = null;
     this.face = null;
+    this.faceTargetOverlay = new FaceTargetOverlay();
     this.targets = new Float64Array(7);
     this.current = new Float64Array(7);
     this.touchHotspots = [];
@@ -59,6 +91,8 @@ class Viewer {
         robot.rotation.x = -Math.PI / 2;
         this.robot = robot;
         this.face = new FaceDisplay(robot);
+        this.faceTargetOverlay.attach(robot);
+        expressionDisplay?.refreshFace();
         this.scene.add(robot);
         this.addTouchHotspots();
         this.installTouchInteraction();
@@ -137,6 +171,10 @@ class Viewer {
     if (Array.isArray(values) && values.length === 7) this.targets.set(values.map(Number));
   }
 
+  setFaceTarget(observation) {
+    this.faceTargetOverlay.observe(observation);
+  }
+
   resize() {
     const host = $('viewport');
     const width = Math.max(1, host.clientWidth);
@@ -155,6 +193,7 @@ class Viewer {
       this.current[index] += (this.targets[index] - this.current[index]) * blend;
       this.robot.setJointValue(name, this.current[index]);
     });
+    this.faceTargetOverlay.animate(now, dt);
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
   }
@@ -168,9 +207,18 @@ try {
   viewer = {
     face: null,
     setTargets() {},
+    setFaceTarget() {},
     load() { return Promise.reject(error); },
   };
 }
+let expressionRenderError = null;
+expressionDisplay = new ExpressionDisplay({
+  image: $('expression-image'),
+  lottieContainer: $('expression-lottie'),
+  faceProvider: () => viewer.face,
+  onError: (error) => { expressionRenderError = error.message; },
+  onReady: () => { expressionRenderError = null; },
+});
 const jointStrip = $('joint-strip');
 LABELS.forEach((label, index) => {
   const item = document.createElement('div');
@@ -179,7 +227,6 @@ LABELS.forEach((label, index) => {
 });
 
 let stopped = false;
-let lastExpression = -1;
 let lastAudio = -1;
 let browserAudioEnabled = false;
 let visionReconnectTimer = null;
@@ -219,6 +266,47 @@ function setStatus(element, text, kind = 'ok') {
   element.className = `${element.classList.contains('status-pill') ? 'status-pill' : 'mini-status'} ${kind}`;
 }
 
+function identityPresentation(identity = {}) {
+  const status = shown(identity.status, "unknown");
+  const recognized = status === "recognized";
+  const stale = Boolean(identity.stale);
+  const statusLabel = stale ? "身份结果已过期" : (IDENTITY_STATUS_LABELS[status] ?? status);
+  const label = recognized ? shown(identity.display_label, "已识别用户") : statusLabel;
+  const friendliness = identity.friendliness ?? {};
+  const familiarity = identity.familiarity ?? {};
+  return {
+    status,
+    statusLabel,
+    label,
+    recognized,
+    stale,
+    friendliness: fixed(friendliness.score, 2) + " · " + shown(friendliness.tier),
+    familiarity: fixed(familiarity.coefficient, 2) + " · " + shown(familiarity.tier),
+    enrollment: ENROLLMENT_LABELS[identity.enrollment] ?? shown(identity.enrollment),
+    revision: identity.profile_revision == null ? "—" : "r" + identity.profile_revision,
+  };
+}
+
+function renderIdentity(identity) {
+  const view = identityPresentation(identity);
+  const kind = view.stale ? "bad" : view.recognized ? "ok" : "waiting";
+  setStatus($("identity-status"), view.statusLabel, kind);
+  $("identity-label").textContent = view.label;
+  $("identity-friendliness").textContent = view.friendliness;
+  $("identity-familiarity").textContent = view.familiarity;
+  $("identity-enrollment").textContent = view.enrollment;
+  $("identity-revision").textContent = view.revision;
+  if (view.status === "disabled") {
+    $("identity-note").textContent = "身份库当前未启用；决策按中立友好度 3.0 运行。";
+  } else if (view.recognized) {
+    $("identity-note").textContent = view.label + " 已匹配；仅展示脱敏标签和关系分数。";
+  } else if (view.stale) {
+    $("identity-note").textContent = "最近身份结果已过期；决策暂时按中立用户处理。";
+  } else {
+    $("identity-note").textContent = "尚未匹配已知档案；不会在界面暴露人脸特征或内部用户 ID。";
+  }
+}
+
 function renderVision(perception) {
   const line = perception?.lines?.B;
   const data = lineData(perception, 'B');
@@ -231,6 +319,7 @@ function renderVision(perception) {
   $('vision-gesture').textContent = shown(data.gesture);
   $('vision-distance').textContent = shown(data.distance_level);
   $('vision-confidence').textContent = fixed(data.confidence, 3);
+  renderIdentity(data.identity);
   if (meta.status === 'ok' && line?.available) {
     $('vision-placeholder').hidden = true;
     $('vision-image').classList.add('visible');
@@ -286,6 +375,65 @@ function setEvidence(id, label, value, active) {
   element.classList.toggle('active', Boolean(active));
 }
 
+function humanizeMReason(reason) {
+  const raw = shown(reason);
+  if (M_REASON_LABELS[raw]) return M_REASON_LABELS[raw];
+  if (raw.startsWith("touch_detected(")) return "检测到触摸：" + raw.slice(15, -1);
+  if (raw.startsWith("physical_state=")) return "物理状态：" + raw.split("=", 2)[1];
+  if (raw.startsWith("keyword=")) return "检测到关键词：" + raw.split("=", 2)[1];
+  if (raw.startsWith("semantic_intent=")) return "语义意图：" + raw.split("=", 2)[1];
+  if (raw.startsWith("hand_gesture=")) return "检测到手势：" + raw.split("=", 2)[1];
+  if (raw.startsWith("speech_detected")) return "检测到面向机器人的语音";
+  if (raw.startsWith("cover_camera")) return "摄像头被持续遮挡";
+  return raw;
+}
+
+function humanizeStimulus(value) {
+  const raw = shown(value);
+  const direct = {
+    touch: "触摸",
+    loud_noise: "巨响",
+    keyword: "关键词",
+    shaking_intense: "剧烈晃动",
+  };
+  if (direct[raw]) return direct[raw];
+  if (raw.startsWith("gesture:")) return "手势：" + raw.slice(8);
+  if (raw.startsWith("intent:")) return "语义意图：" + raw.slice(7);
+  if (raw.startsWith("emotion:face:")) return "面部情绪：" + raw.slice(13);
+  if (raw.startsWith("emotion:speech:")) return "语音情绪：" + raw.slice(15);
+  if (raw.startsWith("physical_edge:")) return "物理状态：" + raw.slice(14);
+  return raw;
+}
+
+function setReasonText(id, values) {
+  const items = Array.isArray(values) ? values.filter(Boolean) : [];
+  const text = items.length ? items.join("；") : "无";
+  const element = $(id);
+  element.textContent = text;
+  element.title = text;
+}
+
+function renderStimuli(values) {
+  const container = $("decision-stimuli");
+  container.replaceChildren();
+  container.removeAttribute("aria-label");
+  const items = Array.isArray(values) ? values.filter(Boolean) : [];
+  if (!items.length) {
+    const empty = document.createElement("em");
+    empty.textContent = "本帧无新增刺激";
+    container.append(empty);
+    return;
+  }
+  container.setAttribute("aria-label", items.map(humanizeStimulus).join("、"));
+  items.forEach((value) => {
+    const chip = document.createElement("span");
+    chip.textContent = humanizeStimulus(value);
+    chip.title = value;
+    chip.setAttribute("role", "listitem");
+    container.append(chip);
+  });
+}
+
 function renderDecision(decision, perception) {
   const bLine = perception?.lines?.B;
   const cLine = perception?.lines?.C;
@@ -301,6 +449,8 @@ function renderDecision(decision, perception) {
   const intent = shown(speech.semantic_intent, 'none');
   const hasIntent = intent !== 'none' && intent !== '—';
   const hasSpeechEvidence = speaking || Boolean(speech.asr_text);
+  const identity = { ...(vision.identity ?? {}), ...(decision?.identity ?? {}) };
+  const identityView = identityPresentation(identity);
 
   $('decision-code').textContent = actionCode;
   $('decision-name').textContent = actionName;
@@ -316,6 +466,7 @@ function renderDecision(decision, perception) {
   setEvidence('evidence-speech', 'C 语音', speaking ? '活动' : hasSpeechEvidence ? '已识别' : '否', hasSpeechEvidence);
   setEvidence('evidence-intent', 'C 意图', intent, hasIntent);
   setEvidence('evidence-touch', 'D 触摸', touch.touch_detected ? touchAreaLabel(touch.touch_area) : '否', touch.touch_detected);
+  setEvidence("evidence-identity", "身份", identityView.label, identityView.recognized && !identityView.stale);
   $('decision-audio-pulse').classList.toggle('active', speaking);
   const rms = Math.max(0, Number(speech.rms) || 0);
   $('decision-audio-level').style.width = `${Math.min(100, Math.sqrt(rms / 4000) * 100).toFixed(1)}%`;
@@ -325,6 +476,27 @@ function renderDecision(decision, perception) {
   $('decision-flow-d').textContent = dLine?.available ? touch.touch_detected ? `抚摸${touchAreaLabel(touch.touch_area)}` : '静止' : '不可用';
   $('decision-flow-rule').textContent = shown(decision?.channel);
   $('decision-flow-output').textContent = actionCode;
+
+  $("decision-engine-name").textContent = shown(decision?.decision_engine);
+  $("decision-m-reason").textContent = humanizeMReason(decision?.m_reason);
+  const friendlinessValue = decision?.friendliness_score_used;
+  const friendlinessUsed = friendlinessValue == null ? Number.NaN : Number(friendlinessValue);
+  $("decision-identity-modulation").textContent = Number.isFinite(friendlinessUsed)
+    ? identityView.label + " · 友好度 " + friendlinessUsed.toFixed(2)
+    : identityView.statusLabel + " · 按中立 3.00";
+  $("decision-candidate").textContent = shown(decision?.candidate_action, "无");
+  const summaryReasons = Array.isArray(decision?.eui_reasons) ? decision.eui_reasons.filter(Boolean) : [];
+  $("decision-reason-summary").textContent = summaryReasons.length
+    ? summaryReasons.slice(0, 4).join("；")
+    : "当前没有持续影响 E/U/I 的原因";
+  $("decision-reason-summary").title = summaryReasons.join("；");
+  const byDimension = decision?.eui_reasons_by_dimension ?? {};
+  ["E", "U", "I"].forEach((dimension) => {
+    const reason = byDimension[dimension] ?? {};
+    setReasonText("decision-" + dimension.toLowerCase() + "-ambient", reason.ambient);
+    setReasonText("decision-" + dimension.toLowerCase() + "-impulse", reason.impulse);
+  });
+  renderStimuli(decision?.fired_stimuli);
 
   const events = Object.entries(decision?.events ?? {}).filter(([, active]) => active).map(([name]) => name);
   $('decision-detail').textContent = `通道 ${shown(decision?.channel)} · 触摸 ${touchAreaLabel(decision?.touch_area ?? 'none')} · 片段 ${shown(decision?.motion_variant, '无')} · 事件 ${events.length ? events.join('、') : '无'} · 输入${decision?.input_stale ? '已过期' : '有效'}`;
@@ -344,20 +516,16 @@ function renderChannels(channels) {
 
 function renderMedia(state) {
   const expression = state.expression ?? {};
-  if (expression.version !== lastExpression) {
-    lastExpression = expression.version;
-    if (expression.active) {
-      const url = `${expression.url}&t=${Date.now()}`;
-      $('expression-image').src = url;
-      $('expression-image').classList.add('visible');
-      viewer.face?.show(url, expression.version);
-    } else {
-      $('expression-image').removeAttribute('src');
-      $('expression-image').classList.remove('visible');
-      viewer.face?.clear();
-    }
-  }
-  $('expression-name').textContent = expression.active ? expression.name : '无表情输出';
+  expressionDisplay.show(expression);
+  const frameDetail = expression.type === 'lottie'
+    ? ` · 绝对帧 ${shown(expression.frame)}/${Math.max(
+      Number(expression.in_point) || 0,
+      (Number(expression.out_point) || 1) - 1,
+    )}`
+    : '';
+  $('expression-name').textContent = expressionRenderError
+    ? `渲染失败：${expressionRenderError}`
+    : expression.active ? `${expression.name}${frameDetail}` : '无表情输出';
   const audio = state.audio ?? {};
   $('audio-name').textContent = audio.active ? audio.name : '无音频输出';
   $('audio-mode').textContent = audio.error ? `播放错误：${audio.error}` : audio.host_playback ? '主机实际播放已启用' : '主机播放已关闭';
@@ -373,6 +541,12 @@ function render(state) {
   viewer.setTargets(state.targets);
   (state.targets ?? []).forEach((value, index) => { const el = $(`joint-${index}`); if (el) el.textContent = `${(value * 180 / Math.PI).toFixed(1)}°`; });
   const agent = state.agent ?? {};
+  const visionLine = agent.perception?.lines?.B;
+  viewer.setFaceTarget(
+    visionLine?.available && !visionLine?.stale
+      ? visionLine.data?.face_target_screen
+      : null,
+  );
   renderVision(agent.perception);
   renderSpeech(agent.perception);
   renderTouch(state.touch_input, agent.perception);
@@ -380,7 +554,8 @@ function render(state) {
   renderChannels(state.channels);
   renderMedia(state);
   const output = agent.output ?? {};
-  $('active-motion').textContent = `动作：${shown(output.active_action)} · ${shown(output.phase)} · 帧 ${shown(output.frame)}`;
+  const targetSource = state.target_source === 'agent_api_fallback' ? 'Agent API兜底' : 'ROS2';
+  $('active-motion').textContent = `动作：${shown(output.active_action)} · ${shown(output.phase)} · 帧 ${shown(output.frame)} · 目标 ${targetSource}`;
   const essential = ['body', 'ears', 'display', 'speaker'];
   const fresh = essential.some((name) => state.channels?.[name]?.fresh);
   setStatus($('connection-status'), fresh ? 'ROS2 输出实时' : agent.error ? '等待 Agent' : '等待 ROS2 输出', fresh ? 'ok' : 'waiting');
@@ -462,7 +637,10 @@ async function pollState() {
     } catch (error) {
       if (!stopped) setStatus($('connection-status'), `连接异常：${error.message}`, 'bad');
     }
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, 50 - (performance.now() - began))));
+    await new Promise((resolve) => setTimeout(
+      resolve,
+      Math.max(0, STATE_POLL_INTERVAL_MS - (performance.now() - began)),
+    ));
   }
 }
 

@@ -1,6 +1,6 @@
 # Bangboo Agent
 
-本目录是 Bangboo 的独立运行 Agent，负责B/C/D感知采集、感知协调、旧版规则决策、动作资源解析、7电机目标、动态表情、音频命令、ROS2发布和只读状态服务。
+本目录是 Bangboo 的独立运行 Agent，当前版本为 `0.3.0`。它负责B/C/D感知采集、2026-07规则决策、可选用户身份/友好度/熟悉度、动作资源解析、7电机目标、动态表情、音频命令、ROS2发布和只读状态服务。
 
 工程运行时不会导入或访问旧 `Bangboo_Rule_Based_Agent-Head_with_sim`。识别源码、模型、Python环境、CUDA运行库、ffmpeg和XLA `libdevice` 均位于当前 `Agent` 内。相邻的 `../动作集` 是唯一的动作资源来源，并始终按只读方式访问；Agent不会在动作集内创建缓存、快照、日志或临时文件。
 
@@ -8,11 +8,12 @@
 
 Agent负责：
 
-- B线：摄像头、人体/主用户、人脸、表情、对视、距离、手势和遮挡识别。
+- B线：摄像头、人体/主用户、人脸、HSEmotion表情、对视、按人脸面积估算距离、静态手势和遮挡识别。
 - C线：麦克风、VAD、近场语音、ASR、语音情绪、关键词、语义意图、巨响和节拍事件。
 - D线：生产配置默认禁用；网页联调时可显式启用ROS2仿真触摸输入。
 - Coordinator：只采集和标记B/C/D新鲜度，不做决策。
-- Decision：使用旧规则引擎产生M、E/U/I和动作码。
+- User profile：可选的SFace身份识别、30秒+M2自动注册门槛、友好度与熟悉度；私有生物特征只在专用进程和目录中流转。
+- Decision：使用0.3.0规则引擎产生M、E/U/I、判定原因、刺激事件和动作码。
 - Output：读取动作包，播放BVH/表情/音频时间线，产生7电机目标；可选发布真实ROS2命令。
 - State API：向网页仿真提供只读JSON和B线JPEG。
 
@@ -28,16 +29,18 @@ Agent不负责：
 
 ```text
 笔记本摄像头
-  -> B线主进程：OpenCV + MediaPipe + DeepFace
-  -> 独立YOLO CPU子进程（单槽最新帧） --------------------┐
-                                                        |
+  -> B线：YOLO + FaceLandmarker + GestureRecognizer + HSEmotion
+  -> 私有SFace特征队列 -> User profile service -> 脱敏身份结果 --┐
+                                                               |
 默认麦克风 -> C线：VAD + SenseVoice + BGE -------------|-> Coordinator
                                                         |      |
 D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
                                                    perception_snapshot.json
                                                                |
                                                                v
-                                                 旧RuleBasedDecisionEngine
+                                              RuleBasedDecisionEngine 0.3.0
+                                                          |
+                                 fired_stimuli/M/互动时长 -> User profile service
                                                                |
                                                      decision_snapshot.json
                                                                |
@@ -49,7 +52,7 @@ D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
                                   只读HTTP API -> ../仿真 网页显示
 ```
 
-所有跨进程队列容量为1。生产者不会积压历史帧，而是丢弃旧值、保留最新值，以降低实时画面和状态的排队延迟。
+感知、视频、身份观察和档案结果使用单槽“只保留最新值”队列。决策到档案服务的关系事件队列容量为256，避免短时忙碌时丢掉友好度边沿事件；满队列不会阻塞决策循环，并在决策快照中累计丢弃数。
 
 ## 3. 进程组成与故障恢复
 
@@ -57,11 +60,12 @@ D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
 
 | 进程名 | 职责 |
 |---|---|
-| `line-b-camera` | 摄像头采集、MediaPipe/DeepFace、异步YOLO协调和标注JPEG |
+| `user-profile-service` | 用户库唯一写入者；匹配、注册、评分、原子持久化，只返回脱敏摘要 |
+| `line-b-camera` | 摄像头、Face/Gesture/HSEmotion、异步YOLO、可选SFace和标注JPEG |
 | `line-c-audio` | 麦克风采集、VAD、ASR、情绪、关键词和语义意图 |
 | `line-d-physical` | 默认发布D线禁用状态；仿真模式校验并接收ROS2网页触摸包 |
 | `perception-coordinator` | 汇总B/C/D并写感知快照 |
-| `decision-service` | 独占旧规则引擎并写决策快照 |
+| `decision-service` | 独占0.3.0规则引擎、写决策快照并发送关系事件 |
 | `physical-output` | 预载动作资源、生成软件输出；按安全门决定是否发布ROS2 |
 | `state-api` | 提供只读状态和最新B线JPEG，可用 `--no-api` 关闭 |
 
@@ -71,27 +75,28 @@ B线内部还会启动独立的 `yolo_process_worker.py`。它只加载Ultralyti
 
 ## 4. B线视觉识别
 
-核心算法来自旧 `line_b_dev.py`，位于 `src/bangboo_agent/legacy_vision.py`。当前运行适配器位于 `src/bangboo_agent/adapters/camera.py`。
+视觉算法位于 `src/bangboo_agent/legacy_vision.py`，运行适配器位于 `src/bangboo_agent/adapters/camera.py`。
 
 识别内容：
 
 1. YOLOv8n `person` 检测。
-2. 主用户面积筛选、IoU帧间追踪、丢失容忍和切换迟滞。
-3. 检测框高度趋势推断 `approaching/leaving/stable`。
+2. 以候选人脸占画面比例选择主用户，保留IoU追踪、丢失容忍和切换迟滞。
+3. 人脸面积趋势推断 `approaching/leaving/stable` 和远近档位。
 4. MediaPipe FaceLandmarker提取人脸关键点。
-5. DeepFace输出 `angry/happy/sad/neutral/fear/disgust/surprise/unknown`。
+5. Agent本地HSEmotion ONNX输出 `angry/happy/sad/neutral/fear/disgust/surprise/unknown`。
 6. `solvePnP` 头部yaw/pitch近似判断对视。
-7. MediaPipe Pose检测 `wave/reach`，图像统计检测 `cover_camera`。
-8. 汇总为统一VisionState并生成网页JPEG。
+7. MediaPipe GestureRecognizer检测点赞、倒赞、胜利、握拳、张掌、指向和爱你手势；图像统计检测 `cover_camera`。运行链已移除Pose动态手势。
+8. 可选SFace身份识别；汇总为统一VisionState并生成网页JPEG。
 
 当前执行方式已按旧 `bombu_live_demo.py` 对齐：
 
 - YOLO在独立CPU子进程异步运行，主循环提交当前帧并消费最近完成结果。
 - 摄像头使用原生分辨率和原生采集节奏，不强制设置宽高或分析FPS。
 - `rotation_degrees=0`、`mirror_horizontal=true`：画面只做左右镜像，不上下倒置。
-- 保留旧历史顺序：绘制人脸关键点 -> DeepFace -> 计算并绘制头部方向 -> Pose -> 手势判断。
+- 调试绘制只作用于 `cropped_display` 副本；HSEmotion、SFace和静态手势始终读取未画点的干净裁剪。
+- 非主用户的人脸侦察约5 Hz，YOLO推理尺寸固定为416；主用户继续逐帧维护。
 - 网页画面中主用户为红色粗框，其他人物为绿色细框；人脸有浅色框和中心点。
-- 顶部三行依次显示人员/主用户、距离/手势、表情/对视/水平目标。
+- 顶部状态栏还显示静态手势和脱敏身份、友好度、熟悉度。
 
 B线主要输出字段：
 
@@ -102,12 +107,15 @@ B线主要输出字段：
 | `primary_user_track_id` | 帧间内部编号，不是真实身份识别 |
 | `face_emotion` | 平滑后的七类表情或 `unknown` |
 | `eye_contact` | 基于头部朝向的近似对视结果 |
-| `gesture` | `none/wave/reach/cover_camera` |
+| `gesture` | `none/cover_camera`（旧 `wave/reach` 只在决策适配层保留兼容） |
+| `hand_gesture` | `none/fist/open_palm/pointing_up/thumbs_down/thumbs_up/victory/love_you` |
+| `hand_gesture_score` | 静态手势置信度 |
 | `distance_trend` | `approaching/leaving/stable/unknown` |
 | `distance_level` | `too_close/near/mid/far/unknown` |
 | `confidence` | 当前主用户YOLO置信度 |
 | `target_horizontal` | 人脸中心相对画面中心的归一化水平位置 |
 | `recognizer` | 当前识别链标识 |
+| `identity` | 仅含状态、`knownNN`、友好度、熟悉度、注册状态、修订号和会话路由键；不含embedding/照片/内部user_id |
 
 注意事项：
 
@@ -164,11 +172,11 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 
 快照使用同目录临时文件、`fsync`和 `os.replace` 原子替换；读取方不会看到只写了一半的JSON。内容没有变化时会按心跳间隔节流写盘。
 
-## 8. 决策引擎
+## 8. 决策引擎与用户档案
 
-`src/bangboo_agent/legacy_decision.py` 保留旧工程 `decision_engine.py` 的规则结构，并接入了D线M3触觉通道。`decision.py` 负责当前B/C/D快照适配、触摸位置归一化和M3动作分支选择，`decision_service.py` 是唯一的决策快照写入者。
+`src/bangboo_agent/decision_engine.py` 是独立项目0.3.0的新版规则内核；`decision.py` 负责B/C/D快照适配、脱敏友好度注入、旧手势兼容、`audio_id`兼容和M3动作分支选择，`decision_service.py` 是唯一的决策快照写入者。
 
-旧引擎包含：
+新版内核包含：
 
 - `EUIEngine`：E/U/I连续值、事件跳变、回落和离散迟滞。
 - `MResolver`：M1/M2/M3/M4线路判定。
@@ -176,11 +184,26 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 - `M4IdleCycler`：保留的M4空闲循环逻辑。
 - `ActionSelector`：优先级、动作时长、候选确认和立即打断。
 
-决策输出包括：`M`、`E/U/I`、三个位、`action_code`、`action_name`、`audio_id`、事件、候选动作、输入序号和 `input_stale`。触觉输入还会输出 `touch_area`、`touch_type`、`touch_force` 与 `motion_variant`。`M3U0I0E0` 中，后脑勺和左右屁股选择 `back`，其他有效触摸点选择 `front`；触摸释放后，已选分支会保持到该M3动作结束。
+决策输出包括：`M`、`m_reason`、`E/U/I`、三个位、`eui_reasons`、`fired_stimuli`、`action_code`、`action_name`、`audio_id`、候选动作、输入序号和 `input_stale`。触觉输入还会输出 `touch_area`、`touch_type`、`touch_force` 与 `motion_variant`。识别到的用户友好度会调制事件层刺激响应；未知、禁用或过期身份一律按中立3.0处理。
 
-当前服务固定10 Hz调用旧引擎。Coordinator快照超过1.5秒时，决策服务向引擎提供空线路数据并标记 `input_stale=true`。配置中的 `decision.update_fps` 和 `input_ttl_seconds` 当前有效；`candidate_hold_seconds`、`weak_interaction_hold_seconds`、`state_time_constant_seconds` 是保留字段，不会覆盖 `legacy_decision.py` 内部常量。
+当前服务固定10 Hz调用新版引擎。Coordinator快照超过1.5秒时，决策服务向引擎提供空线路数据并标记 `input_stale=true`。
 
-事件恢复规则：音频事件通过计数器增量恢复，`wave/reach` 手势通过边沿检测生成 `gesture_just_detected`。
+用户库默认开启。已知用户可即时匹配；未知用户只有连续成为主用户至少30秒且期间进入过M2、同时人脸质量达标时才会注册。默认不保存照片。用户库最多20人，满库按最近互动淘汰；友好度事件即时持久化，普通10 Hz互动心跳约每秒批量落盘。档案目录和文件权限分别收紧为0700/0600。
+
+默认配置如下：
+
+```toml
+[user_library]
+enabled = true
+store_photos = false  # 只有取得明确同意后才建议改为true
+```
+
+```bash
+# 先停止运行中的 Agent
+PYTHONPATH=src python run_agent.py profiles list
+PYTHONPATH=src python run_agent.py profiles remove known01
+PYTHONPATH=src python run_agent.py profiles remove known01 --yes
+```
 
 ## 9. 动作集契约
 
@@ -188,14 +211,14 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 
 ```text
 ../动作集/
-└── M1U0I1E0/
-    ├── MOTION/
-    │   └── *.bvh
-    ├── EMOTE/
-    │   ├── expression_mapping.json
-    │   └── *.png
-    └── MUSIC/
-        └── *.mp3
+├── lottie-expression-mapping.json
+└── MxUyIzEw/
+    ├── MOTION/*.bvh
+    ├── EMOTE/*.json
+    └── MUSIC/*.mp3
+
+../邦布面部表情Lottie动画/
+└── 1. 常态 … 7. 晕/*.json
 ```
 
 解析规则：
@@ -205,19 +228,24 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 - 2段BVH通常视为 `entry + loop`；`M3U0I0E0` 例外，它通过 `clip_phases` 将两段绑定为互斥的 `front/back` 变体。
 - 3段及以上视为 `entry + loop... + exit`。
 - 切换带退出段的动作时，先播放当前动作exit，再激活待切换动作。
-- `expression_mapping.json` 按BVH阶段和局部帧范围选择PNG序列。
+- `M1U0I1E0`、`M1U0I1E1`、`M2U0I1E0`、`M2U1I1E0`、`M2U1I1E1`、`M4U0I0E0`、`M4U0I0E1`、`M4U0I1E0` 使用各自动作目录内的专用 Lottie。
+- 动作专用 Lottie 按 BVH 文件名中的全局帧起点逐帧锁定；超过 Lottie `[ip, op)` 后保持最后一个合法帧。
+- 其余每个可播放动作都必须存在于 `lottie-expression-mapping.json`；缺少专用 Lottie 或共享 profile 会使动作库校验失败，不会回退到旧 PNG。
+- profile 按 BVH phase/局部帧区间选择共享源码片段：`hold` 固定片段首帧，`source_time` 按 `source_fps / bvh_fps` 采样并循环，`fit` 将过渡首尾压配到动作区间。
+- `once` 与配置中的 `single` 互为别名；`clip_phases` 用于按 BVH 文件名绑定特殊阶段。
+- Lottie 必须是有效、自包含的 JSON，具有 `fr/ip/op/w/h/layers` 且不引用外部图片。协议使用绝对 Lottie 帧 `[ip, op)`，播放器不得 autoplay。
 - 音频使用同一动作标签 `MUSIC/` 下排序后的首个MP3。
-- 不允许跨动作标签借用BVH、表情或音乐。
+- BVH 与音乐不跨动作标签；共享表情只能引用动作集同级的 `邦布面部表情Lottie动画` 白名单目录。
 - `M4U0I0E1` 必须至少包含一个BVH，作为全部动作的全局静息参考姿态。
 
 资源缺失处理：
 
 - 动作标签没有BVH：7轴输出零位，`phase="unavailable"`。
-- 没有有效表情映射：不输出表情；若上个动作有表情，发布 `clear`。
+- 共享 Lottie catalog、源码、片段或动作阶段无效：启动即失败并报告具体资源错误。
 - 没有MP3：不输出音频；若上个动作有音频，发布 `stop`。
 - `SAFETY_OVERRIDE` 和 `COMMAND_STOP`：进入软件安全零位。
 
-当前验证库存（2026-07-22）：32个动作标签、51个BVH、25个有效表情映射、21个MP3。
+当前验证库存（2026-07-24）：30个实际动作目录、51个BVH、17个共享 Lottie profile、8个动作专用 Lottie、7个共享源码。
 
 ## 10. BVH到7轴输出
 
@@ -231,6 +259,10 @@ rightear_pitch_link, rightear_roll_link
 
 BVH解析阶段会裁剪到软件关节限制；实际ROS2下发前还会进行机械方向换算和硬件限制裁剪。动作切换默认使用0.35秒平滑混合。
 
+运行时会在BVH原生帧率上检测7轴最大角速度：连续至少0.5秒不超过5°/s时进入静止段，超过8°/s时退出（迟滞避免临界抖动）。非循环动作播完后持续保持末帧，也按零速度终态处理：保持0.5秒后开始混入待机。静止段内按0.2秒 smoothstep 边界渐变，最终姿态最多为 `原动作 × 0.5 + M4U0I0E1待机循环 × 0.5`。待机循环使用连续全局相位并对循环接缝交叉淡化；`M4U0I0E1` 自身、缺失动作、`SAFETY_OVERRIDE` 和 `COMMAND_STOP` 不混合。该逻辑只存在于Agent输出路径，不改写任何BVH。
+
+M1在20秒互动窗口内保持M1，不因单次动作结束而提前切换到M4。带`loop`段的M1会持续重复自身循环段；只有一次性BVH的M1播放结束后保持末帧，并按上一段规则混入最多50%的`M4U0I0E1`待机循环。M2/M3持续期间会刷新窗口；达到20秒后立即进入M4，持续存在的同一M1信号不会立刻重新触发。发生M2/M3、人物离开后重新出现，或锁定后出现一次新的目光对视上升沿（`eye_contact: false → true`）时解除锁定并重新计时；锁定前已经持续为True的对视不会立即解锁。没有BVH的M1没有可保持的末帧或循环段，输出快照会明确标记为`unavailable`。
+
 ### 实际ROS2发布格式
 
 所有话题类型均为 `std_msgs/msg/String`。
@@ -239,8 +271,14 @@ BVH解析阶段会裁剪到软件关节限制；实际ROS2下发前还会进行�
 |---|---|---|---|
 | 身体3电机 | `/body_control/target` | `yaw roll pitch`，弧度 | 100 Hz |
 | 双耳4电机 | `/ear_servo/target` | `left_roll left_pitch right_roll right_pitch duration`，角度 | 10 Hz |
-| 表情屏 | `/esp32/display_command` | `image <PNG绝对路径>` 或 `clear` | 变化时，最高1 Hz |
+| 表情屏 | `/esp32/display_command` | `image <PNG绝对路径>`、`lottie <JSON绝对路径> <帧号>` 或 `clear` | 变化时，最高30 Hz |
 | 扬声器 | `/esp32/speaker_command` | `play <MP3绝对路径>` 或 `stop` | 动作变化或退出时 |
+
+PNG命令仅保留协议兼容；当前25个可播放动作均输出 Lottie。Lottie命令每当解析出的源码帧变化时发送，接收端应加载JSON并将动画直接定位到给定绝对帧；路径可能包含中文，帧号是最后一个空格后的十进制整数。
+
+共享普通 Lottie 是25 FPS，现有BVH均为约23.9998 FPS。`source_time` 通过动作帧时间计算源码帧，`fit` 通过动作区间计算过渡帧；两者始终由 BVH 主动 seek，并不让25 FPS时钟自行播放。真实ESP32或其主机桥接节点需另行适配该命令，本轮未修改ESP32工程。
+
+8个动作专用 Lottie 均为25 FPS，BVH约为24 FPS；运行时不按两个时钟换算，而是使用动作全局帧号直接 seek。单段 BVH 的全局起点为0；分段 BVH 从文件名中的范围起点继续，例如 `M4U0I0E0` 的三段从0、22、208帧继续，`M4U0I1E0` 从0、110、287帧继续。这样既避免循环段跳回表情第0帧，也保证睡眠唤醒直接从半梦半醒渐出表情第287帧开始。超过 Lottie 最后一个合法帧时保持末帧。`output_snapshot.json` 的 `display` 会记录 `motion_frame`、`motion_start_frame`、`action_frame`、源码帧率、实际驱动帧率和末帧策略。
 
 身体方向换算：
 
@@ -307,12 +345,14 @@ right_pitch= +degrees(rightear_pitch_link)
 
 ## 12. 本地模型、CUDA和媒体环境
 
-本项目的运行模型均在当前目录，且不是指向旧工程的软链接：
+本次0.3.0视觉运行模型均在当前目录，运行时不会自动下载：
 
 - `models/legacy_vision/yolov8n.pt`
 - `models/legacy_vision/face_landmarker.task`
-- `models/legacy_vision/pose_landmarker_lite.task`
-- `models/deepface/.deepface/weights/facial_expression_model_weights.h5`
+- `models/legacy_vision/gesture_recognizer.task`
+- `models/legacy_vision/enet_b2_7.onnx`
+- `models/deepface/.deepface/weights/face_recognition_sface_2021dec.onnx`
+- `models/deepface/.deepface/weights/centerface.onnx`
 - `models/SenseVoiceSmall/model.pt`
 - `models/bge-small-zh-v1.5/model.safetensors`
 
@@ -336,13 +376,14 @@ right_pitch= +degrees(rightear_pitch_link)
 
 | 配置段 | 当前作用 |
 |---|---|
-| `[paths]` | 动作库只读路径与runtime写入目录 |
+| `[paths]` | 动作库只读路径、runtime写入目录和私有用户库目录 |
 | `[camera]` | 启用、设备、镜像/旋转、模型、JPEG质量和重连退避 |
 | `[audio_input]` | ALSA设备、采样、VAD/ASR、模型、线程和语句时长 |
+| `[user_library]` | 身份功能开关、是否存照片、容量、匹配/注册门槛、SFace节流和结果TTL |
 | `[physical_input]` | D线生产默认、仿真topic、发布频率和0.5秒输入超时 |
 | `[coordinator]` | 汇总频率、B/C/D TTL与快照心跳 |
 | `[decision]` | 决策调用频率和输入TTL；其余字段为保留项 |
-| `[output]` | 硬件门、播放/发布频率、滤波、限制前过渡和topic |
+| `[output]` | 硬件门、播放/发布频率、静止段待机混合、滤波、限制前过渡和topic |
 | `[api]` | 只读HTTP监听地址和端口 |
 | `[supervisor]` | 子进程重启退避和关停超时 |
 
@@ -373,10 +414,20 @@ device = "default"  # 或 plughw:CARD=...,DEV=...
 
 ## 14. 启动、检查与调试
 
+### 首次准备
+
+```bash
+cd Agent
+uv sync --extra test
+git lfs pull  # 仓库中的SenseVoice/BGE等大模型若仍是约130字节指针，必须先拉取
+```
+
+`uv.lock` 已锁定 Python 3.12 依赖和 `onnxruntime==1.27.0`。本次新增的YOLO、GestureRecognizer、HSEmotion、SFace和CenterFace模型均已放入 `models/`；运行适配器发现模型缺失时会明确报错并重连，不会在运行过程中静默下载到用户主目录。
+
 ### 标准软件运行
 
 ```bash
-cd /home/zero/桌面/bangboo_sitting_sp/Agent
+cd Agent
 ./start.sh
 ```
 
@@ -407,13 +458,13 @@ ROS_DOMAIN_ID=77 ./start.sh --enable-hardware --physical-simulation
 
 ```bash
 ./test.sh
-PYTHONPATH=src .venv/bin/python run_agent.py check
-PYTHONPATH=src .venv/bin/python run_agent.py check --json
-PYTHONPATH=src .venv/bin/python run_agent.py assets
-PYTHONPATH=src .venv/bin/python run_agent.py assets --deep
+PYTHONPATH=src python run_agent.py check
+PYTHONPATH=src python run_agent.py check --json
+PYTHONPATH=src python run_agent.py assets
+PYTHONPATH=src python run_agent.py assets --deep
 ```
 
-`check` 会解析全部BVH、验证7轴矩阵、数值有限性、关节范围和表情映射，不会修改动作集。
+`check` 会解析全部BVH、验证7轴矩阵、数值有限性、关节范围、专用 Lottie、catalog完整覆盖、共享源码路径、片段边界及phase规则，不会修改动作集。`check --json` 的 `lottie_timing` 会列出每个动作使用的源码、源码帧率、末帧策略或 `hold/source_time/fit` 模式；`lottie_catalog` 汇总17个 profile 和7个共享源码。25/约24 FPS不相等属于显式诊断，实际显示仍由BVH帧权威驱动。
 
 ### ROS2检查
 
@@ -439,7 +490,7 @@ ros2 topic echo /bangboo/simulation/physical_input
 |---|---|---|
 | `perception_snapshot.json` | Coordinator | B/C/D数据、可用性、新鲜度和序号 |
 | `decision_snapshot.json` | Decision service | M、E/U/I、动作、事件和输入时效 |
-| `output_snapshot.json` | Output service | 软件/硬件模式、BVH阶段、7轴目标、表情和音频 |
+| `output_snapshot.json` | Output service | 软件/硬件模式、BVH阶段、7轴目标、结构化 `display` 表情状态和音频；PNG继续提供兼容字段 `expression_path` |
 
 只读HTTP服务默认监听 `127.0.0.1:8878`：
 
@@ -489,10 +540,10 @@ ROS_DOMAIN_ID=77 ./start.sh
 
 ### 替换B线
 
-入口为 `adapters/camera.py` 的 `camera_worker(config, output_queue, video_queue, stop_event)`：
+入口为 `adapters/camera.py` 的 `camera_worker(config, output_queue, video_queue, identity_queue, profile_result_queue, stop_event)`：
 
 - `output_queue` 提供带 `meta.line="B"`、`status`、`captured_at`、`monotonic_at` 的VisionState。
-- 至少保留决策依赖字段：`person_present`、`primary_user_detected`、`face_emotion`、`eye_contact`、`gesture`、`distance_trend`、`distance_level`。
+- 至少保留决策依赖字段：`person_present`、`primary_user_detected`、`face_emotion`、`eye_contact`、`gesture`、`hand_gesture`、`distance_trend`、`distance_level`和脱敏`identity`。
 - `video_queue` 提供 `(captured_at, jpeg_bytes)`。
 - 不要在新后端内写决策文件或直接发布动作。
 
@@ -578,13 +629,14 @@ ffmpeg是项目局部部署，只由 `start.sh` 注入PATH。Agent运行时可�
 | `supervisor.py` | 多进程启动、重启和安全关停 |
 | `adapters/camera.py` | B线运行适配、网页JPEG和异步YOLO客户端 |
 | `adapters/yolo_process_worker.py` | 独立YOLO CPU推理进程 |
-| `legacy_vision.py` | 旧B线视觉算法 |
+| `legacy_vision.py` | B线视觉算法、HSEmotion和SFace特征提取 |
 | `adapters/audio.py` / `asr.py` | C线采集、状态和异步ASR |
 | `legacy_audio.py` | 旧C线算法与语义锚点 |
 | `adapters/physical.py` | D线禁用默认、ROS2仿真包校验、超时和未来真实外设接口 |
 | `coordinator.py` | B/C/D汇总和TTL |
-| `legacy_decision.py` | 旧规则决策算法 |
-| `decision.py` / `decision_service.py` | 当前快照适配、调度和唯一决策写入 |
+| `decision_engine.py` | 0.3.0规则决策内核 |
+| `decision.py` / `decision_service.py` | 快照适配、友好度注入、关系事件和唯一决策写入 |
+| `user_library.py` / `profile_service.py` | 私有用户库、注册/匹配/评分与唯一写入进程 |
 | `motion.py` | 动作库扫描、BVH转换、阶段播放和表情映射 |
 | `output_service.py` | 7轴换算、滤波、ROS2/表情/音频输出 |
 | `api.py` | 只读HTTP状态和视觉帧 |
@@ -596,7 +648,8 @@ ffmpeg是项目局部部署，只由 `start.sh` 注入PATH。Agent运行时可�
 
 - 不在 `../动作集` 中写入任何运行文件。
 - 不从旧工程路径导入、软链接或运行识别代码。
-- 新模型必须复制到当前 `models/`，不能依赖运行时自动下载。
+- 新模型必须复制到当前 `models/`，不能依赖运行时自动下载；大文件使用Git LFS。
+- embedding、原始人脸照片和内部user_id不得进入Coordinator、决策快照或HTTP API。
 - Coordinator保持只采集、不决策。
 - 决策快照只能由Decision service写入。
 - 输出服务只消费决策结果和动作集，不反向影响感知/决策。

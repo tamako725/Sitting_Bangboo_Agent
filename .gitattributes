@@ -1,3 +1,5 @@
 Agent/models/**/*.pt filter=lfs diff=lfs merge=lfs -text
 Agent/models/**/*.bin filter=lfs diff=lfs merge=lfs -text
 Agent/models/**/*.safetensors filter=lfs diff=lfs merge=lfs -text
+Agent/models/**/*.onnx filter=lfs diff=lfs merge=lfs -text
+Agent/models/**/*.task filter=lfs diff=lfs merge=lfs -text

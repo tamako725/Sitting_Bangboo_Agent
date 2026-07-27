@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import time
 
 import numpy as np
 
-from .motion import ActionLibrary, JOINT_NAMES, MotionPlayer, expression_frame
+from .motion import (ACTION_PATTERN, RANGE_PATTERN, ActionLibrary, JOINT_NAMES,
+                     MotionPlayer, display_frame)
 from .state_io import ChangeAwareWriter, read_json
 
 
@@ -15,6 +17,108 @@ EAR_LIMITS = {
     "left_roll": (-19.775391, 77.343750), "left_pitch": (-48.779297, 34.101562),
     "right_roll": (-82.441406, 19.775391), "right_pitch": (-49.218750, 34.453125),
 }
+AUDIO_TIMING_RELATIVE_PATH = Path("网页仿真") / "audio-timing.json"
+
+
+def load_audio_timing(action_root: str | Path) -> dict[str, dict]:
+    """Load and validate the action-frame audio rules shared with the web reviewer."""
+    path = Path(action_root).resolve() / AUDIO_TIMING_RELATIVE_PATH
+    if not path.is_file():
+        return {}
+    value = json.loads(path.read_text(encoding="utf-8"))
+    rules = value.get("rules") if isinstance(value, dict) else None
+    if not isinstance(rules, dict):
+        raise ValueError(f"{path}: rules must be an object")
+    normalized = {}
+    for code, rule in rules.items():
+        if not isinstance(code, str) or not ACTION_PATTERN.fullmatch(code):
+            raise ValueError(f"{path}: invalid action code {code!r}")
+        if not isinstance(rule, dict):
+            raise ValueError(f"{path}: {code} rule must be an object")
+        enabled = rule.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"{path}: {code}.enabled must be boolean")
+        timing_specified = "start_frame" in rule
+        start_frame = rule.get("start_frame", 0)
+        if type(start_frame) is not int or start_frame < 0:
+            raise ValueError(f"{path}: {code}.start_frame must be a non-negative integer")
+        if not enabled and timing_specified:
+            raise ValueError(f"{path}: {code} cannot disable audio and define start_frame")
+        trigger_action = rule.get("trigger_action")
+        if trigger_action is not None:
+            if not isinstance(trigger_action, str) or not ACTION_PATTERN.fullmatch(trigger_action):
+                raise ValueError(f"{path}: {code}.trigger_action must be an action code")
+            if not timing_specified:
+                raise ValueError(
+                    f"{path}: {code}.trigger_action requires start_frame")
+        normalized_rule = {
+            "enabled": enabled,
+            "start_frame": start_frame,
+            "timing_specified": timing_specified,
+        }
+        if trigger_action is not None:
+            normalized_rule["trigger_action"] = trigger_action
+        normalized[code] = normalized_rule
+    return normalized
+
+
+def action_frame(sample: dict) -> int:
+    """Convert a MotionPlayer clip-local frame into the document's action frame."""
+    local_frame = max(0, int(sample.get("frame", 0) or 0))
+    motion_path = sample.get("motion_path")
+    if not motion_path:
+        return local_frame
+    match = RANGE_PATTERN.search(Path(str(motion_path)).stem)
+    return (int(match.group(1)) if match else 0) + local_frame
+
+
+class ActionAudioTrigger:
+    """Issue one speaker command when an action reaches its documented start frame."""
+
+    def __init__(self, rules: dict[str, dict]):
+        self.rules = rules
+        self._initialized = False
+        self._action_key = None
+        self._triggered = False
+
+    def update(self, sample: dict, audio: Path | None) -> tuple[str | None, dict]:
+        code = sample.get("code")
+        audio_code = sample.get("audio_code") or code
+        action_key = (code, sample.get("variant"), audio_code)
+        changed = not self._initialized or action_key != self._action_key
+        if changed:
+            self._initialized = True
+            self._action_key = action_key
+            self._triggered = False
+
+        rule = self.rules.get(audio_code, {})
+        trigger_action = rule.get("trigger_action", audio_code)
+        document_enabled = bool(rule.get("enabled", True))
+        trigger_action_active = code == trigger_action
+        start_frame = int(rule.get("start_frame", 0))
+        current_frame = action_frame(sample)
+        command = None
+        if (audio is not None and document_enabled and trigger_action_active
+                and not self._triggered and current_frame >= start_frame):
+            command = f"play {audio}"
+            self._triggered = True
+        elif changed:
+            command = "stop"
+
+        if audio is None or not document_enabled:
+            status = "silent"
+        elif self._triggered:
+            status = "triggered"
+        else:
+            status = "waiting"
+        return command, {
+            "status": status,
+            "action_frame": current_frame,
+            "start_frame": start_frame,
+            "timing_specified": bool(rule.get("timing_specified", False)),
+            "document_enabled": document_enabled,
+            "triggered": self._triggered,
+        }
 
 
 def _clamp(value: float, limits: tuple[float, float]) -> float:
@@ -40,6 +144,24 @@ def physical_targets(joints: np.ndarray, ear_transition_seconds: float) -> dict:
     ear_payload += f" {ear_transition_seconds:.2f}"
     return {"raw_joints_rad": raw, "body": body, "ears": ears,
             "body_payload": body_payload, "ear_payload": ear_payload}
+
+
+def display_command(display: dict | None) -> str | None:
+    if not display:
+        return None
+    if display.get("type") == "image":
+        return f"image {display['path']}"
+    if display.get("type") == "lottie":
+        return f"lottie {display['path']} {int(display['frame'])}"
+    raise ValueError(f"unsupported display type: {display.get('type')!r}")
+
+
+def display_snapshot(display: dict | None) -> dict | None:
+    if not display:
+        return None
+    value = dict(display)
+    value["path"] = str(value["path"])
+    return value
 
 
 class Ros2Publisher:
@@ -81,14 +203,30 @@ class Ros2Publisher:
 def output_worker(config: dict, stop_event) -> None:
     output_config = config["output"]
     library = ActionLibrary(config["paths"]["action_library"])
+    audio_trigger = ActionAudioTrigger(load_audio_timing(library.root))
     # Pay parsing cost once before the real-time loop; action switches then only
     # change array indices and cannot stall a 100 Hz motor stream.
+    for source_id in library.catalog_source_ids():
+        library.catalog_source(source_id)
     for assets in library.actions.values():
         for path in assets.motions:
             library.motion(path)
-        if assets.emote_mapping:
+        if assets.emote_mapping and not assets.emote_catalog:
             library.mapping(assets.emote_mapping)
-    player = MotionPlayer(library, float(output_config["motion_blend_seconds"]))
+        if assets.emote_lottie:
+            library.lottie(assets.emote_lottie)
+    player = MotionPlayer(
+        library, float(output_config["motion_blend_seconds"]),
+        idle_overlay_enabled=bool(output_config.get("idle_overlay_enabled", False)),
+        idle_mix_ratio=float(output_config.get("idle_overlay_mix_ratio", 0.5)),
+        stationary_speed_threshold_degrees=float(
+            output_config.get("stationary_speed_threshold_degrees", 5.0)),
+        stationary_exit_speed_threshold_degrees=float(
+            output_config.get("stationary_exit_speed_threshold_degrees", 8.0)),
+        stationary_min_seconds=float(output_config.get("stationary_min_seconds", 0.5)),
+        stationary_blend_seconds=float(output_config.get("stationary_blend_seconds", 0.2)),
+        idle_loop_seam_seconds=float(output_config.get("idle_loop_seam_seconds", 0.2)),
+    )
     publisher = Ros2Publisher(output_config) if output_config["enabled"] else None
     runtime = Path(config["paths"]["runtime"])
     decision_path = runtime / "decision_snapshot.json"
@@ -128,34 +266,52 @@ def output_worker(config: dict, stop_event) -> None:
             targets["ear_payload"] = " ".join(f"{filtered_ears[name]:.3f}" for name in
                 ("left_roll", "left_pitch", "right_roll", "right_pitch")) + \
                 f" {float(output_config['ear_transition_seconds']):.2f}"
-            face = expression_frame(library, sample)
-            assets = library.actions.get(sample.get("code"))
+            display = display_frame(library, sample)
+            command = display_command(display)
+            audio_code = sample.get("audio_code") or sample.get("code")
+            assets = library.actions.get(audio_code)
             audio = assets.music[0] if assets and assets.music else None
+            audio_command, audio_timing = audio_trigger.update(sample, audio)
 
             if publisher:
                 publisher.send("body", targets["body_payload"])
                 if started >= next_ear:
                     publisher.send("ears", targets["ear_payload"]); next_ear = started + ear_period
-                if face and started >= next_display and face != last_display:
-                    publisher.send("display", f"image {face}"); last_display = face
+                if command and started >= next_display and command != last_display:
+                    publisher.send("display", command)
+                    last_display = command
                     next_display = started + display_period
+                if audio_command:
+                    publisher.send("speaker", audio_command)
                 if sample.get("code") != last_action:
-                    if audio:
-                        publisher.send("speaker", f"play {audio}")
-                    else:
-                        publisher.send("speaker", "stop")
-                    if not face and last_display:
-                        publisher.send("display", "clear"); last_display = None
+                    if not display and last_display:
+                        publisher.send("display", "clear")
+                        last_display = None
                     last_action = sample.get("code")
                 publisher.spin()
 
+            display_value = display_snapshot(display)
+            legacy_expression = (
+                str(display["path"]) if display and display["type"] == "image" else None)
             snapshot = {
                 "schema_version": 1, "hardware_enabled": bool(publisher),
                 "requested_action": requested, "active_action": sample.get("code"),
                 "requested_variant": requested_variant, "active_variant": sample.get("variant"),
                 "phase": sample["phase"], "frame": sample["frame"], "fps": sample["fps"],
-                "motion_path": sample["motion_path"], "expression_path": str(face) if face else None,
+                "motion_path": sample["motion_path"], "expression_path": legacy_expression,
+                "display": display_value,
                 "audio_path": str(audio) if audio else None,
+                "audio_timing": audio_timing,
+                "idle_overlay": {
+                    "active": sample["idle_overlay_active"],
+                    "mix_weight": round(float(sample["idle_mix_weight"]), 6),
+                    "idle_frame": sample["idle_frame"],
+                    "source_speed_degrees_per_second": sample[
+                        "source_speed_degrees_per_second"],
+                    "terminal_hold_active": sample["terminal_hold_active"],
+                    "terminal_hold_seconds": round(
+                        float(sample["terminal_hold_seconds"]), 3),
+                },
                 "topics": {"body": output_config["body_topic"], "ears": output_config["ear_topic"],
                            "display": output_config["display_topic"], "speaker": output_config["speaker_topic"]},
                 "targets": targets, "decision_age_seconds": round(decision_age, 3),

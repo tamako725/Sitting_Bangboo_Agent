@@ -50,7 +50,7 @@ from pathlib import Path
 
 AGENT_ROOT = Path(__file__).resolve().parents[2]
 MODEL_ROOT = AGENT_ROOT / "models"
-os.environ.setdefault("DEEPFACE_HOME", str(MODEL_ROOT / "deepface"))
+os.environ["DEEPFACE_HOME"] = str(MODEL_ROOT / "deepface")
 
 import cv2
 import numpy as np
@@ -58,6 +58,11 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision as mp_vision
 from ultralytics import YOLO
+
+try:
+    import onnxruntime as ort
+except ImportError:  # Keep import and pure unit tests usable without the runtime.
+    ort = None
 
 DISABLE_DEEPFACE = os.environ.get("BOMBU_DISABLE_DEEPFACE", "0") == "1"
 if DISABLE_DEEPFACE:
@@ -91,9 +96,12 @@ def orient_cv_frame(frame):
     return frame if code is None else cv2.rotate(frame, code)
 
 # ---------- B.2 配置区 ----------
-AREA_THRESHOLD = 0.1# 主用户检测框在图像中的最低占比阈值
+AREA_THRESHOLD = 0.1  # 人体框预筛选阈值；主用户资格由FACE_AREA_THRESHOLD决定
+FACE_AREA_THRESHOLD = 0.01
 CONF_THRESHOLD = 0.5
 MODEL_NAME = str(MODEL_ROOT / "legacy_vision" / "yolov8n.pt")
+YOLO_INFERENCE_IMGSZ = 416
+CANDIDATE_FACE_SCOUT_INTERVAL_SECONDS = 0.2
 
 # ---------- B.3 配置区 ----------
 IOU_MATCH_THRESHOLD = 0.3
@@ -106,9 +114,9 @@ HEIGHT_WINDOW_SECONDS = 0.7
 TREND_GROWTH_THRESHOLD = 1.15
 TREND_SHRINK_THRESHOLD = 0.87
 
-DISTANCE_LEVEL_TOO_CLOSE = 0.90
-DISTANCE_LEVEL_NEAR = 0.70
-DISTANCE_LEVEL_MID = 0.50
+DISTANCE_LEVEL_TOO_CLOSE = 0.50
+DISTANCE_LEVEL_NEAR = 0.10
+DISTANCE_LEVEL_MID = 0.02
 
 # ---------- B.5 配置区 ----------
 CROP_PADDING_RATIO = 0.25
@@ -133,9 +141,14 @@ POSE_MIN_TRACKING_CONFIDENCE = 0.5
 
 # ---------- B.6 配置区 ----------
 # 表情识别，7类标准FER类别，与线路C语音情绪识别的类别体系保持一致
+EMOTION_MODEL_NAME = "enet_b2_7"
+HSEMOTION_MODEL_PATH = str(MODEL_ROOT / "legacy_vision" / "enet_b2_7.onnx")
 EMOTION_INFER_INTERVAL_SECONDS = 0.6   # 推理间隔，约1.7Hz，落在文档要求的1-2Hz区间
 EMOTION_SMOOTHING_WINDOW_SECONDS = 1.5 # 多数投票的时间窗口，对应文档"1-2秒窗口"
-EMOTION_CONFIDENCE_THRESHOLD = 0.6     # 低于这个置信度直接判unknown，对应文档"0.6-0.75"下限
+EMOTION_CONFIDENCE_THRESHOLD_HAPPY = 0.6
+EMOTION_CONFIDENCE_THRESHOLD_SURPRISE = 0.8
+EMOTION_CONFIDENCE_THRESHOLD_NEGATIVE = 0.8
+EMOTION_CONFIDENCE_THRESHOLD_DEFAULT = 0.6
 
 # ---------- B.7 配置区 ----------
 # 对视检测：简化方案，只用头部朝向(yaw/pitch)近似判断，不做虹膜级别精细视线估计
@@ -161,6 +174,35 @@ FACE_LANDMARK_INDEX_LEFT_EYE_LEFT_CORNER = 33
 FACE_LANDMARK_INDEX_RIGHT_EYE_RIGHT_CORNER = 263
 FACE_LANDMARK_INDEX_LEFT_MOUTH_CORNER = 61
 FACE_LANDMARK_INDEX_RIGHT_MOUTH_CORNER = 291
+FACE_LANDMARK_INDEX_LEFT_EYE_INNER_CORNER = 133
+FACE_LANDMARK_INDEX_RIGHT_EYE_INNER_CORNER = 362
+
+# ---------- B.9 配置区 ----------
+GESTURE_RECOGNIZER_MODEL_PATH = str(
+    MODEL_ROOT / "legacy_vision" / "gesture_recognizer.task"
+)
+SFACE_MODEL_PATH = (
+    MODEL_ROOT
+    / "deepface/.deepface/weights/face_recognition_sface_2021dec.onnx"
+)
+CENTERFACE_MODEL_PATH = MODEL_ROOT / "deepface/.deepface/weights/centerface.onnx"
+HAND_GESTURE_MIN_HAND_DETECTION_CONFIDENCE = 0.5
+HAND_GESTURE_MIN_HAND_PRESENCE_CONFIDENCE = 0.5
+HAND_GESTURE_MIN_TRACKING_CONFIDENCE = 0.5
+HAND_GESTURE_MIN_SCORE = 0.6
+HAND_GESTURE_SMOOTHING_WINDOW_SECONDS = 0.5
+HAND_GESTURE_INFER_INTERVAL_SECONDS = 0.2
+HAND_GESTURE_CATEGORY_MAP = {
+    "None": "none",
+    "Unknown": "none",
+    "Closed_Fist": "fist",
+    "Open_Palm": "open_palm",
+    "Pointing_Up": "pointing_up",
+    "Thumb_Down": "thumbs_down",
+    "Thumb_Up": "thumbs_up",
+    "Victory": "victory",
+    "ILoveYou": "love_you",
+}
 
 # ---------- B.8 配置区 ----------
 # 挥手 / 伸手：用MediaPipe Pose(不是Hands)的手腕/肩膀关键点，近距离更鲁棒
@@ -198,6 +240,7 @@ OCCLUSION_SKIN_RATIO_THRESHOLD = 0.6    # 肤色像素占比超过这个值，�
 OCCLUSION_DETECTION_FAIL_STREAK = 5     # 连续这么多帧person检测失败，也算一个信号
 OCCLUSION_MIN_SIGNALS = 2               # 至少命中这么多个信号才判定遮挡，避免单一指标误判
 OCCLUSION_BASELINE_EMA_ALPHA = 0.05     # 亮度基线的指数滑动平均系数
+OCCLUSION_BASELINE_MAX_STALE_SECONDS = 20.0
 
 
 def ensure_face_landmarker_model():
@@ -210,6 +253,12 @@ def ensure_pose_landmarker_model():
     """只使用 Agent 内已复制的姿态关键点模型，运行时不下载。"""
     if not os.path.exists(POSE_LANDMARKER_MODEL_PATH):
         raise FileNotFoundError(POSE_LANDMARKER_MODEL_PATH)
+
+
+def ensure_gesture_recognizer_model(path=GESTURE_RECOGNIZER_MODEL_PATH):
+    """只使用配置或Agent模型目录中的静态手势模型，运行时不联网下载。"""
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
 
 
 def compute_area_ratio(bbox, frame_width, frame_height):
@@ -364,6 +413,151 @@ def compute_face_bbox_from_landmarks(landmarks, image_width, image_height, margi
     return (x1, y1, x2, y2)
 
 
+def estimate_eye_centers_from_landmarks(
+    landmarks, crop_width, crop_height, offset_x=0, offset_y=0
+):
+    """Estimate eye centers in a face crop from the existing FaceMesh landmarks."""
+    try:
+        left_outer = landmarks[FACE_LANDMARK_INDEX_LEFT_EYE_LEFT_CORNER]
+        left_inner = landmarks[FACE_LANDMARK_INDEX_LEFT_EYE_INNER_CORNER]
+        right_inner = landmarks[FACE_LANDMARK_INDEX_RIGHT_EYE_INNER_CORNER]
+        right_outer = landmarks[FACE_LANDMARK_INDEX_RIGHT_EYE_RIGHT_CORNER]
+    except IndexError:
+        return None
+    left = (
+        (left_outer.x + left_inner.x) * 0.5 * crop_width - offset_x,
+        (left_outer.y + left_inner.y) * 0.5 * crop_height - offset_y,
+    )
+    right = (
+        (right_outer.x + right_inner.x) * 0.5 * crop_width - offset_x,
+        (right_outer.y + right_inner.y) * 0.5 * crop_height - offset_y,
+    )
+    return left, right
+
+
+def align_face_by_eyes(face_crop_bgr, left_eye_xy, right_eye_xy):
+    """Rotate an already-tight face crop so its eye line is horizontal."""
+    if face_crop_bgr is None or face_crop_bgr.size == 0:
+        return face_crop_bgr
+    h, w = face_crop_bgr.shape[:2]
+    dx = right_eye_xy[0] - left_eye_xy[0]
+    dy = right_eye_xy[1] - left_eye_xy[1]
+    if dx == 0 and dy == 0:
+        return face_crop_bgr
+    matrix = cv2.getRotationMatrix2D(
+        (w / 2.0, h / 2.0), math.degrees(math.atan2(dy, dx)), 1.0
+    )
+    return cv2.warpAffine(
+        face_crop_bgr,
+        matrix,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
+def detect_candidate_face_bbox(frame, body_bbox, face_scout_landmarker):
+    """Return a candidate's face bbox in full-frame coordinates using IMAGE mode."""
+    cx1, cy1, cx2, cy2 = crop_primary_user_region(frame, body_bbox)
+    cropped = frame[cy1:cy2, cx1:cx2]
+    if cropped.size == 0:
+        return None
+    rgb = cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
+    result = face_scout_landmarker.detect(
+        mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    )
+    if not result.face_landmarks:
+        return None
+    crop_h, crop_w = cropped.shape[:2]
+    x1, y1, x2, y2 = compute_face_bbox_from_landmarks(
+        result.face_landmarks[0], crop_w, crop_h
+    )
+    return cx1 + x1, cy1 + y1, cx1 + x2, cy1 + y2
+
+
+def compute_candidate_face_area_ratio(
+    frame, body_bbox, face_scout_landmarker, frame_width, frame_height
+):
+    face_bbox = detect_candidate_face_bbox(frame, body_bbox, face_scout_landmarker)
+    if face_bbox is None:
+        return 0.0
+    return compute_area_ratio(face_bbox, frame_width, frame_height)
+
+
+def lookup_cached_face_area_ratio(cached_persons, bbox):
+    """Transfer a throttled scout result from the best matching body bbox."""
+    best_ratio = 0.0
+    best_iou = IOU_MATCH_THRESHOLD
+    for cached in cached_persons:
+        iou = compute_iou(cached["bbox"], bbox)
+        if iou > best_iou:
+            best_iou = iou
+            best_ratio = cached.get("face_area_ratio", 0.0)
+    return best_ratio
+
+
+_HSEMOTION_LABEL_MAP = {
+    "Anger": "angry",
+    "Disgust": "disgust",
+    "Fear": "fear",
+    "Happiness": "happy",
+    "Neutral": "neutral",
+    "Sadness": "sad",
+    "Surprise": "surprise",
+}
+
+
+class HSEmotionRecognizer:
+    """Agent-local ONNX loader compatible with hsemotion-onnx's public API.
+
+    The upstream helper always downloads into ``~/.hsemotion``.  The integrated
+    Agent instead receives an explicit model path so production startup never
+    writes outside the project or silently reaches the network.
+    """
+
+    _LABELS = {
+        0: "Anger",
+        1: "Disgust",
+        2: "Fear",
+        3: "Happiness",
+        4: "Neutral",
+        5: "Sadness",
+        6: "Surprise",
+    }
+
+    def __init__(self, model_name=EMOTION_MODEL_NAME, model_path=None):
+        if model_name != EMOTION_MODEL_NAME:
+            raise ValueError(f"unsupported HSEmotion model: {model_name}")
+        if ort is None:
+            raise RuntimeError("onnxruntime is required for HSEmotion inference")
+        path = Path(model_path or HSEMOTION_MODEL_PATH)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        self._session = ort.InferenceSession(
+            str(path), providers=["CPUExecutionProvider"]
+        )
+        self._input_name = self._session.get_inputs()[0].name
+        self.img_size = 260
+
+    def _preprocess(self, image):
+        value = cv2.resize(image, (self.img_size, self.img_size)).astype(np.float32) / 255.0
+        value[..., 0] = (value[..., 0] - 0.485) / 0.229
+        value[..., 1] = (value[..., 1] - 0.456) / 0.224
+        value[..., 2] = (value[..., 2] - 0.406) / 0.225
+        return value.transpose(2, 0, 1)[np.newaxis, ...]
+
+    def predict_emotions(self, image, logits=True):
+        scores = self._session.run(
+            None, {self._input_name: self._preprocess(image)}
+        )[0][0]
+        prediction = int(np.argmax(scores))
+        if not logits:
+            shifted = scores - np.max(scores)
+            exponentials = np.exp(shifted)
+            scores = exponentials / exponentials.sum()
+        return self._LABELS[prediction], scores
+
+
 class EmotionRecognizer:
     """
     对应文档 B.6：表情识别 (angry/happy/sad/neutral/fear/disgust/surprise/unknown)。
@@ -372,10 +566,13 @@ class EmotionRecognizer:
     - 置信度低于阈值时输出 unknown
     """
 
-    def __init__(self):
+    def __init__(self, model_path=HSEMOTION_MODEL_PATH):
         self.last_infer_time = 0.0
         self.vote_history = deque()   # [(timestamp, emotion_label), ...]
         self.current_emotion = "unknown"
+        self._hse = HSEmotionRecognizer(
+            model_name=EMOTION_MODEL_NAME, model_path=model_path
+        )
 
     def reset(self):
         """主用户身份发生变化时调用，避免上一个人的表情数据污染新人的判断"""
@@ -396,10 +593,6 @@ class EmotionRecognizer:
         每帧调用一次。face_crop_bgr 为None时代表这一帧没检测到人脸。
         返回当前平滑后的情绪标签。
         """
-        if DeepFace is None:
-            self.current_emotion = "unknown"
-            return self.current_emotion
-
         if face_crop_bgr is None or face_crop_bgr.size == 0:
             # 没有人脸，不产生新的投票样本，但已有的窗口历史继续保留一小段时间，
             # 直接让多数投票结果自然过期，不做特殊处理
@@ -413,28 +606,75 @@ class EmotionRecognizer:
 
         label = "unknown"
         try:
-            results = DeepFace.analyze(
-                img_path=face_crop_bgr,
-                actions=["emotion"],
-                detector_backend="skip",   # 已经用mediapipe关键点裁好了，跳过DeepFace内部检测
-                enforce_detection=False,
-            )
-            result = results[0] if isinstance(results, list) else results
-            emotion_probs = result["emotion"]  # dict: {"angry": 12.3, "happy": 60.1, ...} 单位是百分比
-            dominant = max(emotion_probs, key=emotion_probs.get)
-            confidence = emotion_probs[dominant] / 100.0
-            if confidence >= EMOTION_CONFIDENCE_THRESHOLD:
+            face_crop_rgb = cv2.cvtColor(face_crop_bgr, cv2.COLOR_BGR2RGB)
+            raw_label, scores = self._hse.predict_emotions(face_crop_rgb, logits=False)
+            dominant = _HSEMOTION_LABEL_MAP.get(raw_label, "unknown")
+            confidence = float(np.max(scores))
+            if dominant == "happy":
+                threshold = EMOTION_CONFIDENCE_THRESHOLD_HAPPY
+            elif dominant == "surprise":
+                threshold = EMOTION_CONFIDENCE_THRESHOLD_SURPRISE
+            elif dominant in ("sad", "angry", "fear", "disgust"):
+                threshold = EMOTION_CONFIDENCE_THRESHOLD_NEGATIVE
+            else:
+                threshold = EMOTION_CONFIDENCE_THRESHOLD_DEFAULT
+            if confidence >= threshold:
                 label = dominant
         except Exception as e:
             print(f"表情识别出错(跳过这一次): {e}")
 
-        now_vote_time = time.time()
-        self.vote_history.append((now_vote_time, label))
-        while self.vote_history and now_vote_time - self.vote_history[0][0] > EMOTION_SMOOTHING_WINDOW_SECONDS:
+        self.vote_history.append((now, label))
+        while self.vote_history and now - self.vote_history[0][0] > EMOTION_SMOOTHING_WINDOW_SECONDS:
             self.vote_history.popleft()
 
         self.current_emotion = self._majority_vote()
         return self.current_emotion
+
+
+class FaceEmbeddingExtractor:
+    """Produce an aligned SFace embedding; profile storage/matching belongs upstream."""
+
+    def __init__(self, model_name="SFace", fallback_detector="centerface"):
+        if DeepFace is None:
+            raise RuntimeError(
+                "DeepFace is unavailable; install/enable deepface for face embeddings"
+            )
+        if model_name != "SFace":
+            raise ValueError(f"unsupported local face recognition model: {model_name}")
+        if fallback_detector not in {"centerface", "skip"}:
+            raise ValueError(
+                f"unsupported local face detector fallback: {fallback_detector}"
+            )
+        if not SFACE_MODEL_PATH.is_file():
+            raise FileNotFoundError(SFACE_MODEL_PATH)
+        if fallback_detector == "centerface" and not CENTERFACE_MODEL_PATH.is_file():
+            raise FileNotFoundError(CENTERFACE_MODEL_PATH)
+        self.model_name = model_name
+        self.fallback_detector = fallback_detector
+
+    def extract(self, face_crop_bgr, eye_points=None):
+        if face_crop_bgr is None or face_crop_bgr.size == 0:
+            return None
+        if eye_points is not None:
+            image = align_face_by_eyes(face_crop_bgr, eye_points[0], eye_points[1])
+            detector = "skip"
+        else:
+            image = face_crop_bgr
+            detector = self.fallback_detector
+        try:
+            results = DeepFace.represent(
+                img_path=image,
+                model_name=self.model_name,
+                detector_backend=detector,
+                enforce_detection=False,
+            )
+        except Exception as error:
+            if "boxes_np" in str(error):
+                return None
+            raise
+        if not results:
+            return None
+        return np.asarray(results[0]["embedding"], dtype=np.float32)
 
 
 def rotation_vector_to_euler_angles(rotation_vector):
@@ -606,8 +846,8 @@ def compute_skin_ratio(image_bgr):
     对应文档B.8"肤色像素占比骤增(颜色直方图判断)"信号。
     """
     hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
-    lower_skin = np.array([0, 30, 60], dtype=np.uint8)
-    upper_skin = np.array([25, 180, 255], dtype=np.uint8)
+    lower_skin = np.array([0, 60, 60], dtype=np.uint8)
+    upper_skin = np.array([20, 180, 255], dtype=np.uint8)
     mask = cv2.inRange(hsv, lower_skin, upper_skin)
     return float(np.count_nonzero(mask)) / mask.size
 
@@ -625,8 +865,9 @@ class CameraOcclusionDetector:
     def __init__(self):
         self.brightness_baseline = None  # 亮度基线，指数滑动平均，只在没遮挡时更新
         self.detection_fail_streak = 0
+        self._baseline_frozen_since = None
 
-    def update(self, frame, person_present, now):
+    def update(self, frame, person_present, now, primary_user_face_area_ratio=0.0):
         """
         每帧调用一次。
         返回 (is_occluded_bool, debug_info_dict)
@@ -650,21 +891,27 @@ class CameraOcclusionDetector:
             signals_hit += 1
         if skin_ratio > OCCLUSION_SKIN_RATIO_THRESHOLD:
             signals_hit += 1
-        if self.detection_fail_streak >= OCCLUSION_DETECTION_FAIL_STREAK:
-            signals_hit += 1
-
-        is_occluded = signals_hit >= OCCLUSION_MIN_SIGNALS
+        face_clearly_visible = primary_user_face_area_ratio > FACE_AREA_THRESHOLD
+        is_occluded = (not face_clearly_visible) and signals_hit >= OCCLUSION_MIN_SIGNALS
 
         # 只在没有遮挡时更新基线，避免遮挡期间的异常低亮度污染了"正常"基线
         if not is_occluded:
+            self._baseline_frozen_since = None
             alpha = OCCLUSION_BASELINE_EMA_ALPHA
             self.brightness_baseline = (1 - alpha) * self.brightness_baseline + alpha * brightness
+        elif self._baseline_frozen_since is None:
+            self._baseline_frozen_since = now
+        elif now - self._baseline_frozen_since >= OCCLUSION_BASELINE_MAX_STALE_SECONDS:
+            self.brightness_baseline = brightness
+            self._baseline_frozen_since = now
 
         debug_info = {
             "brightness": brightness,
             "blur_variance": blur_variance,
             "skin_ratio": skin_ratio,
             "signals_hit": signals_hit,
+            "face_clearly_visible": face_clearly_visible,
+            "detection_fail_streak": self.detection_fail_streak,
         }
         return is_occluded, debug_info
 
@@ -863,8 +1110,71 @@ class GestureDetector:
         return self._majority_label(), debug_info
 
 
+class HandGestureRecognizer:
+    """Throttle and smooth MediaPipe's seven static gesture categories."""
+
+    def __init__(self, recognizer):
+        self._recognizer = recognizer
+        self.vote_history = deque()
+        self.current_gesture = "none"
+        self.current_score = 0.0
+        self.last_infer_time = 0.0
+
+    def reset(self):
+        self.vote_history.clear()
+        self.current_gesture = "none"
+        self.current_score = 0.0
+        self.last_infer_time = 0.0
+
+    def _trim(self, now):
+        while (
+            self.vote_history
+            and now - self.vote_history[0][0] > HAND_GESTURE_SMOOTHING_WINDOW_SECONDS
+        ):
+            self.vote_history.popleft()
+
+    def _majority_label(self):
+        if not self.vote_history:
+            return "none"
+        counts = {}
+        for _, label in self.vote_history:
+            counts[label] = counts.get(label, 0) + 1
+        return max(counts, key=counts.get)
+
+    def update(self, cropped_bgr, now, timestamp_ms):
+        if cropped_bgr is None or cropped_bgr.size == 0:
+            self.current_score = 0.0
+            self.vote_history.append((now, "none"))
+            self._trim(now)
+            self.current_gesture = self._majority_label()
+            return self.current_gesture, self.current_score
+        if now - self.last_infer_time < HAND_GESTURE_INFER_INTERVAL_SECONDS:
+            return self.current_gesture, self.current_score
+
+        self.last_infer_time = now
+        rgb = cv2.cvtColor(cropped_bgr, cv2.COLOR_BGR2RGB)
+        result = self._recognizer.recognize_for_video(
+            mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp_ms
+        )
+        raw_label = "none"
+        raw_score = 0.0
+        if result.gestures:
+            category = result.gestures[0][0]
+            raw_score = float(category.score)
+            if raw_score >= HAND_GESTURE_MIN_SCORE:
+                raw_label = HAND_GESTURE_CATEGORY_MAP.get(
+                    category.category_name, "none"
+                )
+        self.current_score = raw_score
+        self.vote_history.append((now, raw_label))
+        self._trim(now)
+        self.current_gesture = self._majority_label()
+        return self.current_gesture, raw_score
+
+
 def build_vision_state(person_present, primary_user, tracker, distance_trend, distance_level,
-                        face_detected, face_emotion, eye_contact, gesture):
+                        face_detected, face_emotion, eye_contact, gesture,
+                        hand_gesture="none", hand_gesture_score=0.0):
     """
     对应文档 B.10：把B.2-B.8散落的各路信号，收拢成统一的VisionState输出结构。
     这是线路B对外交付给线路E的最终接口，字段定义跟文档保持一致。
@@ -889,6 +1199,8 @@ def build_vision_state(person_present, primary_user, tracker, distance_trend, di
         "face_emotion": face_emotion if face_detected else "unknown",
         "eye_contact": eye_contact,
         "gesture": gesture,
+        "hand_gesture": hand_gesture,
+        "hand_gesture_score": hand_gesture_score,
         "distance_trend": distance_trend,
         "distance_level": distance_level,
         "confidence": confidence,
@@ -937,27 +1249,29 @@ class PrimaryUserTracker:
         else:
             return "stable"
 
-    def get_distance_level(self, frame_height):
+    def get_distance_level(self):
         if self.primary_user is None:
             return "unknown"
-        height = compute_bbox_height(self.primary_user["bbox"])
-        height_ratio = height / frame_height
+        face_area_ratio = self.primary_user.get("face_area_ratio", 0.0)
 
-        if height_ratio > DISTANCE_LEVEL_TOO_CLOSE:
+        if face_area_ratio > DISTANCE_LEVEL_TOO_CLOSE:
             return "too_close"
-        elif height_ratio > DISTANCE_LEVEL_NEAR:
+        elif face_area_ratio > DISTANCE_LEVEL_NEAR:
             return "near"
-        elif height_ratio > DISTANCE_LEVEL_MID:
+        elif face_area_ratio > DISTANCE_LEVEL_MID:
             return "mid"
         else:
             return "far"
 
-    def update(self, persons, area_threshold, now):
-        candidates = [p for p in persons if p["area_ratio"] > area_threshold]
+    def update(self, persons, face_area_threshold, now):
+        candidates = [
+            p for p in persons
+            if p.get("face_area_ratio", 0.0) > face_area_threshold
+        ]
 
         if self.primary_user is None:
             if candidates:
-                self.primary_user = max(candidates, key=lambda p: p["area_ratio"])
+                self.primary_user = max(candidates, key=lambda p: p["face_area_ratio"])
                 self.lost_since = None
                 self._reset_height_history()
                 self._push_height_sample(self.primary_user["bbox"], now)
@@ -988,7 +1302,7 @@ class PrimaryUserTracker:
                 self.switch_candidate_since = None
                 self._reset_height_history()
                 if candidates:
-                    self.primary_user = max(candidates, key=lambda p: p["area_ratio"])
+                    self.primary_user = max(candidates, key=lambda p: p["face_area_ratio"])
                     self._push_height_sample(self.primary_user["bbox"], now)
                 return self.primary_user
             else:
@@ -998,8 +1312,11 @@ class PrimaryUserTracker:
         for p in candidates:
             if p["bbox"] == self.primary_user["bbox"]:
                 continue
-            if p["area_ratio"] > self.primary_user["area_ratio"] * SWITCH_MARGIN:
-                if challenger is None or p["area_ratio"] > challenger["area_ratio"]:
+            if (
+                p["face_area_ratio"]
+                > self.primary_user.get("face_area_ratio", 0.0) * SWITCH_MARGIN
+            ):
+                if challenger is None or p["face_area_ratio"] > challenger["face_area_ratio"]:
                     challenger = p
 
         if challenger is not None:

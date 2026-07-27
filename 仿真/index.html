@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#091015" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2064%2064%22%3E%3Crect%20width=%2264%22%20height=%2264%22%20rx=%2214%22%20fill=%22%230e1a20%22/%3E%3Ccircle%20cx=%2232%22%20cy=%2232%22%20r=%2218%22%20fill=%22%2362d9ef%22/%3E%3Ccircle%20cx=%2226%22%20cy=%2229%22%20r=%223%22%20fill=%22%23081015%22/%3E%3Ccircle%20cx=%2238%22%20cy=%2229%22%20r=%223%22%20fill=%22%23081015%22/%3E%3Cpath%20d=%22M24%2039%20Q32%2045%2040%2039%22%20fill=%22none%22%20stroke=%22%23081015%22%20stroke-width=%223%22%20stroke-linecap=%22round%22/%3E%3C/svg%3E"
+    />
     <title>Bangboo 实际输出仿真</title>
   </head>
   <body>
@@ -51,6 +55,20 @@
               <div><span>距离</span><strong id="vision-distance">—</strong></div>
               <div><span>置信度</span><strong id="vision-confidence">—</strong></div>
             </div>
+            <section class="identity-panel" aria-labelledby="identity-title">
+              <div class="identity-heading">
+                <div><span class="identity-kicker">USER PROFILE</span><strong id="identity-title">身份与关系</strong></div>
+                <span id="identity-status" class="mini-status waiting">等待身份状态</span>
+              </div>
+              <div class="identity-grid">
+                <div><span>当前身份</span><strong id="identity-label">—</strong></div>
+                <div><span>友好度</span><strong id="identity-friendliness">—</strong></div>
+                <div><span>熟悉度</span><strong id="identity-familiarity">—</strong></div>
+                <div><span>注册状态</span><strong id="identity-enrollment">—</strong></div>
+                <div><span>档案版本</span><strong id="identity-revision">—</strong></div>
+              </div>
+              <p id="identity-note" class="identity-note">仅显示脱敏身份结果，不显示人脸特征或内部用户 ID。</p>
+            </section>
           </div>
         </section>
 
@@ -128,6 +146,7 @@
                 <span id="evidence-speech">C 语音 —</span>
                 <span id="evidence-intent">C 意图 —</span>
                 <span id="evidence-touch">D 触摸 —</span>
+                <span id="evidence-identity">身份 —</span>
               </div>
               <div class="decision-audio-evidence">
                 <span class="audio-pulse" id="decision-audio-pulse"></span>
@@ -149,6 +168,42 @@
               <div><span>U</span><strong id="decision-u">—</strong></div>
               <div><span>I</span><strong id="decision-i">—</strong></div>
             </div>
+            <section class="decision-explain" aria-labelledby="decision-explain-title">
+              <div class="decision-explain-heading">
+                <div><span class="decision-kicker">WHY THIS ACTION</span><strong id="decision-explain-title">决策解释</strong></div>
+                <span id="decision-engine-name">—</span>
+              </div>
+              <div class="decision-context-grid">
+                <div><span>M 判定原因</span><strong id="decision-m-reason">—</strong></div>
+                <div><span>身份调制</span><strong id="decision-identity-modulation">—</strong></div>
+                <div><span>候选动作</span><strong id="decision-candidate">无</strong></div>
+              </div>
+              <div class="decision-summary">
+                <span>当前主要影响</span>
+                <p id="decision-reason-summary">暂无原因数据</p>
+              </div>
+              <div class="eui-reason-grid">
+                <article class="eui-reason-card e-reason">
+                  <header><strong>E</strong><span>唤醒度</span></header>
+                  <div><span>氛围</span><p id="decision-e-ambient">无</p></div>
+                  <div><span>事件</span><p id="decision-e-impulse">无</p></div>
+                </article>
+                <article class="eui-reason-card u-reason">
+                  <header><strong>U</strong><span>不适度</span></header>
+                  <div><span>氛围</span><p id="decision-u-ambient">无</p></div>
+                  <div><span>事件</span><p id="decision-u-impulse">无</p></div>
+                </article>
+                <article class="eui-reason-card i-reason">
+                  <header><strong>I</strong><span>互动度</span></header>
+                  <div><span>氛围</span><p id="decision-i-ambient">无</p></div>
+                  <div><span>事件</span><p id="decision-i-impulse">无</p></div>
+                </article>
+              </div>
+              <div class="stimuli-panel">
+                <span>本帧实际触发刺激</span>
+                <div id="decision-stimuli" class="stimuli-list"><em>本帧无新增刺激</em></div>
+              </div>
+            </section>
             <p id="decision-detail" class="detail-line">通道 — · 事件 —</p>
           </div>
         </section>
@@ -163,7 +218,13 @@
           <div id="panel-output-body" class="card-body">
             <div id="channel-list" class="channel-list"></div>
             <div class="media-row">
-              <div class="expression-preview"><img id="expression-image" alt="当前动态表情" /><span id="expression-name">无表情输出</span></div>
+              <div class="expression-preview">
+                <div class="expression-surface">
+                  <img id="expression-image" alt="当前动态表情" />
+                  <div id="expression-lottie" aria-label="当前 Lottie 表情"></div>
+                </div>
+                <span id="expression-name">无表情输出</span>
+              </div>
               <div class="audio-output">
                 <span>声音</span><strong id="audio-name">无音频输出</strong>
                 <small id="audio-mode">主机实际播放</small>

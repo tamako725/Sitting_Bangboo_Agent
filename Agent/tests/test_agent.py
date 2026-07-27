@@ -4,6 +4,7 @@ import inspect
 import math
 from pathlib import Path
 from http.server import ThreadingHTTPServer
+from copy import deepcopy
 import json
 import threading
 import time
@@ -20,8 +21,11 @@ from bangboo_agent.asr import (UtteranceSegmenter, classify_intent, detect_keywo
 from bangboo_agent.decision import RuleEngine
 from bangboo_agent.legacy_decision import action_code_to_audio_id
 from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS, MotionPlayer,
-                                  expression_frame, load_bvh, validate_expression_mapping)
-from bangboo_agent.output_service import physical_targets
+                                  display_frame, load_bvh, validate_expression_mapping,
+                                  validate_lottie_animation, validate_lottie_catalog)
+from bangboo_agent.output_service import (ActionAudioTrigger, action_frame,
+                                          display_command, display_snapshot,
+                                          load_audio_timing, physical_targets)
 
 
 CONFIG = Path(__file__).parents[1] / "config" / "agent.toml"
@@ -35,6 +39,12 @@ def _snapshot(*, vision=None, audio=None, physical=None, sequence=1):
     }}
 
 
+def test_user_library_is_enabled_by_default():
+    config = load_config(CONFIG)
+    assert config["user_library"]["enabled"] is True
+    assert config["user_library"]["store_photos"] is False
+
+
 def test_paths_resolve_outside_agent_but_action_library_is_not_copied():
     config = load_config(CONFIG)
     assert Path(config["paths"]["action_library"]).name == "动作集"
@@ -45,8 +55,20 @@ def test_paths_resolve_outside_agent_but_action_library_is_not_copied():
 def test_all_bvh_and_expression_assets_are_valid():
     config = load_config(CONFIG)
     library = ActionLibrary(config["paths"]["action_library"])
-    assert len(library.actions) == 32
+    # Two of the 32 logical labels have no assets, so Git does not materialize
+    # directories for them in a clean checkout.
+    assert len(library.actions) == 30
     assert sum(len(item.motions) for item in library.actions.values()) == 51
+    assert library.catalog_errors == []
+    assert library.catalog_source_ids() == (
+        "aggrieved", "dizzy", "excited", "happy", "normal", "serious", "sleepy",
+    )
+    assert {
+        code for code, assets in library.actions.items() if assets.emote_lottie
+    } == {
+        "M1U0I1E0", "M1U0I1E1", "M2U0I1E0", "M2U1I1E0",
+        "M2U1I1E1", "M4U0I0E0", "M4U0I0E1", "M4U0I1E0",
+    }
     for assets in library.actions.values():
         for path in assets.motions:
             motion = library.motion(path)
@@ -56,6 +78,10 @@ def test_all_bvh_and_expression_assets_are_valid():
             assert np.all(motion["targets"] <= JOINT_LIMITS[:, 1])
         if assets.emote_mapping:
             assert validate_expression_mapping(assets, library.mapping(assets.emote_mapping)) == []
+        if assets.emote_lottie:
+            animation = json.loads(assets.emote_lottie.read_text(encoding="utf-8"))
+            assert validate_lottie_animation(animation) == []
+            assert library.lottie(assets.emote_lottie)["frame_count"] > 0
 
 
 def test_decision_audio_ids_match_action_music_assets():
@@ -63,6 +89,72 @@ def test_decision_audio_ids_match_action_music_assets():
     for code, assets in library.actions.items():
         expected = int(assets.music[0].stem) if assets.music else None
         assert action_code_to_audio_id(code) == expected
+
+
+def test_agent_loads_the_web_reviewers_audio_timing_as_its_single_source():
+    action_root = load_config(CONFIG)["paths"]["action_library"]
+    rules = load_audio_timing(action_root)
+    assert len(rules) == 25
+    assert rules["M2U0I1E1"] == {
+        "enabled": True, "start_frame": 20, "timing_specified": True,
+    }
+    assert rules["M3U0I1E1"]["start_frame"] == 103
+    assert rules["M4U0I0E0"] == {
+        "enabled": True,
+        "start_frame": 287,
+        "timing_specified": True,
+        "trigger_action": "M4U0I1E0",
+    }
+    assert rules["M4U0I1E0"]["start_frame"] == 287
+    assert rules["M2U1I1E0"]["enabled"] is False
+    assert "M3U1I1E1" not in rules
+
+
+def test_agent_audio_trigger_uses_global_action_frames_and_fires_once():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M4U0I1E0"]
+    loop_path = next(path for path in assets.motions if "110~287" in path.name)
+    exit_path = next(path for path in assets.motions if "287~354" in path.name)
+    trigger = ActionAudioTrigger(load_audio_timing(library.root))
+
+    waiting = {
+        "code": assets.code, "variant": None, "frame": 176,
+        "motion_path": str(loop_path),
+    }
+    assert action_frame(waiting) == 286
+    command, state = trigger.update(waiting, assets.music[0])
+    assert command == "stop"
+    assert state == {
+        "status": "waiting", "action_frame": 286, "start_frame": 287,
+        "timing_specified": True, "document_enabled": True, "triggered": False,
+    }
+
+    due = {**waiting, "frame": 0, "motion_path": str(exit_path)}
+    assert action_frame(due) == 287
+    command, state = trigger.update(due, assets.music[0])
+    assert command == f"play {assets.music[0]}"
+    assert state["status"] == "triggered"
+    assert state["triggered"] is True
+    assert trigger.update({**due, "frame": 1}, assets.music[0])[0] is None
+
+
+def test_agent_audio_trigger_keeps_undocumented_audio_immediate_and_disabled_rules_silent():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    trigger = ActionAudioTrigger(load_audio_timing(library.root))
+    undocumented = library.actions["M3U1I1E1"]
+    sample = {
+        "code": undocumented.code, "variant": None, "frame": 0, "motion_path": None,
+    }
+    command, state = trigger.update(sample, undocumented.music[0])
+    assert command == f"play {undocumented.music[0]}"
+    assert state["start_frame"] == 0
+    assert state["timing_specified"] is False
+
+    silent = {**sample, "code": "M2U1I1E0"}
+    command, state = trigger.update(silent, Path("must-not-play.mp3"))
+    assert command == "stop"
+    assert state["status"] == "silent"
+    assert state["document_enabled"] is False
 
 
 def test_bvh_ear_roll_is_reversed_from_bone_local_x(tmp_path):
@@ -101,9 +193,299 @@ def test_expression_timeline_returns_real_file_for_sleep():
     player = MotionPlayer(library, blend_seconds=0.0)
     player.request("M4U0I0E0", 10.0)
     sample = player.sample(10.2)
-    frame = expression_frame(library, sample)
-    assert frame is not None and frame.is_file()
-    assert "M4U0I0E0/EMOTE" in frame.as_posix()
+    display = display_frame(library, sample)
+    assert display is not None and display["type"] == "lottie"
+    assert display["path"].is_file()
+    assert display["path"] == library.actions["M4U0I0E0"].emote_lottie.resolve()
+    assert display["sync_mode"] == "bvh_frame"
+    assert display["action_frame"] == display["motion_start_frame"] + display["motion_frame"]
+
+
+def test_half_awake_to_sleep_enters_the_nearest_sleep_loop_frame_directly():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    player = MotionPlayer(library, blend_seconds=0.0)
+    player.request("M4U0I1E0", 0.0)
+    before = player.sample(6.0)
+    before_pose = before["joints"].copy()
+
+    sleep_assets = library.actions["M4U0I0E0"]
+    loop_index = next(
+        index for index, phase in enumerate(sleep_assets.phases) if phase == "loop")
+    loop_path = sleep_assets.motions[loop_index]
+    loop_targets = library.motion(loop_path)["targets"]
+    expected_frame = int(np.argmin(np.sum((loop_targets - before_pose[None, :]) ** 2, axis=1)))
+
+    player.request("M4U0I0E0", 6.0)
+    after = player.sample(6.0)
+    assert after["code"] == "M4U0I0E0"
+    assert after["phase"] == "loop"
+    assert after["motion_path"] == str(loop_path)
+    assert after["frame"] == expected_frame
+    assert player.pending is None
+    np.testing.assert_allclose(after["joints"], loop_targets[expected_frame])
+
+
+def test_sleep_wake_starts_directly_at_the_half_awake_exit_clip():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    player = MotionPlayer(library, blend_seconds=0.0)
+    player.request("M4U0I0E0", 0.0)
+    player.sample(6.0)
+
+    half_awake_assets = library.actions["M4U0I1E0"]
+    exit_index = next(
+        index for index, phase in enumerate(half_awake_assets.phases) if phase == "exit")
+    exit_path = half_awake_assets.motions[exit_index]
+    exit_motion = library.motion(exit_path)
+
+    player.request("M4U0I1E0", 6.0)
+    first = player.sample(6.0)
+    assert first["code"] == "M4U0I1E0"
+    assert first["audio_code"] == "M4U0I0E0"
+    assert first["phase"] == "exit"
+    assert first["motion_path"] == str(exit_path)
+    assert first["frame"] == 0
+    assert action_frame(first) == 287
+    first_display = display_frame(library, first)
+    assert first_display["path"] == half_awake_assets.emote_lottie.resolve()
+    assert first_display["motion_start_frame"] == 287
+    assert first_display["action_frame"] == first_display["frame"] == 287
+
+    trigger = ActionAudioTrigger(load_audio_timing(library.root))
+    sleep_audio = library.actions["M4U0I0E0"].music[0]
+    command, state = trigger.update(first, sleep_audio)
+    assert command == f"play {sleep_audio}"
+    assert state["start_frame"] == 287
+    assert state["triggered"] is True
+
+    held = player.sample(6.0 + exit_motion["duration"] + 0.1)
+    assert held["phase"] == "exit"
+    assert held["motion_path"] == str(exit_path)
+    assert held["frame"] == len(exit_motion["targets"]) - 1
+
+
+def test_shared_lottie_catalog_maps_single_alias_and_source_time():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M2U0I0E0"]
+    motion = library.motion(assets.motions[0])
+
+    display = display_frame(library, {
+        "code": assets.code,
+        "phase": "once",
+        "frame": 24,
+        "frame_count": len(motion["targets"]),
+        "fps": motion["fps"],
+        "motion_path": str(assets.motions[0]),
+    })
+
+    assert display is not None
+    assert display["type"] == "lottie"
+    assert display["source"] == "normal"
+    assert display["clip"] == "cycle"
+    assert display["playback"] == "source_time"
+    assert display["frame"] == 25
+    assert display_command(display) == f"lottie {display['path']} 25"
+    assert library._mapping_cache == {}
+
+
+def test_direct_lottie_uses_global_bvh_frames_across_motion_clips():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M2U1I1E0"]
+    expected_starts = [0, 113, 173]
+    for motion_path, expected_start in zip(assets.motions, expected_starts):
+        motion = library.motion(motion_path)
+        first = display_frame(library, {
+            "code": assets.code,
+            "frame": 0,
+            "fps": motion["fps"],
+            "motion_path": str(motion_path),
+        })
+        assert first["frame"] == expected_start
+        assert first["motion_start_frame"] == expected_start
+        assert first["action_frame"] == expected_start
+
+    entry_last = display_frame(library, {
+        "code": assets.code, "frame": 113,
+        "fps": library.motion(assets.motions[0])["fps"],
+        "motion_path": str(assets.motions[0]),
+    })
+    loop_first = display_frame(library, {
+        "code": assets.code, "frame": 0,
+        "fps": library.motion(assets.motions[1])["fps"],
+        "motion_path": str(assets.motions[1]),
+    })
+    assert entry_last["frame"] == loop_first["frame"] == 113
+
+
+def test_direct_lottie_clamps_exclusive_out_point_to_the_final_frame():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M4U0I0E0"]
+    exit_path = assets.motions[-1]
+    motion = library.motion(exit_path)
+    last = display_frame(library, {
+        "code": assets.code,
+        "frame": len(motion["targets"]) - 1,
+        "fps": motion["fps"],
+        "motion_path": str(exit_path),
+    })
+    assert last["action_frame"] == 240
+    assert last["frame"] == 239
+    assert last["local_frame"] == 239
+    assert last["end_behavior"] == "hold_last"
+
+
+def test_direct_lottie_loop_clip_keeps_its_global_frame_offset():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M4U0I0E1"]
+    motion = library.motion(assets.motions[1])
+    first = display_frame(library, {
+        "code": assets.code, "frame": 0, "fps": motion["fps"],
+        "motion_path": str(assets.motions[1]),
+    })
+    later = display_frame(library, {
+        "code": assets.code, "frame": len(motion["targets"]) - 1,
+        "fps": motion["fps"], "motion_path": str(assets.motions[1]),
+    })
+    assert first["frame"] == 5
+    assert later["frame"] == 117
+
+
+def test_catalog_clip_phase_uses_the_active_bvh_path():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M3U0I1E0"]
+    motion = library.motion(assets.motions[1])
+
+    display = display_frame(library, {
+        "code": assets.code,
+        "phase": "loop",
+        "frame": 50,
+        "frame_count": len(motion["targets"]),
+        "fps": motion["fps"],
+        "motion_path": str(assets.motions[1]),
+    })
+
+    assert display["phase"] == "part_250_326"
+    assert display["clip"] == "exit"
+    assert display["frame"] == 175
+
+
+def test_lottie_timeline_is_frame_locked_to_the_active_bvh_span():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M1U0I1E0"]
+    assert assets.emote_mapping is None
+    assert assets.emote_lottie is not None and assets.emote_lottie.is_file()
+
+    animation = library.lottie(assets.emote_lottie)
+    motion = library.motion(assets.motions[0])
+    assert animation is not None
+    assert animation["source_fps"] == 25.0
+    assert animation["in_frame"] == 0
+    assert animation["out_frame"] == 141
+    assert animation["frame_count"] == 141
+    assert len(motion["targets"]) == 251
+    assert np.allclose(motion["targets"][141:], motion["targets"][0])
+
+    for motion_frame, expected_lottie_frame in (
+        (0, 0), (77, 77), (140, 140), (141, 140), (250, 140),
+    ):
+        display = display_frame(library, {
+            "code": assets.code,
+            "phase": "once",
+            "frame": motion_frame,
+            "fps": motion["fps"],
+        })
+        assert display is not None
+        assert display["type"] == "lottie"
+        assert display["frame"] == expected_lottie_frame
+        assert display["motion_frame"] == motion_frame
+        assert display["sync_mode"] == "bvh_frame"
+        assert display["end_behavior"] == "hold_last"
+        assert display["source_fps"] == 25.0
+        assert math.isclose(display["effective_fps"], motion["fps"])
+        assert display["fps_matched"] is False
+
+
+def test_display_commands_keep_png_compatibility_and_seek_lottie_by_frame():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+
+    legacy_assets = library.actions["M3U0I0E0"]
+    legacy_mapping = library.mapping(legacy_assets.emote_mapping)
+    legacy_path = (
+        legacy_assets.emote_mapping.parent / legacy_mapping["source_frames"][0]["file"]
+    ).resolve()
+    png_display = {"type": "image", "path": legacy_path, "name": legacy_path.name}
+    assert display_command(png_display) == f"image {png_display['path']}"
+    assert display_snapshot(png_display)["path"] == str(png_display["path"])
+
+    lottie_assets = library.actions["M1U0I1E0"]
+    lottie_display = display_frame(library, {
+        "code": lottie_assets.code,
+        "phase": "once",
+        "frame": 57,
+        "fps": library.motion(lottie_assets.motions[0])["fps"],
+    })
+    assert lottie_display is not None
+    assert display_command(lottie_display) == \
+        f"lottie {lottie_assets.emote_lottie.resolve()} 57"
+    snapshot = display_snapshot(lottie_display)
+    assert snapshot == {**lottie_display, "path": str(lottie_display["path"])}
+    assert display_command(None) is None
+
+    import bangboo_agent.output_service as output_service
+
+    source = inspect.getsource(output_service.output_worker)
+    assert 'publisher.send("display", "clear")' in source
+    assert load_config(CONFIG)["output"]["display_publish_fps"] == 30.0
+
+
+def test_lottie_validator_rejects_timing_and_shape_errors():
+    valid = {"fr": 25, "ip": 0, "op": 141, "w": 2200, "h": 900, "layers": [{}]}
+    assert validate_lottie_animation(valid) == []
+    assert validate_lottie_animation({**valid, "fr": 0}) == ["Lottie fr must be positive"]
+    assert "Lottie op must be greater than ip" in validate_lottie_animation(
+        {**valid, "op": 0})
+    assert "Lottie layers must be a non-empty array" in validate_lottie_animation(
+        {**valid, "layers": []})
+
+
+def test_catalog_validator_rejects_bad_timing_clip_and_rule():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    original = library._catalog
+    invalid = deepcopy(original)
+    invalid["timing"]["autoplay"] = True
+    invalid["sources"]["normal"]["clips"]["cycle"] = [0, 100]
+    invalid["actions"]["M2U0I0E0"]["phases"]["single"][0]["playback"] = "free_run"
+    library._catalog = invalid
+    try:
+        errors = validate_lottie_catalog(library)
+    finally:
+        library._catalog = original
+
+    assert any("timing must declare" in error for error in errors)
+    assert any("source 'normal' clip 'cycle'" in error for error in errors)
+    assert any("invalid playback 'free_run'" in error for error in errors)
+
+
+def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
+    from bangboo_agent.cli import main as cli_main
+
+    assert cli_main(["--config", str(CONFIG), "check", "--json"]) == 0
+    checks = json.loads(capsys.readouterr().out)
+    timing = checks["lottie_timing"]["M1U0I1E0"]
+    assert checks["ok"] is True
+    assert checks["errors"] == []
+    assert timing["source_fps"] == 25.0
+    assert math.isclose(timing["motion_fps"], 1.0 / 0.041667)
+    assert timing["effective_fps"] == timing["motion_fps"]
+    assert timing["fps_matched"] is False
+    assert timing["sync_mode"] == "bvh_frame"
+    assert timing["frame_count"] == 141
+    assert timing["end_behavior"] == "hold_last"
+    assert checks["lottie_catalog"]["action_count"] == 17
+    assert checks["lottie_catalog"]["source_count"] == 7
+    sleep_timing = checks["lottie_timing"]["M4U0I0E0"]
+    assert sleep_timing["frame_count"] == 240
+    assert sleep_timing["sync_mode"] == "bvh_frame"
+    assert sleep_timing["end_behavior"] == "hold_last"
 
 
 def test_m3_front_and_back_touch_select_mutually_exclusive_clips():
@@ -112,12 +494,16 @@ def test_m3_front_and_back_touch_select_mutually_exclusive_clips():
     player.request("M3U0I0E0", 10.0, "front")
     front = player.sample(10.2)
     assert front["phase"] == "front" and "正面" in front["motion_path"]
-    assert expression_frame(library, front).is_file()
+    front_display = display_frame(library, front)
+    assert front_display["type"] == "lottie"
+    assert front_display["path"].is_file()
 
     player.request("M3U0I0E0", 10.3, "back")
     back = player.sample(10.5)
     assert back["phase"] == "back" and "背面" in back["motion_path"]
-    assert expression_frame(library, back).is_file()
+    back_display = display_frame(library, back)
+    assert back_display["type"] == "lottie"
+    assert back_display["path"].is_file()
 
 
 def test_ros2_output_leaves_signals_to_supervisor():
@@ -145,8 +531,17 @@ def test_safety_is_immediate_and_m2_requires_hold():
     config = load_config(CONFIG)["decision"]
     engine = RuleEngine(config)
     audio = {"state": {"speech_detected": True, "semantic_intent": "none"}, "event_counters": {}}
-    vision = {"person_present": True, "primary_user_detected": True, "eye_contact": True,
-              "gesture": "none", "distance_trend": "stable", "distance_level": "near"}
+    vision = {
+        "person_present": True,
+        "primary_user_detected": True,
+        "eye_contact": True,
+        "gesture": "none",
+        "hand_gesture": "none",
+        "hand_gesture_score": 0.0,
+        "distance_trend": "stable",
+        "distance_level": "near",
+        "identity": {"status": "disabled", "stale": False},
+    }
     first = engine.update(_snapshot(vision=vision, audio=audio), 1.0)
     assert not first["action_code"].startswith("M2")
     later = engine.update(_snapshot(vision=vision, audio=audio), 1.6)
@@ -203,27 +598,32 @@ def test_simulation_physical_packet_is_static_and_runtime_override_is_non_mutati
     assert simulated["physical_input"]["publish_fps"] == 20.0
 
 
-def test_eui_uses_original_per_update_pursuit_at_configured_10hz():
+def test_eui_pursuit_is_stable_across_update_rates():
     config = load_config(CONFIG)["decision"]
     state = _snapshot(vision={"person_present": True, "primary_user_detected": True,
                               "eye_contact": True, "gesture": "none",
+                              "hand_gesture": "none", "hand_gesture_score": 0.0,
                               "distance_trend": "stable", "distance_level": "near"})
-    engine = RuleEngine(config)
-    result = None
-    for index in range(21):
-        result = engine.update(state, 1.0 + index * 0.1)
-    assert result is not None
-    assert result["E"] == 36.0 and result["U"] == 15.0
-    assert result["I"] == 45.1
+    results = []
+    for step in (0.1, 0.05):
+        engine = RuleEngine(config)
+        result = None
+        for index in range(round(2.0 / step) + 1):
+            result = engine.update(state, 1.0 + index * step)
+        assert result is not None
+        results.append(result)
+    assert results[0]["E"] == results[1]["E"] == 36.0
+    assert results[0]["U"] == results[1]["U"] == 15.0
+    assert results[0]["I"] == results[1]["I"] == 41.0
 
 
-def test_sleep_bridge_finishes_instead_of_reinserting_forever():
+def test_m4_sleep_is_suppressed_during_initial_idle_window():
     engine = RuleEngine(load_config(CONFIG)["decision"])
     state = _snapshot()
     result = None
     for index in range(40):
         result = engine.update(state, 1.0 + index * 0.1)
-    assert result["action_code"] == "M4U0I0E0"
+    assert result["action_code"] != "M4U0I0E0"
 
 
 def test_coordinator_has_no_decision_dependency_or_decision_file_writer():
@@ -278,21 +678,31 @@ def test_local_asr_model_is_independent_and_complete():
     assert not (model / "model.pt").is_symlink()
 
 
-def test_all_legacy_recognition_models_are_local_and_independent():
+def test_updated_visual_models_are_local_real_files_and_pose_is_removed():
     config = load_config(CONFIG)
     paths = [
         Path(config["camera"]["yolo_model"]),
         Path(config["camera"]["face_landmarker_model"]),
-        Path(config["camera"]["pose_landmarker_model"]),
-        Path(config["audio_input"]["intent_model"]) / "model.safetensors",
-        Path(config["audio_input"]["asr_model"]) / "model.pt",
-        Path(config["agent_root"]) / "models/deepface/.deepface/weights/facial_expression_model_weights.h5",
+        Path(config["camera"]["gesture_recognizer_model"]),
+        Path(config["camera"]["hsemotion_model"]),
+        Path(config["agent_root"])
+        / "models/deepface/.deepface/weights/face_recognition_sface_2021dec.onnx",
+        Path(config["agent_root"])
+        / "models/deepface/.deepface/weights/centerface.onnx",
     ]
     assert all(path.is_file() and not path.is_symlink() for path in paths)
     assert all(Path(config["agent_root"]) in path.parents for path in paths)
-    assert paths[0].stat().st_size > 6_000_000
-    assert paths[3].stat().st_size > 90_000_000
-    assert paths[4].stat().st_size > 900_000_000
+    assert "pose_landmarker_model" not in config["camera"]
+    assert config["camera"]["yolo_inference_imgsz"] == 416
+    minimum_sizes = (
+        6_000_000,
+        3_000_000,
+        8_000_000,
+        30_000_000,
+        38_000_000,
+        7_000_000,
+    )
+    assert all(path.stat().st_size > minimum for path, minimum in zip(paths, minimum_sizes))
 
 
 def test_camera_uses_bombu_async_visual_order_and_horizontal_mirror():
@@ -313,12 +723,17 @@ def test_camera_uses_bombu_async_visual_order_and_horizontal_mirror():
     assert read_source.index("self.yolo_worker.submit(frame)") < read_source.index(
         "self.yolo_worker.latest_persons()"
     )
-    assert read_source.index("draw_face_landmarks_manual") < read_source.index(
-        "self.emotion.maybe_update"
+    assert read_source.index("detect_candidate_face_bbox") < read_source.index(
+        "self.tracker.update(persons, legacy.FACE_AREA_THRESHOLD, now)"
     )
-    assert read_source.index("self.emotion.maybe_update") < read_source.index(
-        "detect_pose_landmarks"
+    assert read_source.index("cropped_display = cropped_bgr.copy()") < read_source.index(
+        "draw_face_landmarks_manual"
     )
+    assert "face_only_crop = cropped_bgr[y1:y2, x1:x2]" in read_source
+    assert "self.hand_gesture.update(\n                    cropped_bgr" in read_source
+    assert "detect_pose_landmarks" not in read_source
+    assert "pose_landmarker" not in inspect.getsource(camera.OpenCVCameraAdapter)
+    assert "str(inference_imgsz)" in worker_source
 
 
 def test_runtime_source_has_no_old_project_reference():

@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
+
+import numpy as np
+
+from bangboo_agent import legacy_vision as vision
+from bangboo_agent.adapters.camera import (
+    OpenCVCameraAdapter,
+    face_target_screen,
+    neutral_state,
+)
+
+
+def _person(bbox, *, body=0.2, face=0.0, confidence=0.9):
+    return {
+        "bbox": bbox,
+        "area_ratio": body,
+        "face_area_ratio": face,
+        "conf": confidence,
+    }
+
+
+def test_primary_user_selection_and_distance_use_face_area():
+    tracker = vision.PrimaryUserTracker()
+    large_body_without_face = _person((0, 0, 90, 90), body=0.8, face=0.0)
+    smaller_body_with_face = _person((100, 0, 150, 80), body=0.2, face=0.11)
+
+    selected = tracker.update(
+        [large_body_without_face, smaller_body_with_face],
+        vision.FACE_AREA_THRESHOLD,
+        1.0,
+    )
+
+    assert selected is smaller_body_with_face
+    assert tracker.get_distance_level() == "near"
+
+    # Identity continuity uses body IoU, so one face-scout miss does not drop the user.
+    same_body_face_missing = _person((101, 0, 151, 80), body=0.2, face=0.0)
+    assert tracker.update([same_body_face_missing], vision.FACE_AREA_THRESHOLD, 1.1) is same_body_face_missing
+
+
+def test_face_scout_cache_transfers_only_matching_body():
+    cache = [{"bbox": (10, 10, 50, 80), "face_area_ratio": 0.035}]
+    assert vision.lookup_cached_face_area_ratio(cache, (11, 10, 51, 80)) == 0.035
+    assert vision.lookup_cached_face_area_ratio(cache, (200, 200, 240, 270)) == 0.0
+
+
+def test_hsemotion_rgb_mapping_and_per_class_thresholds(monkeypatch):
+    instances = []
+
+    class FakeHSEmotion:
+        def __init__(self, model_name, model_path=None):
+            assert model_name == "enet_b2_7"
+            self.result = ("Happiness", np.array([0.7], dtype=np.float32))
+            self.last_image = None
+            instances.append(self)
+
+        def predict_emotions(self, image, logits=False):
+            assert logits is False
+            self.last_image = image.copy()
+            return self.result
+
+    monkeypatch.setattr(vision, "HSEmotionRecognizer", FakeHSEmotion)
+    recognizer = vision.EmotionRecognizer()
+    bgr = np.array([[[10, 20, 30]]], dtype=np.uint8)
+
+    assert recognizer.maybe_update(bgr, 1.0) == "happy"
+    assert instances[0].last_image[0, 0].tolist() == [30, 20, 10]
+
+    recognizer.reset()
+    instances[0].result = ("Anger", np.array([0.79], dtype=np.float32))
+    assert recognizer.maybe_update(bgr, 2.0) == "unknown"
+
+
+def test_hsemotion_missing_is_a_clear_construction_error(monkeypatch):
+    class MissingRuntime:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("onnxruntime is required for HSEmotion inference")
+
+    monkeypatch.setattr(vision, "HSEmotionRecognizer", MissingRuntime)
+    try:
+        vision.EmotionRecognizer()
+    except RuntimeError as error:
+        assert "onnxruntime" in str(error)
+    else:
+        raise AssertionError("missing HSEmotion dependency must fail at construction")
+
+
+def test_static_hand_gesture_mapping_threshold_and_throttle(monkeypatch):
+    calls = []
+    category = SimpleNamespace(category_name="Thumb_Up", score=0.91)
+
+    class FakeGestureTask:
+        def recognize_for_video(self, image, timestamp_ms):
+            calls.append((image, timestamp_ms))
+            return SimpleNamespace(gestures=[[category]])
+
+    monkeypatch.setattr(vision.mp, "Image", lambda image_format, data: data)
+    monkeypatch.setattr(vision.mp, "ImageFormat", SimpleNamespace(SRGB="rgb"))
+    recognizer = vision.HandGestureRecognizer(FakeGestureTask())
+    frame = np.zeros((3, 3, 3), dtype=np.uint8)
+
+    assert recognizer.update(frame, 1.0, 100) == ("thumbs_up", 0.91)
+    assert recognizer.update(frame, 1.1, 101) == ("thumbs_up", 0.91)
+    assert len(calls) == 1
+
+    recognizer.reset()
+    category.score = 0.3
+    assert recognizer.update(frame, 2.0, 200)[0] == "none"
+
+
+def test_visible_primary_face_overrides_indirect_occlusion_signals(monkeypatch):
+    monkeypatch.setattr(vision, "compute_brightness", lambda frame: 10.0)
+    monkeypatch.setattr(vision, "compute_laplacian_variance", lambda frame: 0.0)
+    monkeypatch.setattr(vision, "compute_skin_ratio", lambda frame: 1.0)
+    detector = vision.CameraOcclusionDetector()
+    detector.brightness_baseline = 100.0
+
+    occluded, debug = detector.update(
+        np.zeros((2, 2, 3), dtype=np.uint8), False, 1.0, 0.02
+    )
+
+    assert occluded is False
+    assert debug["signals_hit"] == 3
+    assert debug["face_clearly_visible"] is True
+    assert debug["detection_fail_streak"] == 1
+
+
+def test_face_embedding_extractor_aligns_then_uses_sface_skip(monkeypatch):
+    recorded = {}
+
+    class FakeDeepFace:
+        @staticmethod
+        def represent(**kwargs):
+            recorded.update(kwargs)
+            return [{"embedding": [0.25, 0.75]}]
+
+    monkeypatch.setattr(vision, "DeepFace", FakeDeepFace)
+    monkeypatch.setattr(
+        vision,
+        "align_face_by_eyes",
+        lambda image, left, right: image + 1,
+    )
+    extractor = vision.FaceEmbeddingExtractor()
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    embedding = extractor.extract(image, eye_points=((0, 0), (1, 0)))
+
+    assert embedding.tolist() == [0.25, 0.75]
+    assert recorded["model_name"] == "SFace"
+    assert recorded["detector_backend"] == "skip"
+    assert np.all(recorded["img_path"] == 1)
+
+
+def test_camera_contract_and_runtime_wiring_use_updated_pipeline():
+    state = neutral_state()
+    assert state["hand_gesture"] == "none"
+    assert state["hand_gesture_score"] == 0.0
+    assert state["identity"]["status"] == "disabled"
+    assert state["face_target_screen"] is None
+
+    camera_source = Path(__file__).parents[1] / "src/bangboo_agent/adapters/camera.py"
+    source = camera_source.read_text(encoding="utf-8")
+    read_source = source[source.index("    def read(self)"):source.index("\n\ndef camera_worker")]
+    assert "cropped_display = cropped_bgr.copy()" in read_source
+    assert "detect_candidate_face_bbox" in read_source
+    assert "FACE_AREA_THRESHOLD" in read_source
+    assert "self.hand_gesture.update(\n                    cropped_bgr" in read_source
+    assert "detect_pose_landmarks" not in read_source
+    assert "self.pose_landmarker" not in source
+
+    worker_source = (
+        Path(__file__).parents[1]
+        / "src/bangboo_agent/adapters/yolo_process_worker.py"
+    ).read_text(encoding="utf-8")
+    assert "imgsz=inference_imgsz" in worker_source
+
+
+def test_face_target_screen_uses_90_degree_hfov_and_screen_axes():
+    centered = face_target_screen((300, 220, 340, 260), 640, 480, 90.0)
+    assert centered["x_normalized"] == 0.0
+    assert centered["y_normalized"] == 0.0
+    assert centered["azimuth_degrees"] == 0.0
+    assert centered["elevation_degrees"] == 0.0
+    assert math.isclose(centered["vertical_fov_degrees"], 73.7398, abs_tol=1e-4)
+
+    right_and_up = face_target_screen((460, -20, 500, 20), 640, 480, 90.0)
+    assert right_and_up["x_normalized"] == 0.5
+    assert right_and_up["y_normalized"] == 1.0
+    assert math.isclose(right_and_up["azimuth_degrees"], 26.5651, abs_tol=1e-4)
+    assert math.isclose(right_and_up["elevation_degrees"], 36.8699, abs_tol=1e-4)
+
+
+def test_camera_profile_result_is_session_scoped_sanitized_and_expires():
+    adapter = object.__new__(OpenCVCameraAdapter)
+    adapter.profile_result_queue = Queue()
+    adapter.profile_enabled = True
+    adapter.latest_profile_result = None
+    adapter.profile_received_at = 0.0
+    adapter.profile_result_ttl = 2.0
+
+    adapter.profile_result_queue.put({
+        "status": "recognized",
+        "display_label": "known99",
+        "friendliness": {"score": 5.0, "tier": "共鸣频道"},
+        "familiarity": {"coefficient": 1.5, "tier": "最高权限"},
+        "enrollment": "recognized",
+        "profile_revision": 99,
+        "session_id": "old-session",
+        "user_id": "must-never-leak",
+    })
+    pending = adapter._current_identity("current-session", True, 10.0)
+    assert pending["status"] == "pending"
+    assert pending["display_label"] is None
+
+    adapter.profile_result_queue.put({
+        "status": "recognized",
+        "display_label": "known01",
+        "friendliness": {"score": 3.5, "tier": "清晰信号"},
+        "familiarity": {"coefficient": 1.1, "tier": "临时授权"},
+        "enrollment": "recognized",
+        "profile_revision": 2,
+        "session_id": "current-session",
+        "embedding": [0.1, 0.2],
+        "user_id": "must-never-leak",
+    })
+    recognized = adapter._current_identity("current-session", True, 10.1)
+    assert recognized["display_label"] == "known01"
+    assert "embedding" not in recognized
+    assert "user_id" not in recognized
+
+    stale = adapter._current_identity("current-session", True, 12.2)
+    assert stale["status"] == "pending"
+    assert stale["stale"] is True
+    assert stale["display_label"] is None
+
+
+def test_camera_private_observation_stays_on_identity_queue():
+    adapter = object.__new__(OpenCVCameraAdapter)
+    adapter.camera_epoch = "camera-epoch"
+    adapter.tracker = SimpleNamespace(identity_version=7)
+    adapter.identity_sequence = 0
+    adapter.last_identity_publish_at = float("-inf")
+    adapter.last_identity_session_id = None
+    adapter.last_identity_primary_present = None
+    adapter.identity_heartbeat_seconds = 0.5
+    adapter.identity_queue = Queue(maxsize=1)
+
+    session_id = adapter._publish_identity_observation(
+        primary_present=True,
+        face_area_ratio=0.04,
+        embedding=np.array([0.25, 0.75], dtype=np.float32),
+        face_jpeg=b"private-jpeg",
+        monotonic_at=5.0,
+        captured_at=1005.0,
+    )
+    private = adapter.identity_queue.get_nowait()
+
+    assert session_id == "camera-epoch:7"
+    assert private["embedding"] == [0.25, 0.75]
+    assert private["face_jpeg"] == b"private-jpeg"
+    assert private["session_id"] == session_id
+
+
+def test_embedding_message_is_not_immediately_replaced_by_empty_heartbeat():
+    adapter = object.__new__(OpenCVCameraAdapter)
+    adapter.camera_epoch = "camera-epoch"
+    adapter.tracker = SimpleNamespace(identity_version=7)
+    adapter.identity_sequence = 0
+    adapter.last_identity_publish_at = float("-inf")
+    adapter.last_identity_session_id = None
+    adapter.last_identity_primary_present = None
+    adapter.identity_heartbeat_seconds = 0.5
+    adapter.identity_queue = Queue(maxsize=1)
+
+    adapter._publish_identity_observation(
+        primary_present=True,
+        face_area_ratio=0.04,
+        embedding=np.array([0.25, 0.75], dtype=np.float32),
+        face_jpeg=None,
+        monotonic_at=5.0,
+        captured_at=1005.0,
+    )
+    adapter._publish_identity_observation(
+        primary_present=True,
+        face_area_ratio=0.04,
+        embedding=None,
+        face_jpeg=None,
+        monotonic_at=5.1,
+        captured_at=1005.1,
+    )
+
+    preserved = adapter.identity_queue.get_nowait()
+    assert preserved["embedding"] == [0.25, 0.75]
+    assert adapter.identity_sequence == 1

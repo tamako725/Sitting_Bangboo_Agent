@@ -99,7 +99,15 @@ except ImportError:
 
 import numpy as np
 import librosa
-import sounddevice as sd
+try:
+    import sounddevice as sd
+    _SOUNDDEVICE_IMPORT_ERROR = None
+except (ImportError, OSError) as error:
+    # The production adapter captures with ALSA/arecord and only reuses the
+    # signal-processing classes in this legacy module. Keep that path usable
+    # on hosts without the optional PortAudio runtime.
+    sd = None
+    _SOUNDDEVICE_IMPORT_ERROR = error
 import torch
 from scipy.signal import resample_poly
 from silero_vad import load_silero_vad
@@ -154,6 +162,11 @@ def get_audio_stream_config():
     返回 sounddevice 输入流配置。
     麦克风硬件不一定支持16kHz直采，因此按硬件默认采样率打开，再重采样到SAMPLE_RATE。
     """
+    if sd is None:
+        raise RuntimeError(
+            "sounddevice requires the optional PortAudio runtime; "
+            "the production arecord adapter does not require it"
+        ) from _SOUNDDEVICE_IMPORT_ERROR
     audio_input_device = get_audio_input_device()
     raw_sample_rate = os.environ.get("BOMBU_AUDIO_SAMPLE_RATE")
     if raw_sample_rate:

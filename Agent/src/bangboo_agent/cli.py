@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -9,8 +10,14 @@ import sys
 import numpy as np
 
 from .config import DEFAULT_CONFIG, load_config, with_runtime_overrides
-from .motion import ActionLibrary, JOINT_LIMITS, validate_expression_mapping
+from .motion import (
+    ActionLibrary,
+    JOINT_LIMITS,
+    LOTTIE_CATALOG_NAME,
+    validate_expression_mapping,
+)
 from .supervisor import Supervisor
+from .user_library import UserLibrary
 
 
 def inspect_assets(config: dict, deep: bool = False) -> dict:
@@ -20,6 +27,7 @@ def inspect_assets(config: dict, deep: bool = False) -> dict:
         for code, assets in library.actions.items():
             errors = []
             clipped = frames = 0
+            display_timing = None
             for path in assets.motions:
                 try:
                     motion = library.motion(path)
@@ -31,13 +39,162 @@ def inspect_assets(config: dict, deep: bool = False) -> dict:
                     frames += len(targets); clipped += motion["clipped_frames"]
                 except Exception as error:
                     errors.append(f"{path.name}: {type(error).__name__}: {error}")
-            if assets.emote_mapping:
+            if assets.emote_mapping and not assets.emote_catalog:
                 try:
                     errors.extend(validate_expression_mapping(assets, library.mapping(assets.emote_mapping)))
                 except Exception as error:
                     errors.append(f"expression_mapping.json: {type(error).__name__}: {error}")
+            catalog_action = library.catalog_action(code)
+            if assets.emote_lottie:
+                try:
+                    animation = library.lottie(assets.emote_lottie)
+                    motion_fps = (
+                        float(library.motion(assets.motions[0])["fps"])
+                        if assets.motions else None
+                    )
+                    display_timing = {
+                        "source_fps": animation["source_fps"],
+                        "motion_fps": motion_fps,
+                        "effective_fps": motion_fps,
+                        "fps_matched": (
+                            math.isclose(animation["source_fps"], motion_fps,
+                                         rel_tol=0.0, abs_tol=1e-3)
+                            if motion_fps is not None else None
+                        ),
+                        "sync_mode": "bvh_frame",
+                        "frame_count": animation["frame_count"],
+                        "end_behavior": "hold_last",
+                    }
+                except Exception as error:
+                    errors.append(f"{assets.emote_lottie.name}: {type(error).__name__}: {error}")
+            elif catalog_action:
+                try:
+                    source_ids = library.catalog_source_ids(code)
+                    source_details = {
+                        source_id: {
+                            "source_fps": library.catalog_source(source_id)["source_fps"],
+                            "frame_count": library.catalog_source(source_id)["frame_count"],
+                        }
+                        for source_id in source_ids
+                    }
+                    playback_modes = sorted({
+                        rule["playback"]
+                        for rules in catalog_action["phases"].values()
+                        for rule in rules
+                    })
+                    display_timing = {
+                        "catalog": True,
+                        "sources": source_details,
+                        "source_count": len(source_details),
+                        "sync_mode": "bvh_frame",
+                        "frame_ranges": "inclusive",
+                        "playback_modes": playback_modes,
+                    }
+                except Exception as error:
+                    errors.append(
+                        f"lottie catalog: {type(error).__name__}: {error}"
+                    )
+            elif assets.emote_lottie:
+                try:
+                    animation = library.lottie(assets.emote_lottie)
+                    display_timing = {
+                        "source_fps": animation["source_fps"],
+                        "motion_fps": (
+                            float(library.motion(assets.motions[0])["fps"])
+                            if assets.motions else None
+                        ),
+                        "sync_mode": "bvh_frame",
+                        "frame_count": animation["frame_count"],
+                        "end_behavior": "hold_last",
+                    }
+                except Exception as error:
+                    errors.append(f"{assets.emote_lottie.name}: {type(error).__name__}: {error}")
             result[code].update({"frames": frames, "clipped_frames": clipped, "errors": errors})
+            if display_timing is not None:
+                result[code]["display_timing"] = display_timing
     return result
+
+
+def _profile_library(config: dict) -> UserLibrary:
+    section = dict(config["user_library"])
+    section["path"] = config["paths"]["user_library"]
+    # Profile maintenance is an explicit operator action and must keep working
+    # even when runtime recognition is conservatively disabled.
+    section["enabled"] = True
+    return UserLibrary.from_config(section)
+
+
+def _profile_summaries(library: UserLibrary) -> list[dict]:
+    summaries = []
+    for user_id in library.users:
+        summary = library.sanitized_profile(
+            user_id,
+            status="recognized",
+            enrollment="existing",
+            session_id=None,
+        )
+        if summary["display_label"] is not None:
+            summaries.append(summary)
+    return sorted(summaries, key=lambda item: item["display_label"])
+
+
+def _resolve_profile_target(library: UserLibrary, target: str) -> str | None:
+    if target in library.users:
+        return target
+    normalized = target.strip().casefold()
+    for user_id in library.users:
+        label = library.display_label(user_id)
+        if label is not None and label.casefold() == normalized:
+            return user_id
+    return None
+
+
+def _print_profiles(library: UserLibrary) -> None:
+    summaries = _profile_summaries(library)
+    if not summaries:
+        print("用户档案为空。")
+        return
+    for summary in summaries:
+        friendliness = summary["friendliness"]
+        familiarity = summary["familiarity"]
+        print(
+            f"{summary['display_label']}  "
+            f"友好度={friendliness['score']:.2f}（{friendliness['tier']}）  "
+            f"熟悉度={familiarity['coefficient']:.2f}（{familiarity['tier']}）"
+        )
+
+
+def _run_profiles(config: dict, args) -> int:
+    print(
+        "提示：请先停止正在运行的 Bangboo Agent 服务，再管理用户档案。",
+        file=sys.stderr,
+    )
+    library = _profile_library(config)
+    if args.profiles_command == "list":
+        _print_profiles(library)
+        return 0
+
+    user_id = _resolve_profile_target(library, args.target)
+    if user_id is None:
+        print("未找到匹配的用户档案；请使用 profiles list 查看显示标签。", file=sys.stderr)
+        return 1
+    label = library.display_label(user_id)
+    if label is None:
+        print("目标档案没有可用的显示标签。", file=sys.stderr)
+        return 1
+    if not args.yes:
+        try:
+            answer = input(f"确定删除档案 {label}？此操作不可逆 [y/N]: ")
+        except EOFError:
+            answer = ""
+        if answer.strip().casefold() not in {"y", "yes"}:
+            print("已取消，未修改用户档案。")
+            return 0
+    if not library.remove_user(user_id):
+        print(f"删除档案 {label} 失败；档案可能已被修改。", file=sys.stderr)
+        return 1
+    print(f"已删除档案 {label}。")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,6 +214,13 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--json", action="store_true")
     assets = subparsers.add_parser("assets", help="print read-only action asset inventory")
     assets.add_argument("--deep", action="store_true")
+    profiles = subparsers.add_parser("profiles", help="manage private user profiles")
+    profile_commands = profiles.add_subparsers(dest="profiles_command", required=True)
+    profile_commands.add_parser("list", help="list sanitized profile summaries")
+    remove_profile = profile_commands.add_parser("remove", help="remove a profile")
+    remove_profile.add_argument("target", metavar="LABEL", help="display label such as known01")
+    remove_profile.add_argument("--yes", "-y", action="store_true",
+                                help="remove without an interactive confirmation")
     args = parser.parse_args(argv)
     config = load_config(args.config)
 
@@ -73,15 +237,36 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"ROS 2 output or physical simulation needs ROS 2 environment: {error}")
         return Supervisor(config).run(args.duration)
 
+    if args.command == "profiles":
+        return _run_profiles(config, args)
+
     report = inspect_assets(config, deep=args.command == "check" or args.deep)
     if args.command == "assets":
         print(json.dumps(report, ensure_ascii=False, indent=2)); return 0
     errors = [f"{code}: {error}" for code, item in report.items() for error in item["errors"]]
+    catalog_path = (
+        Path(config["paths"]["action_library"]) / LOTTIE_CATALOG_NAME
+    )
+    catalog_payload = (
+        json.loads(catalog_path.read_text(encoding="utf-8"))
+        if catalog_path.is_file() else {}
+    )
     checks = {
         "action_library": config["paths"]["action_library"],
         "action_count": len(report), "bvh_count": sum(item["motion_count"] for item in report.values()),
         "emote_count": sum(item["has_emote"] for item in report.values()),
         "music_count": sum(item["music_count"] for item in report.values()),
+        "lottie_timing": {
+            code: item["display_timing"]
+            for code, item in report.items() if "display_timing" in item
+        },
+        "lottie_catalog": {
+            "path": str(catalog_path),
+            "action_count": sum(
+                item.get("emote_type") == "lottie_catalog" for item in report.values()
+            ),
+            "source_count": len(catalog_payload.get("sources", {})),
+        },
         "arecord": shutil.which("arecord"), "errors": errors, "ok": not errors,
     }
     if args.json:

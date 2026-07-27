@@ -13,11 +13,16 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
     with config_path.open("rb") as stream:
         config = tomllib.load(stream)
     root = config_path.parent.parent
-    for name in ("action_library", "runtime"):
+    for name in ("action_library", "runtime", "user_library"):
         value = Path(config["paths"][name]).expanduser()
         config["paths"][name] = str((root / value).resolve() if not value.is_absolute() else value.resolve())
     model_fields = {
-        "camera": ("yolo_model", "face_landmarker_model", "pose_landmarker_model"),
+        "camera": (
+            "yolo_model",
+            "face_landmarker_model",
+            "gesture_recognizer_model",
+            "hsemotion_model",
+        ),
         "audio_input": ("asr_model", "intent_model"),
     }
     for section, names in model_fields.items():

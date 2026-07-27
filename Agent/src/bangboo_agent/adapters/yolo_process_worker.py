@@ -38,7 +38,7 @@ def _write_message(stream, value) -> None:
     stream.flush()
 
 
-def run(model_name: str, confidence: float) -> None:
+def run(model_name: str, confidence: float, inference_imgsz: int) -> None:
     from ultralytics import YOLO
 
     model = YOLO(model_name)
@@ -46,7 +46,14 @@ def run(model_name: str, confidence: float) -> None:
         frame = _read_message(sys.stdin.buffer)
         if frame is None:
             return
-        results = model(frame, classes=[0], conf=confidence, verbose=False, device="cpu")
+        results = model(
+            frame,
+            classes=[0],
+            conf=confidence,
+            verbose=False,
+            device="cpu",
+            imgsz=inference_imgsz,
+        )
         persons = []
         for box in results[0].boxes:
             persons.append({
@@ -57,6 +64,8 @@ def run(model_name: str, confidence: float) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: yolo_process_worker.py MODEL CONFIDENCE")
-    run(sys.argv[1], float(sys.argv[2]))
+    if len(sys.argv) != 4:
+        raise SystemExit(
+            "usage: yolo_process_worker.py MODEL CONFIDENCE INFERENCE_IMGSZ"
+        )
+    run(sys.argv[1], float(sys.argv[2]), int(sys.argv[3]))

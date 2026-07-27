@@ -3,6 +3,7 @@
 # always opened read-only; the Agent never creates files below this path.
 action_library = "../动作集"
 runtime = "runtime"
+user_library = "private/user_library"
 
 [camera]
 enabled = true
@@ -12,9 +13,14 @@ device = "auto"
 # Camera selection remains configurable so the temporary device can be replaced later.
 rotation_degrees = 0
 mirror_horizontal = true
+# Used to turn the detected face centre into a camera-ray angle. Vertical FOV
+# is derived at runtime from the oriented frame aspect ratio and square pixels.
+horizontal_fov_degrees = 90.0
 yolo_model = "models/legacy_vision/yolov8n.pt"
+yolo_inference_imgsz = 416
 face_landmarker_model = "models/legacy_vision/face_landmarker.task"
-pose_landmarker_model = "models/legacy_vision/pose_landmarker_lite.task"
+gesture_recognizer_model = "models/legacy_vision/gesture_recognizer.task"
+hsemotion_model = "models/legacy_vision/enet_b2_7.onnx"
 share_annotated_frames = true
 jpeg_quality = 78
 reconnect_min_seconds = 0.5
@@ -42,6 +48,21 @@ asr_pre_roll_ms = 200
 asr_result_ttl_seconds = 5.0
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
+
+[user_library]
+enabled = true
+friendliness_enabled = true
+store_photos = false
+max_users = 20
+match_threshold = 0.593
+embeddings_per_user = 5
+enrollment_min_primary_seconds = 30.0
+min_face_area_ratio = 0.02
+recognition_interval_seconds = 1.0
+max_interaction_gap_seconds = 2.0
+result_ttl_seconds = 2.0
+recognition_model = "SFace"
+fallback_detector = "centerface"
 
 [physical_input]
 enabled = false
@@ -71,10 +92,20 @@ state_time_constant_seconds = 0.8
 enabled = false
 update_fps = 100.0
 ear_publish_fps = 10.0
-display_publish_fps = 1.0
+# Lottie is BVH-frame locked (about 24 FPS); 30 Hz avoids dropping integer frames.
+display_publish_fps = 30.0
 ear_filter_seconds = 0.10
 ear_transition_seconds = 0.08
 motion_blend_seconds = 0.35
+# Runtime-only: detect low-speed spans on native BVH frames, then mix the
+# original pose with the continuous M4U0I0E1 idle loop. Source BVHs stay unchanged.
+idle_overlay_enabled = true
+idle_overlay_mix_ratio = 0.5
+stationary_speed_threshold_degrees = 5.0
+stationary_exit_speed_threshold_degrees = 8.0
+stationary_min_seconds = 0.5
+stationary_blend_seconds = 0.2
+idle_loop_seam_seconds = 0.2
 stale_decision_seconds = 2.0
 body_topic = "/body_control/target"
 ear_topic = "/ear_servo/target"

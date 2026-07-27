@@ -12,6 +12,7 @@ from .api import api_worker
 from .coordinator import coordinator_worker
 from .decision_service import decision_worker
 from .output_service import output_worker
+from .profile_service import profile_worker
 
 
 @dataclass
@@ -47,9 +48,24 @@ class Supervisor:
         self.audio_queue = self.context.Queue(maxsize=1)
         self.physical_queue = self.context.Queue(maxsize=1)
         self.decision_queue = self.context.Queue(maxsize=1)
+        self.identity_queue = self.context.Queue(maxsize=1)
+        self.relationship_queue = self.context.Queue(maxsize=256)
+        self.profile_result_queue = self.context.Queue(maxsize=1)
         self.specs = [
+            ProcessSpec(
+                "user-profile-service",
+                profile_worker,
+                (
+                    config,
+                    self.identity_queue,
+                    self.relationship_queue,
+                    self.profile_result_queue,
+                    self.stop_event,
+                ),
+            ),
             ProcessSpec("line-b-camera", camera_worker,
-                        (config["camera"], self.camera_queue, self.video_queue, self.stop_event)),
+                        (config, self.camera_queue, self.video_queue,
+                         self.identity_queue, self.profile_result_queue, self.stop_event)),
             ProcessSpec("line-c-audio", audio_worker,
                         (config["audio_input"], self.audio_queue, self.stop_event)),
             ProcessSpec("line-d-physical", physical_worker,
@@ -58,7 +74,8 @@ class Supervisor:
                         (config, self.camera_queue, self.audio_queue, self.physical_queue,
                          self.decision_queue, self.stop_event)),
             ProcessSpec("decision-service", decision_worker,
-                        (config, self.decision_queue, self.stop_event)),
+                        (config, self.decision_queue, self.relationship_queue,
+                         self.stop_event)),
             ProcessSpec("physical-output", output_worker, (config, self.stop_event)),
         ]
         if config["api"]["enabled"]:
@@ -123,6 +140,8 @@ class Supervisor:
                     print(f"[supervisor] terminating unresponsive {spec.name}", flush=True)
                     spec.process.terminate(); spec.process.join(1.0)
             for queue in (self.camera_queue, self.video_queue, self.audio_queue,
-                          self.physical_queue, self.decision_queue):
+                          self.physical_queue, self.decision_queue,
+                          self.identity_queue, self.relationship_queue,
+                          self.profile_result_queue):
                 queue.close(); queue.join_thread()
         return 0

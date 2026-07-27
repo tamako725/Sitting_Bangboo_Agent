@@ -10,8 +10,7 @@ if [[ ! -f "$ROOT/dist/index.html" ]]; then
   exit 1
 fi
 
-exec python3 "$ROOT/src/simulation_server.py" \
+exec /usr/bin/python3 "$ROOT/src/simulation_server.py" \
   --web-root "$ROOT/dist" \
   --action-root "$ROOT/../动作集" \
   "$@"
-

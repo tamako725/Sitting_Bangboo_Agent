@@ -1,5 +1,5 @@
 {
-  "source": "《坐姿布动画交付文档》声音栏（2026-07-22 PDF）",
+  "source": "《坐姿布动画交付文档》声音栏（2026-07-22 PDF）及运行时调整",
   "rules": {
     "M1U0I1E0": { "start_frame": 63 },
     "M1U0I1E1": { "start_frame": 23 },
@@ -10,6 +10,21 @@
     "M2U1I0E0": { "enabled": false },
     "M2U1I0E1": { "start_frame": 51 },
     "M2U1I1E0": { "enabled": false },
-    "M2U1I1E1": { "start_frame": 88 }
+    "M2U1I1E1": { "start_frame": 88 },
+    "M3U0I0E0": { "start_frame": 2 },
+    "M3U0I0E1": { "start_frame": 2 },
+    "M3U0I1E0": { "start_frame": 50 },
+    "M3U0I1E1": { "start_frame": 103 },
+    "M3U1I0E0": { "start_frame": 13 },
+    "M3U1I0E1": { "start_frame": 6 },
+    "M3U1I1E0": { "start_frame": 9 },
+    "M4U0I0E0": { "start_frame": 287, "trigger_action": "M4U0I1E0" },
+    "M4U0I0E1": { "start_frame": 33 },
+    "M4U0I1E0": { "start_frame": 287 },
+    "M4U0I1E1": { "start_frame": 10 },
+    "M4U1I0E0": { "start_frame": 136 },
+    "M4U1I0E1": { "start_frame": 70 },
+    "M4U1I1E0": { "start_frame": 145 },
+    "M4U1I1E1": { "start_frame": 30 }
   }
 }

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from functools import partial
 import importlib.util
+import json
 import math
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from urllib.request import urlopen
 
 
 ROOT = Path(__file__).parents[1]
@@ -12,6 +16,17 @@ SPEC = importlib.util.spec_from_file_location("simulation_server", ROOT / "src" 
 simulation = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(simulation)
+
+
+def write_lottie(path: Path, **overrides) -> Path:
+    value = {
+        "v": "5.12.2", "fr": 25, "ip": 0, "op": 3,
+        "w": 2200, "h": 900, "assets": [],
+        "layers": [{"ty": 4, "ip": 0, "op": 3, "shapes": []}],
+    }
+    value.update(overrides)
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
 
 
 class SimulationTests(unittest.TestCase):
@@ -53,7 +68,222 @@ class SimulationTests(unittest.TestCase):
             snapshot = state.snapshot()
             self.assertTrue(all(item["received"] for item in snapshot["channels"].values()))
             self.assertEqual(snapshot["expression"]["name"], "face.png")
+            self.assertEqual(snapshot["expression"]["type"], "image")
             self.assertEqual(snapshot["audio"]["name"], "voice.mp3")
+
+    def test_snapshot_falls_back_to_fresh_agent_targets_when_ros_is_stale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            expected = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            state.update_agent(
+                None,
+                None,
+                {
+                    "hardware_enabled": True,
+                    "targets": {
+                        "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, expected)),
+                    },
+                },
+                None,
+                now=10.0,
+            )
+
+            snapshot = state.snapshot(now=10.1)
+            self.assertEqual(snapshot["target_source"], "agent_api_fallback")
+            self.assertEqual(snapshot["targets"], expected)
+
+    def test_ros_watchdog_restarts_receiver_when_agent_is_fresh_but_ros_is_stale(self):
+        class FakeReceiver:
+            def __init__(self):
+                self.restart_count = 0
+
+            def is_alive(self):
+                return True
+
+            def restart(self):
+                self.restart_count += 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            state.update_agent(
+                None, None, {"hardware_enabled": True}, None, now=10.0)
+            receiver = FakeReceiver()
+            watchdog = simulation.RosReceiverWatchdog(
+                state, receiver, stale_seconds=3.0, restart_cooldown_seconds=5.0)
+
+            self.assertFalse(watchdog.check(now=12.9))
+            state.update_agent(
+                None, None, {"hardware_enabled": True}, None, now=13.0)
+            self.assertTrue(watchdog.check(now=13.1))
+            self.assertEqual(receiver.restart_count, 1)
+            self.assertFalse(watchdog.check(now=14.0))
+            self.assertEqual(receiver.restart_count, 1)
+
+    def test_snapshot_switches_back_from_agent_fallback_when_ros_recovers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            state.update_agent(
+                None,
+                None,
+                {
+                    "hardware_enabled": True,
+                    "targets": {
+                        "raw_joints_rad": {
+                            name: 0.1 for name in simulation.JOINT_NAMES
+                        },
+                    },
+                },
+                None,
+            )
+            self.assertEqual(
+                state.snapshot()["target_source"], "agent_api_fallback")
+
+            state.update_body("0.0 0.0 0.0")
+            state.update_ears("0.0 0.0 0.0 0.0 0.08")
+            self.assertEqual(state.snapshot()["target_source"], "ros2")
+
+    def test_start_script_uses_ros_compatible_system_python(self):
+        source = (ROOT / "start.sh").read_text(encoding="utf-8")
+        self.assertIn("exec /usr/bin/python3", source)
+
+    def test_lottie_command_supports_spaces_and_separates_asset_from_frame_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            lottie = write_lottie(root / "face animation.json")
+            state = simulation.SimulationState(root, simulation.HostAudioPlayer(False))
+
+            state.update_display(f"lottie {lottie} 0")
+            first = state.snapshot()["expression"]
+            self.assertEqual(first["type"], "lottie")
+            self.assertEqual(first["frame"], 0)
+            self.assertEqual(first["frame_count"], 3)
+            self.assertEqual(first["source_fps"], 25.0)
+            self.assertEqual(first["asset_version"], 1)
+            self.assertEqual(first["frame_sequence"], 1)
+
+            state.update_display(f"lottie {lottie} 2")
+            second = state.snapshot()["expression"]
+            self.assertEqual(second["frame"], 2)
+            self.assertEqual(second["asset_version"], first["asset_version"])
+            self.assertEqual(second["url"], first["url"])
+            self.assertEqual(second["frame_sequence"], 2)
+
+            state.update_display("clear")
+            cleared = state.snapshot()["expression"]
+            self.assertFalse(cleared["active"])
+            self.assertEqual(cleared["asset_version"], 2)
+            self.assertEqual(cleared["frame_sequence"], 3)
+
+    def test_shared_lottie_root_nonzero_ip_and_source_switch_use_absolute_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve()
+            action_root = workspace / "动作集"
+            action_root.mkdir()
+            shared_root = workspace / simulation.SHARED_LOTTIE_DIRECTORY
+            first_dir = shared_root / "1. 常态"
+            second_dir = shared_root / "2. 认真"
+            first_dir.mkdir(parents=True)
+            second_dir.mkdir(parents=True)
+            first = write_lottie(first_dir / "first face.json", ip=10, op=13)
+            second = write_lottie(second_dir / "second face.json", ip=20, op=23)
+            outside = write_lottie(workspace / "outside.json", ip=30, op=33)
+            state = simulation.SimulationState(
+                action_root,
+                simulation.HostAudioPlayer(False),
+            )
+
+            state.update_display(f"lottie {first} 10")
+            initial = state.snapshot()["expression"]
+            self.assertTrue(initial["active"])
+            self.assertEqual(initial["frame"], 10)
+            self.assertEqual(initial["in_point"], 10)
+            self.assertEqual(initial["out_point"], 13)
+            self.assertEqual(initial["frame_count"], 3)
+            self.assertEqual(initial["asset_version"], 1)
+
+            state.update_display(f"lottie {first} 12")
+            advanced = state.snapshot()["expression"]
+            self.assertEqual(advanced["frame"], 12)
+            self.assertEqual(advanced["asset_version"], 1)
+            self.assertEqual(advanced["frame_sequence"], 2)
+
+            state.update_display(f"lottie {second} 21")
+            switched = state.snapshot()["expression"]
+            self.assertEqual(switched["name"], "second face.json")
+            self.assertEqual(switched["frame"], 21)
+            self.assertEqual(switched["in_point"], 20)
+            self.assertEqual(switched["out_point"], 23)
+            self.assertEqual(switched["asset_version"], 2)
+            self.assertNotEqual(switched["url"], initial["url"])
+
+            for payload in (
+                f"lottie {first} 9",
+                f"lottie {first} 13",
+                f"lottie {outside} 30",
+            ):
+                state.update_display(payload)
+                rejected = state.snapshot()
+                self.assertEqual(rejected["expression"]["name"], "second face.json")
+                self.assertIsNotNone(rejected["channels"]["display"]["error"])
+
+    def test_lottie_command_rejects_bad_json_external_assets_and_invalid_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            malformed = root / "bad.json"
+            malformed.write_text("{", encoding="utf-8")
+            external = write_lottie(root / "external.json",
+                                     assets=[{"id": "image_0", "u": "images/", "p": "face.png"}])
+            valid = write_lottie(root / "valid.json")
+            state = simulation.SimulationState(root, simulation.HostAudioPlayer(False))
+
+            for payload in (
+                f"lottie {malformed} 0",
+                f"lottie {external} 0",
+                f"lottie {valid} -1",
+                f"lottie {valid} 3",
+                f"lottie {valid} 1.5",
+            ):
+                state.update_display(payload)
+                snapshot = state.snapshot()
+                self.assertFalse(snapshot["expression"]["active"])
+                self.assertIsNotNone(snapshot["channels"]["display"]["error"])
+
+    def test_expression_http_uses_safe_content_type_for_lottie_and_png(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            web_root = root / "web"
+            web_root.mkdir()
+            (web_root / "index.html").write_text("ok", encoding="utf-8")
+            lottie = write_lottie(root / "face.json")
+            png = root / "face.png"
+            png.write_bytes(b"png")
+            state = simulation.SimulationState(root, simulation.HostAudioPlayer(False))
+            context = simulation.WebContext(state, "http://127.0.0.1:1")
+            handler = partial(simulation.SimulationHandler, directory=str(web_root))
+            httpd = simulation.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            httpd.context = context
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{httpd.server_port}"
+            try:
+                state.update_display(f"lottie {lottie} 1")
+                with urlopen(f"{base_url}/api/expression", timeout=1.0) as response:
+                    self.assertEqual(response.headers.get_content_type(), "application/json")
+                    self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+                    self.assertEqual(response.read(), lottie.read_bytes())
+
+                state.update_display(f"image {png}")
+                with urlopen(f"{base_url}/api/expression", timeout=1.0) as response:
+                    self.assertEqual(response.headers.get_content_type(), "image/png")
+                    self.assertEqual(response.read(), b"png")
+            finally:
+                context.stop()
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=1.0)
 
     def test_touch_input_supports_front_back_and_deadman_release(self):
         with tempfile.TemporaryDirectory() as directory:

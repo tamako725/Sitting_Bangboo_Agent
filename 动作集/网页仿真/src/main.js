@@ -3,6 +3,11 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import URDFLoader from 'urdf-loader';
 import { timeAtActionFrame } from './audio-timing.js';
 import { convertBvhToMotion, createReferencePose, JOINT_NAMES, parseBvh } from './bvh.js';
+import {
+  diagnoseLottieFrameRate,
+  lottieFrameForBvhFrame,
+  resolveLottieProfileFrame,
+} from './emote-timing.js';
 import { FaceDisplay } from './face-display.js';
 import './styles.css';
 
@@ -37,6 +42,7 @@ class MotionViewer {
     this.playlist = [];
     this.clipCache = new Map();
     this.emoteCache = new Map();
+    this.lottieSourceCache = new Map();
     this.audio = new Audio();
     this.audio.preload = 'auto';
     this.audioOffset = 0;
@@ -169,7 +175,8 @@ class MotionViewer {
     this.library.actions.forEach((action) => {
       const emoteLabel = action.emote ? ' · 表情' : '';
       const audioLabel = action.audio ? ' · 音频' : '';
-      this.elements.action.add(new Option(`${action.code} · ${action.clips.length} 段${emoteLabel}${audioLabel}`, action.code));
+      const actionLabel = action.label ? ` · ${action.label}` : '';
+      this.elements.action.add(new Option(`${action.code}${actionLabel} · ${action.clips.length} 段${emoteLabel}${audioLabel}`, action.code));
     });
     this.elements.action.disabled = false;
     const {
@@ -196,11 +203,19 @@ class MotionViewer {
       if (version !== this.loadVersion) return;
       this.loadedAction = { ...action, clips, emoteData: emote };
       this.loadAudio(action.audio);
-      if (emote) this.faceDisplay.preload([...emote.frames.values()]);
-      else this.faceDisplay.clear();
+      if (emote?.kind === 'lottie') {
+        this.faceDisplay.loadLottie(emote.animationData);
+      } else if (emote?.kind === 'lottie-profile') {
+        this.faceDisplay.loadLottieSources([...emote.sources.values()]);
+      } else if (emote?.kind === 'png-sequence') {
+        this.faceDisplay.preparePngSequence();
+        this.faceDisplay.preload([...emote.frames.values()]);
+      } else {
+        this.faceDisplay.clear();
+      }
       this.populateSegments();
       this.selectSegment('all', false);
-      const emoteStatus = emote ? '表情同步已启用' : '无表情数据';
+      const emoteStatus = this.emoteStatus(emote, clips);
       const audioStatus = action.audio
         ? `音频 ${action.audio.file} 已就绪，${this.audioTimingLabel(action.audio)}`
         : this.missingAudioLabel(action.audioRule);
@@ -226,8 +241,39 @@ class MotionViewer {
 
   loadEmote(action) {
     if (!action.emote) return Promise.resolve(null);
-    if (!this.emoteCache.has(action.emote.mappingUrl)) {
-      this.emoteCache.set(action.emote.mappingUrl, this.fetchJson(action.emote.mappingUrl).then((mapping) => {
+    const cacheKey = action.emote.kind === 'lottie-profile'
+      ? `profile:${action.code}`
+      : action.emote.url;
+    if (!this.emoteCache.has(cacheKey)) {
+      if (action.emote.kind === 'lottie-profile') {
+        const loading = Promise.all(action.emote.sources.map(async (source) => {
+          if (!this.lottieSourceCache.has(source.url)) {
+            this.lottieSourceCache.set(source.url, this.fetchJson(source.url));
+          }
+          const animationData = await this.lottieSourceCache.get(source.url);
+          if (animationData.fr !== source.metadata.sourceFps
+              || animationData.ip !== source.metadata.inPoint
+              || animationData.op !== source.metadata.outPoint) {
+            throw new Error(`${source.id} 的共享 Lottie metadata 与源码不一致`);
+          }
+          return [source.id, { ...source, animationData }];
+        })).then((sources) => ({
+          kind: 'lottie-profile',
+          profile: action.emote.profile,
+          timing: action.emote.timing,
+          sources: new Map(sources),
+        }));
+        this.emoteCache.set(cacheKey, loading);
+      } else {
+        this.emoteCache.set(cacheKey, this.fetchJson(action.emote.url).then((payload) => {
+        if (action.emote.kind === 'lottie') {
+          return {
+            kind: 'lottie',
+            animationData: payload,
+            metadata: action.emote.metadata,
+          };
+        }
+        const mapping = payload;
         if (mapping.action_code !== action.code) throw new Error(`${action.code} 的表情动作码不一致`);
         const frames = new Map(mapping.source_frames.map((frame) => [
           frame.key,
@@ -236,10 +282,25 @@ class MotionViewer {
             url: `${action.emote.assetBaseUrl}${encodeAssetPath(frame.file)}`,
           },
         ]));
-        return { mapping, frames };
-      }));
+        return { kind: 'png-sequence', mapping, frames };
+        }));
+      }
     }
-    return this.emoteCache.get(action.emote.mappingUrl);
+    return this.emoteCache.get(cacheKey);
+  }
+
+  emoteStatus(emote, clips) {
+    if (!emote) return '无表情数据';
+    if (emote.kind === 'lottie-profile') {
+      return `共享 Lottie profile 已启用（${emote.sources.size} 个源码，BVH 帧权威，禁止自动播放）`;
+    }
+    if (emote.kind !== 'lottie') return 'PNG 表情同步已启用';
+    const bvhFps = clips[0]?.motion.fps;
+    const diagnostic = diagnoseLottieFrameRate(emote.metadata.sourceFps, bvhFps);
+    const rateLabel = diagnostic.matches
+      ? `${diagnostic.sourceFps.toFixed(1)} FPS`
+      : `源 ${diagnostic.sourceFps.toFixed(1)} / BVH ${diagnostic.bvhFps.toFixed(1)} FPS`;
+    return `Lottie 表情同步已启用（${rateLabel}，按 BVH 帧逐帧驱动，结束后保持末帧）`;
   }
 
   populateSegments() {
@@ -257,7 +318,9 @@ class MotionViewer {
     this.audio.muted = false;
     this.audio.loop = false;
     this.audioOffset = 0;
-    this.audioStartTime = audio ? timeAtActionFrame(this.loadedAction.clips, audio.startFrame) : 0;
+    this.audioStartTime = audio && audio.triggerAction === this.loadedAction.code
+      ? timeAtActionFrame(this.loadedAction.clips, audio.startFrame)
+      : Number.POSITIVE_INFINITY;
     this.elements.audio.textContent = audio
       ? `音频：${audio.file} · ${this.audioTimingLabel(audio)}`
       : `音频：${this.missingAudioLabel(this.loadedAction?.audioRule)}`;
@@ -268,7 +331,11 @@ class MotionViewer {
   }
 
   audioTimingLabel(audio) {
-    return audio.timingSpecified ? `第 ${audio.startFrame} 帧起声` : '起声帧待补（暂从第 0 帧）';
+    if (!audio.timingSpecified) return '起声帧待补（暂从第 0 帧）';
+    if (audio.triggerAction && audio.triggerAction !== this.loadedAction?.code) {
+      return `转入 ${audio.triggerAction} 第 ${audio.startFrame} 帧时起声`;
+    }
+    return `第 ${audio.startFrame} 帧起声`;
   }
 
   missingAudioLabel(rule) {
@@ -411,6 +478,38 @@ class MotionViewer {
       return null;
     }
 
+    if (emote.kind === 'lottie') {
+      const { metadata } = emote;
+      const actionFrame = active.clip.startFrame + active.frame;
+      const frameIndex = lottieFrameForBvhFrame(
+        active.frame,
+        metadata.frameCount,
+        active.clip.startFrame,
+      );
+      const diagnostic = diagnoseLottieFrameRate(metadata.sourceFps, active.clip.motion.fps);
+      const frameRateLabel = diagnostic.matches
+        ? `${metadata.sourceFps.toFixed(1)} FPS`
+        : `源 ${metadata.sourceFps.toFixed(1)} / BVH ${diagnostic.bvhFps.toFixed(1)} FPS`;
+      const holdLabel = actionFrame >= metadata.frameCount ? ' · 末帧保持' : '';
+      this.faceDisplay.showLottie(frameIndex);
+      return `Lottie 帧 ${frameIndex}/${metadata.frameCount - 1} · ${frameRateLabel} · 动作全局帧 ${actionFrame} 同步${holdLabel}`;
+    }
+
+    if (emote.kind === 'lottie-profile') {
+      const resolved = resolveLottieProfileFrame(emote.profile, emote.sources, {
+        clipFile: active.clip.file,
+        clipIndex: active.clip.actionIndex,
+        clipCount: this.loadedAction.clips.length,
+        bvhFrame: active.frame,
+        bvhFps: active.clip.motion.fps,
+        bvhFrameCount: active.clip.motion.frameCount,
+      });
+      this.faceDisplay.showLottieSource(resolved.source.id, resolved.sourceFrame);
+      const ruleStart = resolved.rule.local_bvh_frames[0];
+      return `${resolved.source.label} · ${resolved.phase} · ${resolved.rule.clip}/${resolved.rule.playback}`
+        + ` · 源帧 ${resolved.sourceFrame} · 段内 BVH 帧 ${active.frame - ruleStart}`;
+    }
+
     const { mapping, frames } = emote;
     const phase = this.phaseFor(active, mapping);
     const segments = mapping.phases[phase] ?? [];
@@ -447,12 +546,12 @@ class MotionViewer {
     JOINT_NAMES.forEach((name, index) => {
       this.robot.joints[name]?.setJointValue(active.clip.motion.targets[active.frame][index]);
     });
-    const emoteKey = this.updateFace(active);
+    const emoteDetail = this.updateFace(active);
 
     const total = this.totalDuration();
     this.elements.clip.textContent = active.clip.name;
     this.elements.detail.textContent = `片段 ${active.index + 1}/${this.playlist.length} · 帧 ${active.frame + 1}/${active.clip.motion.frameCount} · ${active.clip.motion.fps.toFixed(1)} FPS`;
-    this.elements.emote.textContent = emoteKey ? `表情：${emoteKey}` : '表情：该动作无可用帧';
+    this.elements.emote.textContent = emoteDetail ? `表情：${emoteDetail}` : '表情：该动作无可用帧';
     this.elements.currentTime.textContent = formatTime(this.playbackTime);
     this.elements.totalTime.textContent = formatTime(total);
     this.elements.progress.value = total > 0 ? String(Math.round((this.playbackTime / total) * 1000)) : '0';

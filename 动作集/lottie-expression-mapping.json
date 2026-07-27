@@ -1,0 +1,333 @@
+{
+  "schema_version": 1,
+  "timing": {
+    "authority": "bvh_frame",
+    "autoplay": false,
+    "frame_ranges": "inclusive"
+  },
+  "source_root": "../邦布面部表情Lottie动画",
+  "sources": {
+    "normal": {
+      "label": "常态",
+      "file": "1. 常态/瞳孔放大缩小4秒.json",
+      "clips": {
+        "still": [0, 0],
+        "cycle": [0, 99]
+      }
+    },
+    "serious": {
+      "label": "认真",
+      "file": "2. 认真/认真表情过渡动画4秒.json",
+      "clips": {
+        "still": [0, 0],
+        "enter": [18, 28],
+        "active": [28, 62],
+        "exit": [62, 71],
+        "end": [71, 71]
+      }
+    },
+    "aggrieved": {
+      "label": "委屈",
+      "file": "3. 委屈/委屈眨眼2次.json",
+      "clips": {
+        "still": [0, 0],
+        "enter": [18, 25],
+        "active": [25, 55],
+        "exit": [55, 68],
+        "end": [68, 68],
+        "safe_full": [0, 85]
+      }
+    },
+    "sleepy": {
+      "label": "犯困、睡觉",
+      "file": "4. 眨眼切换、睡觉/犯困睡觉.json",
+      "clips": {
+        "still": [0, 0],
+        "drowsy": [0, 78],
+        "enter": [53, 85],
+        "active": [100, 136],
+        "exit": [175, 199],
+        "end": [199, 199]
+      }
+    },
+    "happy": {
+      "label": "开心",
+      "file": "5. 开心/开心过渡动画.json",
+      "clips": {
+        "still": [0, 0],
+        "enter": [17, 25],
+        "active": [38, 58],
+        "exit": [115, 124],
+        "end": [124, 124]
+      }
+    },
+    "excited": {
+      "label": "激动",
+      "file": "6. 激动/激动过渡动画.json",
+      "clips": {
+        "still": [0, 0],
+        "enter": [17, 26],
+        "active": [45, 65],
+        "exit": [83, 94],
+        "end": [94, 94]
+      }
+    },
+    "dizzy": {
+      "label": "晕",
+      "file": "7. 晕/晕过渡动画.json",
+      "clips": {
+        "still": [0, 0],
+        "enter": [18, 25],
+        "active": [25, 64],
+        "exit": [64, 71],
+        "end": [71, 71]
+      }
+    }
+  },
+  "actions": {
+    "M2U0I0E0": {
+      "label": "低强度接收",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M2U0I0E1": {
+      "label": "短促确认",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M2U0I1E1": {
+      "label": "积极回应",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, 8], "source": "excited", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [9, null], "source": "happy", "clip": "active", "playback": "source_time"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, 50], "source": "happy", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [51, null], "source": "excited", "clip": "active", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, 8], "source": "excited", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [9, 35], "source": "excited", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [36, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M2U1I0E0": {
+      "label": "谨慎环境确认",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, 10], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [11, 30], "source": "serious", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [31, 92], "source": "serious", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [93, 112], "source": "serious", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [113, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M2U1I0E1": {
+      "label": "紧张确认来源",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, 8], "source": "excited", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [9, 15], "source": "excited", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [16, 35], "source": "serious", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [36, null], "source": "serious", "clip": "active", "playback": "source_time"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, null], "source": "serious", "clip": "active", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, 15], "source": "serious", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [16, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M3U0I0E0": {
+      "label": "接受触碰",
+      "clip_phases": {
+        "邦布M3-U0-I0-E0动画（正面）.bvh": "front",
+        "邦布M3-U0-I0-E0动画（背面）.bvh": "back"
+      },
+      "phases": {
+        "front": [
+          {"local_bvh_frames": [0, 14], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [15, 24], "source": "sleepy", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [25, 39], "source": "sleepy", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [40, 55], "source": "sleepy", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [56, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ],
+        "back": [
+          {"local_bvh_frames": [0, 8], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [9, 20], "source": "happy", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [21, 96], "source": "happy", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [97, 110], "source": "happy", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [111, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M3U0I0E1": {
+      "label": "被碰确认",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M3U0I1E0": {
+      "label": "抚摸融化",
+      "clip_phases": {
+        "邦布M3-U0-I1-E0动画（正面循环）0~250帧.bvh": "part_0_250",
+        "邦布M3-U0-I1-E0动画（正面循环）250~326帧.bvh": "part_250_326"
+      },
+      "phases": {
+        "part_0_250": [
+          {"local_bvh_frames": [0, 60], "source": "sleepy", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [61, null], "source": "sleepy", "clip": "active", "playback": "source_time"}
+        ],
+        "part_250_326": [
+          {"local_bvh_frames": [0, 49], "source": "sleepy", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [50, null], "source": "sleepy", "clip": "exit", "playback": "fit"}
+        ]
+      }
+    },
+    "M3U0I1E1": {
+      "label": "享受互动",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, 9], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [10, 24], "source": "happy", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [25, null], "source": "happy", "clip": "active", "playback": "source_time"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, null], "source": "happy", "clip": "active", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, 15], "source": "happy", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [16, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M3U1I0E0": {
+      "label": "不舒服收缩",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, 10], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [11, 30], "source": "serious", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [31, null], "source": "serious", "clip": "active", "playback": "source_time"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, null], "source": "serious", "clip": "active", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, 19], "source": "serious", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [20, 38], "source": "serious", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [39, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M3U1I0E1": {
+      "label": "短促回避",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, 14], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [15, 20], "source": "serious", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [21, 33], "source": "serious", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [34, 39], "source": "serious", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [40, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M3U1I1E0": {
+      "label": "害羞接受",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, 17], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [18, 24], "source": "happy", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [25, 36], "source": "happy", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [37, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, null], "source": "happy", "clip": "active", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, 15], "source": "happy", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [16, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M4U0I1E1": {
+      "label": "安静陪伴",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "still", "playback": "hold"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "still", "playback": "hold"}
+        ]
+      }
+    },
+    "M4U1I0E0": {
+      "label": "厌倦休息",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, 45], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [46, null], "source": "serious", "clip": "enter", "playback": "fit"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, null], "source": "serious", "clip": "active", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, 15], "source": "serious", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [16, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M4U1I0E1": {
+      "label": "不安待机",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "aggrieved", "clip": "safe_full", "playback": "source_time"}
+        ]
+      }
+    },
+    "M4U1I1E0": {
+      "label": "装睡偷看",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, 19], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [20, 50], "source": "sleepy", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [51, 99], "source": "sleepy", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [100, 152], "source": "sleepy", "clip": "drowsy", "playback": "fit"},
+          {"local_bvh_frames": [153, 180], "source": "sleepy", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [181, 300], "source": "sleepy", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [301, 330], "source": "sleepy", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [331, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M4U1I1E1": {
+      "label": "犹豫陪伴",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, null], "source": "aggrieved", "clip": "enter", "playback": "fit"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, null], "source": "aggrieved", "clip": "active", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, null], "source": "aggrieved", "clip": "exit", "playback": "fit"}
+        ]
+      }
+    }
+  }
+}

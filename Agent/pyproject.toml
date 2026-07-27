@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bangboo-agent"
-version = "0.1.0"
+version = "0.3.0"
 description = "Low-latency B/C/D perception, decision and physical-output agent for Bangboo"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
   "librosa==0.11.0",
   "mediapipe==0.10.35",
   "numpy>=1.26,<3",
+  "onnxruntime==1.27.0",
   "opencv-contrib-python==5.0.0.93",
   "PyYAML>=6.0,<7",
   "sentence-transformers==5.6.0",
