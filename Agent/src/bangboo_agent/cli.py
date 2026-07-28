@@ -16,7 +16,7 @@ from .motion import (
     LOTTIE_CATALOG_NAME,
     validate_expression_mapping,
 )
-from .supervisor import Supervisor
+from .single_instance import AgentSingleInstance, SingleInstanceError
 from .user_library import UserLibrary
 
 
@@ -230,12 +230,39 @@ def main(argv: list[str] | None = None) -> int:
                                         no_api=args.no_api,
                                         physical_simulation=args.physical_simulation)
         Path(config["paths"]["runtime"]).mkdir(parents=True, exist_ok=True)
-        if config["output"]["enabled"] or args.physical_simulation:
-            try:
-                import rclpy  # noqa: F401
-            except ImportError as error:
-                parser.error(f"ROS 2 output or physical simulation needs ROS 2 environment: {error}")
-        return Supervisor(config).run(args.duration)
+        try:
+            with AgentSingleInstance(config, args.duration) as instance:
+                if instance.reused:
+                    existing = instance.view.metadata
+                    endpoint = (
+                        f"http://{existing['mode']['api_host']}:{existing['mode']['api_port']}"
+                        if existing["mode"]["api_enabled"]
+                        else "API已禁用"
+                    )
+                    print(
+                        "[agent] 复用已有 Agent "
+                        f"pid={existing['pid']} instance={existing['instance_id']} "
+                        f"status={existing['status']} {endpoint}",
+                        flush=True,
+                    )
+                    return 0
+                if config["output"]["enabled"] or args.physical_simulation:
+                    try:
+                        import rclpy  # noqa: F401
+                    except ImportError as error:
+                        parser.error(
+                            "ROS 2 output or physical simulation needs ROS 2 "
+                            f"environment: {error}"
+                        )
+                config["_instance"] = instance.worker_metadata
+                from .supervisor import Supervisor
+
+                return Supervisor(config).run(
+                    args.duration, instance_heartbeat=instance.heartbeat
+                )
+        except SingleInstanceError as error:
+            print(f"[agent] {error}", file=sys.stderr, flush=True)
+            return 2
 
     if args.command == "profiles":
         return _run_profiles(config, args)

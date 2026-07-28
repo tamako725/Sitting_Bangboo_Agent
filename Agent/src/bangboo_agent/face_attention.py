@@ -1,0 +1,972 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from .motion import JOINT_LIMITS, JOINT_NAMES
+
+
+PITCH_INDEX = JOINT_NAMES.index("pitch_link")
+YAW_INDEX = JOINT_NAMES.index("yaw_link")
+ALL_ACTION_CODES = tuple(
+    f"M{m}U{u}I{i}E{e}"
+    for m in range(1, 5)
+    for u in range(2)
+    for i in range(2)
+    for e in range(2)
+)
+SAFE_TOUCH_TRACKING_AREAS = frozenset({"belly", "hand_left", "hand_right"})
+URGENT_CODES = frozenset({"SAFETY_OVERRIDE", "COMMAND_STOP"})
+M1_TAIL_STRENGTH = 0.40
+M1_TAIL_START_FRACTION = 0.80
+M1_TAIL_FULL_FRACTION = 0.90
+ENVIRONMENT_GAZE_ACTION_CODES = frozenset(
+    {
+        *(f"M1U{u}I{i}E{e}" for u in range(2) for i in range(2) for e in range(2)),
+        "M2U1I0E0",
+        "M2U1I0E1",
+    }
+)
+
+
+@dataclass(frozen=True)
+class FaceTrackingPolicy:
+    mode: str
+    strength: float = 0.0
+    authored_yaw_degrees: float = 0.0
+    touch_areas: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class EyeGazeOffset:
+    """Independent per-eye offsets in the 640x262 face-canvas coordinate system."""
+
+    left_x: float = 0.0
+    left_y: float = 0.0
+    right_x: float = 0.0
+    right_y: float = 0.0
+
+    def as_dict(self) -> dict[str, float]:
+        return {
+            "left_x": round(float(self.left_x), 3),
+            "left_y": round(float(self.left_y), 3),
+            "right_x": round(float(self.right_x), 3),
+            "right_y": round(float(self.right_y), 3),
+        }
+
+
+class EyeGazeController:
+    """Choose face-lock, authored-look, or centred per-eye canvas offsets."""
+
+    def __init__(self, config: dict | None = None):
+        values = config or {}
+        self.enabled = bool(values.get("enabled", True)) and bool(
+            values.get("gaze_enabled", True)
+        )
+        self.max_x_pixels = max(
+            0.0, float(values.get("gaze_max_x_pixels", 48.0))
+        )
+        self.max_y_pixels = max(
+            0.0, float(values.get("gaze_max_y_pixels", 22.0))
+        )
+        self.max_yaw_degrees = max(
+            1e-9, float(values.get("max_yaw_degrees", 25.0))
+        )
+        self.max_pitch_degrees = max(
+            1e-9, float(values.get("max_pitch_degrees", 22.0))
+        )
+        self.face_full_weight = max(
+            1e-9, float(values.get("gaze_face_full_weight", 0.4))
+        )
+        self.environment_x_gain = max(
+            0.0, float(values.get("gaze_environment_x_gain", 1.4))
+        )
+        self.environment_y_gain = max(
+            0.0, float(values.get("gaze_environment_y_gain", 0.7))
+        )
+        self.environment_max_x_pixels = max(
+            0.0, float(values.get("gaze_environment_max_x_pixels", 18.0))
+        )
+        self.environment_max_y_pixels = max(
+            0.0, float(values.get("gaze_environment_max_y_pixels", 10.0))
+        )
+        self.smoothing_seconds = max(
+            0.0, float(values.get("gaze_smoothing_seconds", 0.18))
+        )
+        self._smoothed_offset = np.zeros(4, dtype=np.float64)
+        self._last_update_at: float | None = None
+
+    def update(
+        self,
+        face_tracking: dict | None,
+        sample: dict | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict:
+        state = face_tracking if isinstance(face_tracking, dict) else {}
+        motion = sample if isinstance(sample, dict) else {}
+        code = str(motion.get("code") or state.get("action_code") or "")
+        phase = str(motion.get("phase") or "")
+        mode = str(state.get("mode") or "")
+        safety_center = (
+            code in URGENT_CODES
+            or phase in {"safe", "unavailable"}
+            or mode in {"safety_off", "disabled"}
+        )
+        tracking_active = bool(state.get("active")) or (
+            mode in {
+                "search-turn-to-face",
+                "search-face-lock",
+                "search-release",
+            }
+            and float(state.get("weight", 0.0)) > 0.0
+        )
+        face_eligible = (
+            self.enabled
+            and not safety_center
+            and tracking_active
+            and mode != "search-away"
+            and bool(state.get("enabled", True))
+        )
+        source = "center"
+        face_gain = 0.0
+        authored_pitch = 0.0
+        authored_yaw = 0.0
+        authored_x = 0.0
+        authored_y = 0.0
+        environment_action = code in ENVIRONMENT_GAZE_ACTION_CODES
+
+        if face_eligible:
+            weight = float(np.clip(state.get("weight", 0.0), 0.0, 1.0))
+            target_gain = float(np.clip(state.get("target_gain", 1.0), 0.0, 1.0))
+            yaw = float(state.get("target_yaw_degrees", 0.0))
+            pitch = float(state.get("target_pitch_degrees", 0.0))
+            if not all(
+                math.isfinite(value) for value in (weight, target_gain, yaw, pitch)
+            ):
+                weight = target_gain = yaw = pitch = 0.0
+                face_eligible = False
+            policy_gain = (
+                weight / target_gain
+                if target_gain > 1e-9
+                else 0.0
+            )
+            face_gain = target_gain * _smoothstep(
+                float(np.clip(policy_gain / self.face_full_weight, 0.0, 1.0))
+            )
+            x = float(
+                np.clip(
+                    -yaw / self.max_yaw_degrees * self.max_x_pixels * face_gain,
+                    -self.max_x_pixels,
+                    self.max_x_pixels,
+                )
+            )
+            y = float(
+                np.clip(
+                    -pitch / self.max_pitch_degrees * self.max_y_pixels * face_gain,
+                    -self.max_y_pixels,
+                    self.max_y_pixels,
+                )
+            )
+            if face_eligible:
+                source = "face"
+                offset = EyeGazeOffset(x, y, x, y)
+            else:
+                offset = EyeGazeOffset()
+        elif self.enabled and not safety_center and environment_action:
+            joints = np.asarray(motion.get("joints", ()), dtype=np.float64)
+            if joints.shape == (len(JOINT_NAMES),) and np.isfinite(joints).all():
+                authored_pitch = math.degrees(float(joints[PITCH_INDEX]))
+                authored_yaw = math.degrees(float(joints[YAW_INDEX]))
+                authored_x = float(
+                    np.clip(
+                        -authored_yaw * self.environment_x_gain,
+                        -self.environment_max_x_pixels,
+                        self.environment_max_x_pixels,
+                    )
+                )
+                authored_y = float(
+                    np.clip(
+                        -authored_pitch * self.environment_y_gain,
+                        -self.environment_max_y_pixels,
+                        self.environment_max_y_pixels,
+                    )
+                )
+                source = "authored"
+                offset = EyeGazeOffset(
+                    authored_x, authored_y, authored_x, authored_y
+                )
+            else:
+                offset = EyeGazeOffset()
+        else:
+            weight = 0.0
+            offset = EyeGazeOffset()
+
+        target = np.asarray(
+            (offset.left_x, offset.left_y, offset.right_x, offset.right_y),
+            dtype=np.float64,
+        )
+        timestamp = (
+            float(now)
+            if now is not None and math.isfinite(float(now))
+            else None
+        )
+        immediate = (
+            not self.enabled
+            or safety_center
+            or self.smoothing_seconds <= 0.0
+            or timestamp is None
+        )
+        if immediate:
+            self._smoothed_offset = target.copy()
+            self._last_update_at = timestamp
+        elif self._last_update_at is None:
+            # A new controller starts at centred eyes and approaches its first
+            # live target on subsequent output ticks.
+            self._last_update_at = timestamp
+        else:
+            dt = max(timestamp - self._last_update_at, 0.0)
+            self._last_update_at = timestamp
+            alpha = 1.0 - math.exp(-dt / self.smoothing_seconds)
+            self._smoothed_offset += alpha * (
+                target - self._smoothed_offset
+            )
+
+        smoothed = EyeGazeOffset(*self._smoothed_offset)
+        values = smoothed.as_dict()
+        target_values = offset.as_dict()
+        smoothing_active = bool(
+            np.max(np.abs(self._smoothed_offset - target)) >= 0.0005
+        )
+        return {
+            "enabled": self.enabled,
+            "active": bool(
+                self.enabled
+                and any(abs(value) >= 0.0005 for value in values.values())
+            ),
+            "source": source,
+            "coordinate_system": "face_canvas_pixels_x_right_y_down",
+            "max_x_pixels": self.max_x_pixels,
+            "max_y_pixels": self.max_y_pixels,
+            "smoothing_seconds": self.smoothing_seconds,
+            "smoothing_active": smoothing_active,
+            "source_weight": round(face_gain if source == "face" else 0.0, 6),
+            "face_gain": round(face_gain if source == "face" else 0.0, 6),
+            "environment_action": environment_action,
+            "environment_x_gain": self.environment_x_gain,
+            "environment_y_gain": self.environment_y_gain,
+            "environment_max_x_pixels": self.environment_max_x_pixels,
+            "environment_max_y_pixels": self.environment_max_y_pixels,
+            "authored_pitch_degrees": round(authored_pitch, 4),
+            "authored_yaw_degrees": round(authored_yaw, 4),
+            "authored_x_pixels": round(authored_x, 3),
+            "authored_y_pixels": round(authored_y, 3),
+            **{
+                f"target_{name}": value
+                for name, value in target_values.items()
+            },
+            **values,
+        }
+
+
+def _off() -> FaceTrackingPolicy:
+    return FaceTrackingPolicy("off")
+
+
+# Every logical action is deliberately present. "off" is a semantic decision,
+# not a fallback for a forgotten action.
+ACTION_POLICIES: dict[str, FaceTrackingPolicy] = {
+    # M1: all actions settle toward the user at low weight in their final 20%.
+    # Search/invitation motions retain their stronger authored tracking windows.
+    "M1U0I0E0": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    "M1U0I0E1": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    "M1U0I1E0": FaceTrackingPolicy("gentle_search", 1.0, -10.0),
+    "M1U0I1E1": FaceTrackingPolicy("window", 1.0, -10.0),
+    "M1U1I0E0": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    "M1U1I0E1": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    "M1U1I1E0": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    "M1U1I1E1": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    # M2: direct responses. Low-intensity actions use short windows; shy
+    # actions preserve authored look-away beats instead of staring continuously.
+    "M2U0I0E0": FaceTrackingPolicy("window", 0.65, -10.0),
+    "M2U0I0E1": FaceTrackingPolicy("window", 0.70, -10.0),
+    "M2U0I1E0": FaceTrackingPolicy("window", 1.0, -10.0),
+    "M2U0I1E1": FaceTrackingPolicy("response_loop", 0.90, 0.0),
+    "M2U1I0E0": _off(),
+    "M2U1I0E1": _off(),
+    "M2U1I1E0": FaceTrackingPolicy("cautious_response", 0.75, -10.0),
+    "M2U1I1E1": FaceTrackingPolicy("shy_window", 0.50, -10.0),
+    # M3: physical contact owns the performance. Only two positive/shy loop
+    # phases get low-weight glances, and never while the head itself is touched.
+    "M3U0I0E0": _off(),
+    "M3U0I0E1": _off(),
+    "M3U0I1E0": _off(),
+    "M3U0I1E1": FaceTrackingPolicy(
+        "touch_companion", 0.35, 0.0, SAFE_TOUCH_TRACKING_AREAS
+    ),
+    "M3U1I0E0": _off(),
+    "M3U1I0E1": _off(),
+    "M3U1I1E0": FaceTrackingPolicy(
+        "touch_shy", 0.30, 0.0, SAFE_TOUCH_TRACKING_AREAS
+    ),
+    "M3U1I1E1": _off(),
+    # M4: sleep/idle/unease stay authored. Half-awake acquires the user only
+    # near the end; companion/peek actions use restrained, intermittent gaze.
+    "M4U0I0E0": _off(),
+    "M4U0I0E1": _off(),
+    "M4U0I1E0": FaceTrackingPolicy("half_awake", 0.45, 10.0),
+    "M4U0I1E1": FaceTrackingPolicy("quiet_companion", 0.65, 0.0),
+    "M4U1I0E0": _off(),
+    "M4U1I0E1": _off(),
+    "M4U1I1E0": FaceTrackingPolicy("peek", 0.55, -10.0),
+    "M4U1I1E1": FaceTrackingPolicy("hesitant_companion", 0.45, 0.0),
+}
+
+if set(ACTION_POLICIES) != set(ALL_ACTION_CODES):
+    raise RuntimeError("face attention policies must cover all 32 logical actions")
+
+
+SOURCE_NEUTRAL_YAW_DEGREES = 0.25
+GUARDED_PEEK_AWAY_YAW_DEGREES = 5.25
+SOURCE_TURN_RANGES = {
+    ("M1U0I1E1", "once"): (
+        (10.0, 27.0),
+        (103.0, 120.0),
+        (130.0, 147.0),
+        (223.0, 240.0),
+    ),
+    ("M2U0I0E0", "once"): ((80.0, 95.0), (125.0, 140.0)),
+    ("M2U0I0E1", "once"): ((80.0, 100.0), (130.0, 171.0)),
+    ("M2U1I1E1", "once"): ((0.0, 9.0),),
+    ("M4U1I1E0", "once"): ((106.0, 152.0), (316.0, 459.0)),
+}
+
+
+def _smoothstep(value: float) -> float:
+    value = min(max(float(value), 0.0), 1.0)
+    return value * value * (3.0 - 2.0 * value)
+
+
+def _ramp(frame: float, start: float, end: float) -> float:
+    if end <= start:
+        return 1.0 if frame >= end else 0.0
+    return _smoothstep((frame - start) / (end - start))
+
+
+def _window_weight(
+    frame: float,
+    enter_start: float,
+    enter_end: float,
+    exit_start: float,
+    exit_end: float,
+) -> float:
+    if frame < enter_start or frame > exit_end:
+        return 0.0
+    if frame <= enter_end:
+        return _ramp(frame, enter_start, enter_end)
+    if frame < exit_start:
+        return 1.0
+    return 1.0 - _ramp(frame, exit_start, exit_end)
+
+
+def _segment_fade_out(frame: float, frame_count: int) -> float:
+    if frame_count <= 1:
+        return 0.0
+    return 1.0 - _smoothstep(frame / (frame_count - 1))
+
+
+def _m1_tail_weight(sample: dict) -> float:
+    phase = str(sample.get("phase") or "")
+    frame = float(sample.get("frame") or 0.0)
+    frame_count = int(sample.get("frame_count") or 0)
+    if phase == "once":
+        if frame_count <= 1:
+            return 0.0
+        last_frame = float(frame_count - 1)
+        return _ramp(
+            frame,
+            last_frame * M1_TAIL_START_FRACTION,
+            last_frame * M1_TAIL_FULL_FRACTION,
+        )
+    if phase == "exit":
+        if frame_count <= 1:
+            return 0.0
+        return _ramp(frame, 0.0, min(float(frame_count - 1) * 0.25, 12.0))
+    return 0.0
+
+
+def _m1_invitation_weight(sample: dict) -> float:
+    if sample.get("phase") != "once":
+        return 0.0
+    frame = float(sample.get("frame") or 0.0)
+    return max(
+        _window_weight(frame, 10.0, 27.0, 103.0, 120.0),
+        _window_weight(frame, 130.0, 147.0, 223.0, 240.0),
+    )
+
+
+def _in_ranges(frame: float, ranges: tuple[tuple[float, float], ...]) -> bool:
+    return any(start <= frame <= end for start, end in ranges)
+
+
+def _source_yaw_engagement(
+    source_yaw: float,
+    policy: FaceTrackingPolicy,
+    away_yaw_degrees: float = SOURCE_NEUTRAL_YAW_DEGREES,
+) -> float:
+    source_degrees = math.degrees(float(source_yaw))
+    span = away_yaw_degrees - policy.authored_yaw_degrees
+    if abs(span) < 1e-9:
+        return 1.0
+    return float(
+        np.clip(
+            (away_yaw_degrees - source_degrees) / span,
+            0.0,
+            1.0,
+        )
+    )
+
+
+def _base_policy_weight(policy: FaceTrackingPolicy, sample: dict) -> float:
+    code = str(sample.get("code") or "")
+    phase = str(sample.get("phase") or "")
+    frame = float(sample.get("frame") or 0.0)
+    frame_count = int(sample.get("frame_count") or 0)
+    if phase in {"safe", "unavailable"} or policy.mode == "off":
+        return 0.0
+
+    if code == "M1U0I1E1":
+        return max(
+            _m1_invitation_weight(sample),
+            M1_TAIL_STRENGTH * _m1_tail_weight(sample),
+        )
+    if code.startswith("M1"):
+        return _m1_tail_weight(sample)
+    if code == "M2U0I0E0" and phase == "once":
+        return _window_weight(frame, 80.0, 95.0, 125.0, 140.0)
+    if code == "M2U0I0E1" and phase == "once":
+        return _window_weight(frame, 80.0, 100.0, 130.0, 171.0)
+    if code == "M2U0I1E0" and phase == "once":
+        return _window_weight(frame, 40.0, 64.0, 145.0, 194.0)
+    if code == "M2U0I1E1":
+        if phase in {"entry", "loop"}:
+            return 1.0
+        if phase == "exit":
+            return _segment_fade_out(frame, frame_count)
+    if code == "M2U1I1E0":
+        if phase == "entry":
+            return max(
+                _window_weight(frame, 0.0, 13.0, 31.0, 36.0),
+                _window_weight(frame, 48.0, 48.0, 68.0, 72.0),
+                _ramp(frame, 87.0, max(frame_count - 1, 87.0)),
+            )
+        if phase == "loop":
+            return 1.0
+        if phase == "exit":
+            return _segment_fade_out(frame, frame_count)
+    if code == "M2U1I1E1" and phase == "once":
+        # A flustered response acknowledges the user, then deliberately breaks
+        # eye contact for the majority of the authored performance.
+        return _window_weight(frame, 0.0, 9.0, 50.0, 80.0)
+    if code == "M3U0I1E1" and phase == "loop":
+        return 1.0
+    if code == "M3U1I1E0" and phase == "loop":
+        return 1.0
+    if code == "M4U0I1E0" and phase == "exit":
+        return _window_weight(frame, 43.0, 48.0, 55.0, 67.0)
+    if code == "M4U0I1E1" and phase == "loop":
+        return 1.0
+    if code == "M4U1I1E0" and phase == "once":
+        return max(
+            _window_weight(frame, 106.0, 115.0, 116.0, 152.0),
+            _window_weight(frame, 316.0, 325.0, 326.0, 459.0),
+        )
+    if code == "M4U1I1E1" and phase == "loop":
+        return 1.0
+    return 0.0
+
+
+def _policy_weight(
+    policy: FaceTrackingPolicy,
+    sample: dict,
+    source_yaw: float,
+) -> float:
+    nominal = _base_policy_weight(policy, sample)
+    if nominal <= 0.0:
+        return 0.0
+    code = str(sample.get("code") or "")
+    phase = str(sample.get("phase") or "")
+    frame = float(sample.get("frame") or 0.0)
+
+    if code == "M2U1I1E0":
+        if phase == "entry":
+            if 0.0 <= frame <= 13.0 or 31.0 < frame <= 36.0:
+                return _source_yaw_engagement(source_yaw, policy)
+            if 13.0 < frame <= 31.0:
+                return 1.0
+            if 48.0 <= frame <= 72.0 or frame >= 87.0:
+                return _source_yaw_engagement(
+                    source_yaw, policy, GUARDED_PEEK_AWAY_YAW_DEGREES
+                )
+            return 0.0
+        if phase == "loop":
+            return _source_yaw_engagement(
+                source_yaw, policy, GUARDED_PEEK_AWAY_YAW_DEGREES
+            )
+        if phase == "exit":
+            return nominal * _source_yaw_engagement(
+                source_yaw, policy, GUARDED_PEEK_AWAY_YAW_DEGREES
+            )
+
+    ranges = SOURCE_TURN_RANGES.get((code, phase), ())
+    if _in_ranges(frame, ranges):
+        engagement = _source_yaw_engagement(source_yaw, policy)
+        if code.startswith("M1"):
+            return max(
+                engagement,
+                M1_TAIL_STRENGTH * _m1_tail_weight(sample),
+            )
+        return engagement
+    return nominal
+
+
+class FaceAttentionController:
+    """Retarget selected authored head-motion windows to the live face ray."""
+
+    def __init__(self, config: dict | None = None, *, random_seed: int = 7):
+        values = config or {}
+        self.enabled = bool(values.get("enabled", True))
+        self.target_filter_seconds = max(
+            0.0, float(values.get("target_filter_seconds", 0.35))
+        )
+        self.acquire_seconds = max(
+            0.0, float(values.get("acquire_seconds", 0.25))
+        )
+        self.lost_hold_seconds = max(
+            0.0, float(values.get("lost_hold_seconds", 0.30))
+        )
+        self.return_seconds = max(
+            0.0, float(values.get("return_seconds", 0.35))
+        )
+        self.weight_smooth_seconds = max(
+            0.0, float(values.get("weight_smooth_seconds", 0.20))
+        )
+        self.perception_ttl_seconds = max(
+            0.05, float(values.get("perception_ttl_seconds", 0.75))
+        )
+        self.max_pitch = math.radians(
+            max(0.0, float(values.get("max_pitch_degrees", 22.0)))
+        )
+        self.max_yaw = math.radians(
+            max(0.0, float(values.get("max_yaw_degrees", 25.0)))
+        )
+        self._rng = np.random.default_rng(random_seed)
+        self._last_sequence: int | None = None
+        self._track_id: str | None = None
+        self._filtered_pitch = 0.0
+        self._filtered_yaw = 0.0
+        self._last_filter_at: float | None = None
+        self._last_seen_at: float | None = None
+        self._acquired_at: float | None = None
+        self._latest_observation_visible = False
+        self._last_apply_at: float | None = None
+        self._current_weight = 0.0
+        self._last_code: str | None = None
+        self._gaze_phase = "face"
+        self._gaze_phase_start = 0.0
+        self._gaze_phase_duration = 1.0
+        self._gaze_offset = np.zeros(2, dtype=np.float64)
+
+    def update_from_perception(self, snapshot: dict | None, now: float) -> None:
+        if not self.enabled or not isinstance(snapshot, dict):
+            return
+        try:
+            sequence = int(snapshot.get("sequence"))
+        except (TypeError, ValueError):
+            return
+        if sequence == self._last_sequence:
+            return
+        self._last_sequence = sequence
+        self._latest_observation_visible = False
+
+        try:
+            captured = float(snapshot.get("monotonic_at"))
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(captured) or float(now) - captured > self.perception_ttl_seconds:
+            return
+        line = snapshot.get("lines", {}).get("B", {})
+        if not line.get("available") or line.get("stale"):
+            return
+        data = line.get("data")
+        if not isinstance(data, dict):
+            return
+        target = data.get("face_target_screen")
+        track_id = data.get("primary_user_track_id")
+        if (
+            not isinstance(target, dict)
+            or not isinstance(track_id, str)
+            or track_id in {"", "none"}
+        ):
+            return
+        try:
+            yaw = math.radians(float(target["azimuth_degrees"]))
+            pitch = math.radians(float(target["elevation_degrees"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        if not math.isfinite(yaw) or not math.isfinite(pitch):
+            return
+        yaw = float(np.clip(yaw, -self.max_yaw, self.max_yaw))
+        pitch = float(np.clip(pitch, -self.max_pitch, self.max_pitch))
+
+        reacquired = (
+            self._track_id != track_id
+            or self._last_seen_at is None
+            or float(now) - self._last_seen_at
+            > self.lost_hold_seconds + self.return_seconds
+        )
+        if reacquired:
+            self._filtered_pitch = pitch
+            self._filtered_yaw = yaw
+            self._acquired_at = float(now)
+        else:
+            dt = max(float(now) - float(self._last_filter_at or now), 0.0)
+            alpha = (
+                1.0
+                if self.target_filter_seconds <= 0.0
+                else 1.0 - math.exp(-dt / self.target_filter_seconds)
+            )
+            self._filtered_pitch += alpha * (pitch - self._filtered_pitch)
+            self._filtered_yaw += alpha * (yaw - self._filtered_yaw)
+        self._last_filter_at = float(now)
+        self._last_seen_at = float(now)
+        self._track_id = track_id
+        self._latest_observation_visible = True
+
+    def _target_gain(self, now: float) -> tuple[float, str]:
+        if not self.enabled or self._last_seen_at is None:
+            return 0.0, "unavailable"
+        age = max(float(now) - self._last_seen_at, 0.0)
+        acquired_age = max(
+            float(now) - float(self._acquired_at if self._acquired_at is not None else now),
+            0.0,
+        )
+        acquire_gain = (
+            1.0
+            if self.acquire_seconds <= 0.0
+            else _smoothstep(acquired_age / self.acquire_seconds)
+        )
+        if age <= self.lost_hold_seconds:
+            status = "tracking" if self._latest_observation_visible else "holding"
+            return acquire_gain, status
+        if self.return_seconds <= 0.0 or age >= self.lost_hold_seconds + self.return_seconds:
+            return 0.0, "lost"
+        loss_gain = 1.0 - _smoothstep(
+            (age - self.lost_hold_seconds) / self.return_seconds
+        )
+        return acquire_gain * loss_gain, "returning"
+
+    def _smoothed_weight(self, desired: float, now: float) -> float:
+        desired = float(np.clip(desired, 0.0, 1.0))
+        if self.weight_smooth_seconds <= 0.0:
+            self._current_weight = desired
+            self._last_apply_at = float(now)
+            return self._current_weight
+        if self._last_apply_at is None:
+            self._last_apply_at = float(now)
+            self._current_weight = 0.0
+            return self._current_weight
+        dt = max(float(now) - self._last_apply_at, 0.0)
+        self._last_apply_at = float(now)
+        alpha = 1.0 - math.exp(-dt / self.weight_smooth_seconds)
+        self._current_weight += alpha * (desired - self._current_weight)
+        return self._current_weight
+
+    def _gaze_durations(self, policy_mode: str, phase: str) -> tuple[float, float]:
+        ranges = {
+            "quiet_companion": {
+                "face": (4.0, 8.0),
+                "drift_away": (2.5, 4.0),
+                "away": (3.0, 7.0),
+                "drift_back": (2.5, 4.0),
+            },
+            "hesitant_companion": {
+                "face": (0.6, 1.2),
+                "drift_away": (0.35, 0.65),
+                "away": (2.0, 4.5),
+                "drift_back": (0.4, 0.8),
+            },
+            "touch_companion": {
+                "face": (1.5, 3.0),
+                "drift_away": (0.4, 0.8),
+                "away": (1.5, 3.0),
+                "drift_back": (0.4, 0.8),
+            },
+            "touch_shy": {
+                "face": (0.5, 1.0),
+                "drift_away": (0.3, 0.6),
+                "away": (2.5, 5.0),
+                "drift_back": (0.4, 0.8),
+            },
+        }
+        return ranges[policy_mode][phase]
+
+    def _start_gaze_phase(self, policy_mode: str, phase: str, now: float) -> None:
+        self._gaze_phase = phase
+        self._gaze_phase_start = float(now)
+        low, high = self._gaze_durations(policy_mode, phase)
+        self._gaze_phase_duration = float(self._rng.uniform(low, high))
+        if phase == "face":
+            self._gaze_offset[:] = 0.0
+        elif phase == "drift_away":
+            if policy_mode == "quiet_companion":
+                yaw_range, pitch_range = (8.0, 15.0), (-6.0, 6.0)
+            elif policy_mode == "touch_companion":
+                yaw_range, pitch_range = (6.0, 11.0), (-4.0, 4.0)
+            else:
+                yaw_range, pitch_range = (10.0, 18.0), (-4.0, 4.0)
+            sign = -1.0 if self._rng.random() < 0.5 else 1.0
+            self._gaze_offset = np.radians(
+                [
+                    float(self._rng.uniform(*pitch_range)),
+                    sign * float(self._rng.uniform(*yaw_range)),
+                ]
+            )
+
+    def _gaze_cycle_offset(self, policy_mode: str, now: float) -> tuple[np.ndarray, str]:
+        while float(now) - self._gaze_phase_start >= self._gaze_phase_duration:
+            transition_at = self._gaze_phase_start + self._gaze_phase_duration
+            next_phase = {
+                "face": "drift_away",
+                "drift_away": "away",
+                "away": "drift_back",
+                "drift_back": "face",
+            }[self._gaze_phase]
+            self._start_gaze_phase(policy_mode, next_phase, transition_at)
+        elapsed = max(float(now) - self._gaze_phase_start, 0.0)
+        progress = elapsed / max(self._gaze_phase_duration, 1e-9)
+        if self._gaze_phase == "face":
+            return np.zeros(2, dtype=np.float64), "face"
+        if self._gaze_phase == "drift_away":
+            return _smoothstep(progress) * self._gaze_offset, "drift_away"
+        if self._gaze_phase == "away":
+            return self._gaze_offset.copy(), "away"
+        return (1.0 - _smoothstep(progress)) * self._gaze_offset, "drift_back"
+
+    def _gentle_search_pose(
+        self,
+        source: np.ndarray,
+        sample: dict,
+    ) -> tuple[np.ndarray, str, float]:
+        tail_weight = _m1_tail_weight(sample)
+        if sample.get("phase") != "once":
+            if tail_weight <= 0.0:
+                return source.copy(), "off", 0.0
+            target = source.copy()
+            target[PITCH_INDEX] += self._filtered_pitch
+            target[YAW_INDEX] = self._filtered_yaw
+            return target, "m1-tail", M1_TAIL_STRENGTH * tail_weight
+        frame = float(sample.get("frame") or 0.0)
+        if frame > 141.0:
+            if tail_weight <= 0.0:
+                return source.copy(), "off", 0.0
+            target = source.copy()
+            target[PITCH_INDEX] += self._filtered_pitch
+            target[YAW_INDEX] = self._filtered_yaw
+            return target, "m1-tail", M1_TAIL_STRENGTH * tail_weight
+        target = source.copy()
+        source_pitch = float(source[PITCH_INDEX])
+        source_yaw = float(source[YAW_INDEX])
+        face_pitch = self._filtered_pitch
+        face_yaw = self._filtered_yaw
+        away_yaw = (
+            math.radians(10.0)
+            if abs(face_yaw) < math.radians(3.0)
+            else -face_yaw
+        )
+        if frame <= 32.0:
+            weight = _ramp(frame, 0.0, 24.0)
+            target[YAW_INDEX] = (1.0 - weight) * source_yaw + weight * away_yaw
+            target[PITCH_INDEX] = source_pitch
+            mode = "search-away"
+        elif frame <= 51.0:
+            weight = _ramp(frame, 33.0, 51.0)
+            target[YAW_INDEX] = (1.0 - weight) * away_yaw + weight * face_yaw
+            target[PITCH_INDEX] = source_pitch + weight * face_pitch
+            mode = "search-turn-to-face"
+        elif frame <= 112.0:
+            target[YAW_INDEX] = face_yaw
+            target[PITCH_INDEX] = source_pitch + face_pitch
+            mode = "search-face-lock"
+        else:
+            release = _ramp(frame, 112.0, 141.0)
+            target[YAW_INDEX] = (1.0 - release) * face_yaw + release * source_yaw
+            target[PITCH_INDEX] = source_pitch + (1.0 - release) * face_pitch
+            mode = "search-release"
+        return target, mode, 1.0
+
+    def apply(
+        self,
+        joints: np.ndarray,
+        sample: dict,
+        now: float,
+        *,
+        touch_area: str = "none",
+    ) -> tuple[np.ndarray, dict]:
+        source = np.asarray(joints, dtype=np.float64)
+        if source.shape != (len(JOINT_NAMES),) or not np.isfinite(source).all():
+            raise ValueError("face attention expects one finite seven-joint pose")
+        code = str(sample.get("code") or "")
+        policy = ACTION_POLICIES.get(code, _off())
+        if code != self._last_code:
+            if policy.mode in {
+                "quiet_companion",
+                "hesitant_companion",
+                "touch_companion",
+                "touch_shy",
+            }:
+                self._start_gaze_phase(policy.mode, "face", float(now))
+            self._last_code = code
+
+        target_gain, target_status = self._target_gain(float(now))
+        touch_allowed = not policy.touch_areas or touch_area in policy.touch_areas
+        hard_off = code in URGENT_CODES or not self.enabled
+        if hard_off:
+            self._current_weight = 0.0
+            self._last_apply_at = float(now)
+            result = source.copy()
+            mode = "safety_off" if code in URGENT_CODES else "disabled"
+            return result, self._state(
+                code,
+                policy,
+                mode,
+                target_status,
+                active=False,
+                weight=0.0,
+                target_gain=0.0,
+                touch_allowed=touch_allowed,
+            )
+
+        if policy.mode == "gentle_search":
+            custom, mode, tracking_strength = self._gentle_search_pose(
+                source, sample
+            )
+            desired_weight = (
+                policy.strength * tracking_strength * target_gain
+                if touch_allowed
+                else 0.0
+            )
+            weight = self._smoothed_weight(desired_weight, float(now))
+            blend_gain = float(
+                np.clip(sample.get("motion_blend_weight", 1.0), 0.0, 1.0)
+            )
+            effective_weight = weight * blend_gain
+            result = source + effective_weight * (custom - source)
+        else:
+            policy_weight = (
+                _policy_weight(policy, sample, float(source[YAW_INDEX]))
+                if touch_allowed
+                else 0.0
+            )
+            desired_weight = policy.strength * policy_weight * target_gain
+            weight = self._smoothed_weight(desired_weight, float(now))
+            blend_gain = float(
+                np.clip(sample.get("motion_blend_weight", 1.0), 0.0, 1.0)
+            )
+            effective_weight = weight * blend_gain
+            offset = np.zeros(2, dtype=np.float64)
+            mode = "track" if desired_weight > 0.0 else "off"
+            if policy.mode in {
+                "quiet_companion",
+                "hesitant_companion",
+                "touch_companion",
+                "touch_shy",
+            } and policy_weight > 0.0:
+                offset, gaze_mode = self._gaze_cycle_offset(policy.mode, float(now))
+                mode = f"{policy.mode}:{gaze_mode}"
+            desired_pitch = self._filtered_pitch + float(offset[0])
+            desired_yaw = self._filtered_yaw + float(offset[1])
+            m1_tail_weight = (
+                _m1_tail_weight(sample) if code.startswith("M1") else 0.0
+            )
+            invitation_weight = (
+                _m1_invitation_weight(sample)
+                if code == "M1U0I1E1"
+                else 0.0
+            )
+            tail_only = policy.mode == "tail" or (
+                code == "M1U0I1E1"
+                and m1_tail_weight > 0.0
+                and invitation_weight
+                <= M1_TAIL_STRENGTH * m1_tail_weight + 1e-9
+            )
+            if m1_tail_weight > 0.0:
+                mode = "m1-tail"
+            authored_yaw = (
+                float(source[YAW_INDEX])
+                if tail_only
+                else math.radians(policy.authored_yaw_degrees)
+            )
+            result = source.copy()
+            result[PITCH_INDEX] += effective_weight * desired_pitch
+            result[YAW_INDEX] += effective_weight * (desired_yaw - authored_yaw)
+
+        result[PITCH_INDEX] = float(
+            np.clip(
+                result[PITCH_INDEX],
+                JOINT_LIMITS[PITCH_INDEX, 0],
+                JOINT_LIMITS[PITCH_INDEX, 1],
+            )
+        )
+        result[YAW_INDEX] = float(
+            np.clip(
+                result[YAW_INDEX],
+                JOINT_LIMITS[YAW_INDEX, 0],
+                JOINT_LIMITS[YAW_INDEX, 1],
+            )
+        )
+        active = effective_weight > 1e-4 and bool(
+            np.max(np.abs(result - source)) > 1e-7
+        )
+        if not active and mode not in {"search-away", "search-turn-to-face"}:
+            mode = "off"
+        return result, self._state(
+            code,
+            policy,
+            mode,
+            target_status,
+            active=active,
+            weight=effective_weight,
+            target_gain=target_gain,
+            touch_allowed=touch_allowed,
+        )
+
+    def _state(
+        self,
+        code: str,
+        policy: FaceTrackingPolicy,
+        mode: str,
+        target_status: str,
+        *,
+        active: bool,
+        weight: float,
+        target_gain: float,
+        touch_allowed: bool,
+    ) -> dict:
+        return {
+            "enabled": self.enabled,
+            "active": bool(active),
+            "action_code": code or None,
+            "policy_mode": policy.mode,
+            "mode": mode,
+            "weight": round(float(weight), 6),
+            "target_gain": round(float(target_gain), 6),
+            "target_status": target_status,
+            "target_track_id": self._track_id,
+            "target_pitch_degrees": round(math.degrees(self._filtered_pitch), 4),
+            "target_yaw_degrees": round(math.degrees(self._filtered_yaw), 4),
+            "touch_gated": bool(policy.touch_areas),
+            "touch_allowed": bool(touch_allowed),
+        }

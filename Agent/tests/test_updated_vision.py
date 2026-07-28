@@ -9,6 +9,7 @@ import numpy as np
 
 from bangboo_agent import legacy_vision as vision
 from bangboo_agent.adapters.camera import (
+    FaceRecognitionTrigger,
     OpenCVCameraAdapter,
     face_target_screen,
     neutral_state,
@@ -155,6 +156,67 @@ def test_face_embedding_extractor_aligns_then_uses_sface_skip(monkeypatch):
     assert np.all(recorded["img_path"] == 1)
 
 
+def test_sface_triggers_on_first_face_and_after_half_second_face_box_loss():
+    trigger = FaceRecognitionTrigger(face_loss_seconds=0.5, retry_seconds=1.0)
+
+    assert trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=1.0
+    )
+    trigger.record_result(True)
+    assert not trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=1.2
+    )
+
+    assert not trigger.should_attempt(
+        face_visible=False, identity_version=1, monotonic_at=1.6
+    )
+    assert not trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=1.69
+    )
+
+    assert not trigger.should_attempt(
+        face_visible=False, identity_version=1, monotonic_at=2.2
+    )
+    assert trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=2.21
+    )
+    trigger.record_result(True)
+    assert not trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=4.0
+    )
+
+
+def test_sface_triggers_immediately_when_primary_user_changes():
+    trigger = FaceRecognitionTrigger(face_loss_seconds=0.5, retry_seconds=1.0)
+    assert trigger.should_attempt(
+        face_visible=True, identity_version=3, monotonic_at=1.0
+    )
+    trigger.record_result(True)
+
+    assert trigger.should_attempt(
+        face_visible=True, identity_version=4, monotonic_at=1.1
+    )
+
+
+def test_sface_failed_extraction_retries_at_throttled_interval():
+    trigger = FaceRecognitionTrigger(face_loss_seconds=0.5, retry_seconds=1.0)
+    assert trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=1.0
+    )
+    trigger.record_result(False)
+
+    assert not trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=1.9
+    )
+    assert trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=2.0
+    )
+    trigger.record_result(True)
+    assert not trigger.should_attempt(
+        face_visible=True, identity_version=1, monotonic_at=3.0
+    )
+
+
 def test_camera_contract_and_runtime_wiring_use_updated_pipeline():
     state = neutral_state()
     assert state["hand_gesture"] == "none"
@@ -168,6 +230,7 @@ def test_camera_contract_and_runtime_wiring_use_updated_pipeline():
     assert "cropped_display = cropped_bgr.copy()" in read_source
     assert "detect_candidate_face_bbox" in read_source
     assert "FACE_AREA_THRESHOLD" in read_source
+    assert "self.face_recognition_trigger.should_attempt(" in read_source
     assert "self.hand_gesture.update(\n                    cropped_bgr" in read_source
     assert "detect_pose_landmarks" not in read_source
     assert "self.pose_landmarker" not in source
@@ -179,7 +242,7 @@ def test_camera_contract_and_runtime_wiring_use_updated_pipeline():
     assert "imgsz=inference_imgsz" in worker_source
 
 
-def test_face_target_screen_uses_90_degree_hfov_and_screen_axes():
+def test_face_target_screen_uses_90_degree_hfov_and_reversed_horizontal_axis():
     centered = face_target_screen((300, 220, 340, 260), 640, 480, 90.0)
     assert centered["x_normalized"] == 0.0
     assert centered["y_normalized"] == 0.0
@@ -188,9 +251,9 @@ def test_face_target_screen_uses_90_degree_hfov_and_screen_axes():
     assert math.isclose(centered["vertical_fov_degrees"], 73.7398, abs_tol=1e-4)
 
     right_and_up = face_target_screen((460, -20, 500, 20), 640, 480, 90.0)
-    assert right_and_up["x_normalized"] == 0.5
+    assert right_and_up["x_normalized"] == -0.5
     assert right_and_up["y_normalized"] == 1.0
-    assert math.isclose(right_and_up["azimuth_degrees"], 26.5651, abs_tol=1e-4)
+    assert math.isclose(right_and_up["azimuth_degrees"], -26.5651, abs_tol=1e-4)
     assert math.isclose(right_and_up["elevation_degrees"], 36.8699, abs_tol=1e-4)
 
 

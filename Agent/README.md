@@ -14,7 +14,7 @@ Agent负责：
 - Coordinator：只采集和标记B/C/D新鲜度，不做决策。
 - User profile：可选的SFace身份识别、30秒+M2自动注册门槛、友好度与熟悉度；私有生物特征只在专用进程和目录中流转。
 - Decision：使用0.3.0规则引擎产生M、E/U/I、判定原因、刺激事件和动作码。
-- Output：读取动作包，播放BVH/表情/音频时间线，产生7电机目标；可选发布真实ROS2命令。
+- Output：读取动作包，播放BVH/表情/音频时间线，按逐动作策略把实时人脸方向叠加到头部pitch/yaw和表情瞳孔，产生7电机目标；可选发布真实ROS2命令。
 - State API：向网页仿真提供只读JSON和B线JPEG。
 
 Agent不负责：
@@ -86,7 +86,7 @@ B线内部还会启动独立的 `yolo_process_worker.py`。它只加载Ultralyti
 5. Agent本地HSEmotion ONNX输出 `angry/happy/sad/neutral/fear/disgust/surprise/unknown`。
 6. `solvePnP` 头部yaw/pitch近似判断对视。
 7. MediaPipe GestureRecognizer检测点赞、倒赞、胜利、握拳、张掌、指向和爱你手势；图像统计检测 `cover_camera`。运行链已移除Pose动态手势。
-8. 可选SFace身份识别；汇总为统一VisionState并生成网页JPEG。
+8. 可选SFace身份识别；首次检测到主用户人脸、主用户切换，或人脸框连续丢失0.5秒后再次出现时识别一次，持续可见期间不重复识别；汇总为统一VisionState并生成网页JPEG。
 
 当前执行方式已按旧 `bombu_live_demo.py` 对齐：
 
@@ -113,7 +113,8 @@ B线主要输出字段：
 | `distance_trend` | `approaching/leaving/stable/unknown` |
 | `distance_level` | `too_close/near/mid/far/unknown` |
 | `confidence` | 当前主用户YOLO置信度 |
-| `target_horizontal` | 人脸中心相对画面中心的归一化水平位置 |
+| `target_horizontal` | 供机器人跟随的人脸归一化水平方向；镜像画面右侧为负、左侧为正 |
+| `face_target_screen` | 人脸方向的归一化X/Y、方位角、俯仰角和本次采用的水平/垂直FOV |
 | `recognizer` | 当前识别链标识 |
 | `identity` | 仅含状态、`knownNN`、友好度、熟悉度、注册状态、修订号和会话路由键；不含embedding/照片/内部user_id |
 
@@ -186,9 +187,11 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 
 决策输出包括：`M`、`m_reason`、`E/U/I`、三个位、`eui_reasons`、`fired_stimuli`、`action_code`、`action_name`、`audio_id`、候选动作、输入序号和 `input_stale`。触觉输入还会输出 `touch_area`、`touch_type`、`touch_force` 与 `motion_variant`。识别到的用户友好度会调制事件层刺激响应；未知、禁用或过期身份一律按中立3.0处理。
 
+触摸开始时仍触发普通 `touch` 刺激。若同一次连续触摸严格超过5秒且当前 `U ≥ 35`，额外触发一次 `touch:long_soothing`；中立好感度下立即约 `U-18`。同一次触摸不会重复触发，松手后重置。长触摸达到5秒时若U较低不会消耗机会，继续触摸期间U后来升到35以上仍可触发。
+
 当前服务固定10 Hz调用新版引擎。Coordinator快照超过1.5秒时，决策服务向引擎提供空线路数据并标记 `input_stale=true`。
 
-用户库默认开启。已知用户可即时匹配；未知用户只有连续成为主用户至少30秒且期间进入过M2、同时人脸质量达标时才会注册。默认不保存照片。用户库最多20人，满库按最近互动淘汰；友好度事件即时持久化，普通10 Hz互动心跳约每秒批量落盘。档案目录和文件权限分别收紧为0700/0600。
+用户库默认开启。SFace采用事件触发：首次出现、主用户切换，以及人脸框连续丢失0.5秒后再次出现时识别；持续可见期间不会周期性重复提取。若单次特征提取失败，会按1秒间隔限频重试直至成功。已知用户可即时匹配；未知用户只有连续成为主用户至少30秒且期间进入过M2、同时人脸质量达标时才会注册。默认不保存照片。用户库最多20人，满库按最近互动淘汰；友好度事件即时持久化，普通10 Hz互动心跳约每秒批量落盘。档案目录和文件权限分别收紧为0700/0600。
 
 默认配置如下：
 
@@ -235,6 +238,7 @@ PYTHONPATH=src python run_agent.py profiles remove known01 --yes
 - `once` 与配置中的 `single` 互为别名；`clip_phases` 用于按 BVH 文件名绑定特殊阶段。
 - Lottie 必须是有效、自包含的 JSON，具有 `fr/ip/op/w/h/layers` 且不引用外部图片。协议使用绝对 Lottie 帧 `[ip, op)`，播放器不得 autoplay。
 - 音频使用同一动作标签 `MUSIC/` 下排序后的首个MP3。
+- 同一个MP3成功触发后进入5秒独立冷却；冷却期内该MP3的新触发会直接丢弃，不延迟补播，其他MP3不受影响。
 - BVH 与音乐不跨动作标签；共享表情只能引用动作集同级的 `邦布面部表情Lottie动画` 白名单目录。
 - `M4U0I0E1` 必须至少包含一个BVH，作为全部动作的全局静息参考姿态。
 
@@ -261,6 +265,41 @@ BVH解析阶段会裁剪到软件关节限制；实际ROS2下发前还会进行�
 
 运行时会在BVH原生帧率上检测7轴最大角速度：连续至少0.5秒不超过5°/s时进入静止段，超过8°/s时退出（迟滞避免临界抖动）。非循环动作播完后持续保持末帧，也按零速度终态处理：保持0.5秒后开始混入待机。静止段内按0.2秒 smoothstep 边界渐变，最终姿态最多为 `原动作 × 0.5 + M4U0I0E1待机循环 × 0.5`。待机循环使用连续全局相位并对循环接缝交叉淡化；`M4U0I0E1` 自身、缺失动作、`SAFETY_OVERRIDE` 和 `COMMAND_STOP` 不混合。该逻辑只存在于Agent输出路径，不改写任何BVH。
 
+### 动作内面部追踪
+
+`src/bangboo_agent/face_attention.py` 在MotionPlayer完成BVH、静止待机叠加和动作切换混合之后、机械方向换算之前，只修改 `pitch_link/yaw_link`。侧倾、双耳、表情、声音和源BVH保持不变。叠加后的实际姿态会回写为下一动作的混合起点，动作切换时不会退回未追踪的源姿态；新动作自己的追踪量按MotionPlayer的0.35秒切换权重渐入，避免重复叠加。
+
+32个逻辑动作都有显式策略：
+
+| 策略 | 动作 |
+|---|---|
+| M1尾段小幅追踪 | 全部8个M1；一次性动作最后20%渐入，最后10%保持40%权重，分段动作在`exit`段渐入 |
+| M1特殊寻找/邀请 | `M1U0I1E0`、`M1U0I1E1`保留原有高权重寻找/邀请窗口，结束时回落到上述小幅追踪 |
+| 回应窗口或回应循环 | `M2U0I0E0`、`M2U0I0E1`、`M2U0I1E0`、`M2U0I1E1`、`M2U1I1E0`、`M2U1I1E1` |
+| 触摸安全门控的低权重追踪 | `M3U0I1E1`、`M3U1I1E0`；只允许肚子或左右手触摸，头部/脸颊/后脑等触摸不转头 |
+| 半梦半醒/陪伴/偷看 | `M4U0I1E0`、`M4U0I1E1`、`M4U1I1E0`、`M4U1I1E1` |
+| 显式关闭 | `M2U1I0E0`、`M2U1I0E1`、`M3U0I0E0`、`M3U0I0E1`、`M3U0I1E0`、`M3U1I0E0`、`M3U1I0E1`、`M3U1I1E1`、`M4U0I0E0`、`M4U0I0E1`、`M4U1I0E0`、`M4U1I0E1` |
+
+其中“温和找人”按搜索反方向、转向人脸、锁定、释放四段重定向；谨慎/害羞动作只在原动画看回用户的窗口追踪；安静/犹豫陪伴会周期性移开视线，避免持续凝视。当前动作库只有 `M1U0I0E0`、`M1U0I1E0`、`M1U0I1E1` 含BVH，因此其余5个M1要等动作资源补齐后才会实际产生尾段追踪。目标方位先做0.35秒滤波，首次捕获用0.25秒渐入；短暂丢脸保持0.30秒，再用0.35秒回到原BVH。目标限制为yaw ±25°、pitch ±22°。`SAFETY_OVERRIDE` 与 `COMMAND_STOP` 不添加面部追踪。
+
+`EyeGazeController` 在每帧从三种注视来源中择一。人脸追踪窗口有效时优先锁定用户，复用上述目标滤波、首次捕获、丢脸保持、渐退回中和安全关闭结果；M1尾段的头部追踪权重达到0.4时，眼睛已达到完整人脸注视幅度。`M1U0I1E0` 的 `search-away` 阶段仍跟随原动画观察方向，从 `search-turn-to-face` 开始切换为用户锁定。
+
+没有有效人脸锁定时，全部8个M1以及 `M2U1I0E0`、`M2U1I0E1` 按当前原动画头部姿态移动瞳孔：`x = -yaw_deg × 1.4`，限于±18像素；`y = -pitch_deg × 0.7`，限于±10像素。这样左右转头、抬头和低头观察环境时，视线与动作方向一致。其余M2、全部M3/M4保持回中；`M4U1I1E0` 装睡偷看只保留原有的人脸追踪窗口，不额外跟随动画头部。缺少BVH、`SAFETY_OVERRIDE`、`COMMAND_STOP` 或禁用注视时同样回中。
+
+用户锁定范围扩大为水平±48像素、垂直±22像素，明显大于环境观察幅度。环境方向、人脸锁定和正常回中共享0.18秒指数输出滤波，因此目标来源切换时会从当前眼位连续过渡，不会跳到新坐标；`SAFETY_OVERRIDE`、`COMMAND_STOP`、禁用和进程退出仍立即归零。当前两眼同向移动，但状态和ROS协议仍分别保留左右眼四个轴，方便以后实现独立眼神。表情接收端只允许移动Lottie顶层精确命名的 `常态左眼`、`常态右眼`，闭眼、睡觉、开心弯眼、晕眩叉眼等其他图层保持原动画。`output_snapshot.json` 的 `gaze.source` 会标记当前目标使用 `face`、`authored` 或 `center`；`left_x/...` 是滤波后的实际输出，`target_left_x/...` 是尚未滤波的目标，同时提供 `smoothing_active`、人脸增益与原动画角度诊断。
+
+### M3触摸位置响应
+
+`src/bangboo_agent/touch_interaction.py` 在面部追踪之后、机械方向换算之前，根据M3语义和触摸位置对原BVH叠加小幅pitch/roll/yaw。左右以操作者看到的画面和实体机实际侧倾为准：画面左侧对应正 `yaw_link` 和正 `roll_link`，画面右侧对应两个轴的负方向。
+
+| M3语义 | 动作 | 位置响应 |
+|---|---|---|
+| 接受/享受 | `M3U0I0E0`、`M3U0I0E1`、`M3U0I1E0`、`M3U0I1E1` | 以横滚为主向触摸侧倾靠，只伴随少量偏航；抚摸融化/享受互动幅度最大，为roll 10°、yaw 3° |
+| 不适/回避 | `M3U1I0E0`、`M3U1I0E1`、`M3U1I1E1` | 以横滚为主向触摸反方向倾离；短促回避最明显，为roll 14°、yaw 4° |
+| 害羞接受 | `M3U1I1E0` | `entry`先轻微躲开，`loop`再小幅靠近，`exit`渐退 |
+
+左右脸、左右手、左右屁股参与侧向响应；手和屁股位于较低处，靠近时会同时向下看，回避时抬头。正脸、头顶、后脑和肚子没有可判定的画面左右方向，保持原BVH。0.25秒滤波负责触摸侧切换和姿态渐变；松手后会锁存最后一次位置直到当前M3结束。若睡眠唤醒桥接暂时隔开了触摸与M3，最近5秒的位置仍可被新M3继承。动作切换时使用MotionPlayer混合权重，避免旧位置偏移被重复叠加。
+
 M1在20秒互动窗口内保持M1，不因单次动作结束而提前切换到M4。带`loop`段的M1会持续重复自身循环段；只有一次性BVH的M1播放结束后保持末帧，并按上一段规则混入最多50%的`M4U0I0E1`待机循环。M2/M3持续期间会刷新窗口；达到20秒后立即进入M4，持续存在的同一M1信号不会立刻重新触发。发生M2/M3、人物离开后重新出现，或锁定后出现一次新的目光对视上升沿（`eye_contact: false → true`）时解除锁定并重新计时；锁定前已经持续为True的对视不会立即解锁。没有BVH的M1没有可保持的末帧或循环段，输出快照会明确标记为`unavailable`。
 
 ### 实际ROS2发布格式
@@ -272,11 +311,16 @@ M1在20秒互动窗口内保持M1，不因单次动作结束而提前切换到M4
 | 身体3电机 | `/body_control/target` | `yaw roll pitch`，弧度 | 100 Hz |
 | 双耳4电机 | `/ear_servo/target` | `left_roll left_pitch right_roll right_pitch duration`，角度 | 10 Hz |
 | 表情屏 | `/esp32/display_command` | `image <PNG绝对路径>`、`lottie <JSON绝对路径> <帧号>` 或 `clear` | 变化时，最高30 Hz |
+| 双眼注视 | `/esp32/gaze_command` | `gaze <left_x> <left_y> <right_x> <right_y>`，最终面屏像素 | 30 Hz持续发布 |
 | 扬声器 | `/esp32/speaker_command` | `play <MP3绝对路径>` 或 `stop` | 动作变化或退出时 |
 
 PNG命令仅保留协议兼容；当前27个可播放动作均输出 Lottie。Lottie命令每当解析出的源码帧变化时发送，接收端应加载JSON并将动画直接定位到给定绝对帧；路径可能包含中文，帧号是最后一个空格后的十进制整数。
 
-共享普通 Lottie 是25 FPS，现有BVH均为约23.9998 FPS。`source_time` 通过动作帧时间计算源码帧，`fit` 通过动作区间计算过渡帧；两者始终由 BVH 主动 seek，并不让25 FPS时钟自行播放。真实ESP32或其主机桥接节点需另行适配该命令，本轮未修改ESP32工程。
+注视坐标基于最终 `640×262` 面屏画布，X向右为正、Y向下为正。协议总范围为 `left_x/right_x ∈ [-48, 48]`、`left_y/right_y ∈ [-22, 22]`；其中环境观察通常只使用±18/±10像素，人脸锁定可使用完整范围。发送值固定保留三位小数。当前控制器给左右眼写入相同值，但接收端必须独立解析和保存四个值，不应自行合并字段。`/esp32/display_command` 的既有格式没有改变；接收端将最新 gaze 状态叠加到当前 Lottie 帧，只平移 `常态左眼`、`常态右眼` 两个顶层图层。
+
+Agent以30 Hz重复发布当前注视值，包括回中时的四个零，并在正常退出时额外发送一次 `gaze 0.000 0.000 0.000 0.000`。实体ESP32或主机桥接节点还必须实现失联保护：超过0.25秒未收到合法 gaze 命令，立即把四轴视为零；畸形、非有限值应拒绝，越界有限值应限幅。该超时只归中瞳孔，不停止当前Lottie或改变动作。
+
+共享普通 Lottie 是25 FPS，现有BVH均为约23.9998 FPS。`source_time` 通过动作帧时间计算源码帧，`fit` 通过动作区间计算过渡帧；两者始终由 BVH 主动 seek，并不让25 FPS时钟自行播放。真实ESP32或其主机桥接节点需实现上述 display 与 gaze 两个独立话题；本仓库提供发布端、网页参考接收端和完整解析规则，不包含ESP32固件工程。
 
 动作专用 Lottie 均为25 FPS，现有BVH约为24 FPS；运行时不按两个时钟换算，而是使用动作全局帧号直接 seek。单段 BVH 的全局起点为0；分段 BVH 从文件名中的范围起点继续，例如 `M3U1I1E0` 从0、108、168帧继续，`M3U1I1E1` 从0、122、182帧继续，`M4U0I0E0` 从0、22、208帧继续，`M4U0I1E0` 从0、110、287帧继续。这样既避免循环段跳回表情第0帧，也保证睡眠唤醒直接从半梦半醒渐出表情第287帧开始。超过 Lottie 最后一个合法帧时保持末帧。`output_snapshot.json` 的 `display` 会记录 `motion_frame`、`motion_start_frame`、`action_frame`、源码帧率、实际驱动帧率和末帧策略。
 
@@ -324,7 +368,7 @@ right_pitch= +degrees(rightear_pitch_link)
 - 运行完整B/C/D、决策、动作解析和软件输出。
 - 写入全部runtime快照。
 - 提供HTTP API和视觉JPEG。
-- **不创建ROS2发布器，不向7电机、表情屏或扬声器发布。**
+- **不创建ROS2发布器，不向7电机、表情屏、双眼注视或扬声器发布。**
 
 真实发布：
 
@@ -338,10 +382,10 @@ right_pitch= +degrees(rightear_pitch_link)
 - 身体3电机及双耳4电机方向。
 - CAN/串口接收节点和topic名称。
 - 耳朵机械限位，尤其是右耳roll正方向。
-- ESP32表情、扬声器节点。
+- ESP32表情、注视、扬声器节点。
 - 独立急停和接收端命令超时保护。
 
-网页仿真也订阅相同四个ROS2话题。若实体接收节点同时运行，两者都会收到命令。
+网页仿真也订阅相同五个ROS2输出话题。若实体接收节点同时运行，两者都会收到命令。
 
 ## 12. 本地模型、CUDA和媒体环境
 
@@ -379,11 +423,12 @@ right_pitch= +degrees(rightear_pitch_link)
 | `[paths]` | 动作库只读路径、runtime写入目录和私有用户库目录 |
 | `[camera]` | 启用、设备、镜像/旋转、模型、JPEG质量和重连退避 |
 | `[audio_input]` | ALSA设备、采样、VAD/ASR、模型、线程和语句时长 |
-| `[user_library]` | 身份功能开关、是否存照片、容量、匹配/注册门槛、SFace节流和结果TTL |
+| `[user_library]` | 身份功能开关、是否存照片、容量、匹配/注册门槛、SFace人脸框重现触发/失败重试和结果TTL |
 | `[physical_input]` | D线生产默认、仿真topic、发布频率和0.5秒输入超时 |
 | `[coordinator]` | 汇总频率、B/C/D TTL与快照心跳 |
 | `[decision]` | 决策调用频率和输入TTL；其余字段为保留项 |
-| `[output]` | 硬件门、播放/发布频率、静止段待机混合、滤波、限制前过渡和topic |
+| `[face_tracking]` | 逐动作人脸跟踪、目标滤波/回中、头部角度限制和瞳孔像素限制 |
+| `[output]` | 硬件门、播放/发布频率、静止段待机混合、滤波、限制前过渡和各输出topic |
 | `[api]` | 只读HTTP监听地址和端口 |
 | `[supervisor]` | 子进程重启退避和关停超时 |
 
@@ -431,6 +476,12 @@ cd Agent
 ./start.sh
 ```
 
+Agent在CLI入口持有项目级 `runtime/agent.lock`。第二次以完全相同的有效配置启动时，
+不会再创建摄像头、API或其他worker，而是打印已有PID/实例ID并以状态码0复用现有系统。
+硬件门、物理仿真、摄像头、音频、API、ROS Domain、配置内容或 `--duration` 任一不同，
+都会列出差异并拒绝启动；不会静默把普通模式当成硬件模式。进程崩溃后内核会自动释放
+文件锁，下一次启动可覆盖陈旧实例信息。
+
 ### 实际ROS2发布
 
 ```bash
@@ -476,6 +527,7 @@ ros2 topic info /body_control/target
 ros2 topic echo /body_control/target
 ros2 topic echo /ear_servo/target
 ros2 topic echo /esp32/display_command
+ros2 topic echo /esp32/gaze_command
 ros2 topic echo /esp32/speaker_command
 ros2 topic echo /bangboo/simulation/physical_input
 ```
@@ -488,15 +540,17 @@ ros2 topic echo /bangboo/simulation/physical_input
 
 | 文件 | 唯一写入者 | 内容 |
 |---|---|---|
+| `agent.lock` | Agent父进程 | 项目级单实例锁；文件保留为空是正常现象，锁只在进程运行期间由内核持有 |
+| `agent_instance.json` | Agent父进程 | 当前PID、实例ID、有效启动模式和父进程心跳；正常退出时删除 |
 | `perception_snapshot.json` | Coordinator | B/C/D数据、可用性、新鲜度和序号 |
 | `decision_snapshot.json` | Decision service | M、E/U/I、动作、事件和输入时效 |
-| `output_snapshot.json` | Output service | 软件/硬件模式、BVH阶段、7轴目标、结构化 `display` 表情状态和音频；PNG继续提供兼容字段 `expression_path` |
+| `output_snapshot.json` | Output service | 实例ID、软件/硬件模式、BVH阶段、7轴目标、`face_tracking`目标状态、四轴 `gaze` 像素偏移、`touch_interaction`触摸位置响应、结构化 `display` 表情状态和音频；PNG继续提供兼容字段 `expression_path` |
 
 只读HTTP服务默认监听 `127.0.0.1:8878`：
 
 | 方法与路径 | 内容 |
 |---|---|
-| `GET /healthz` | output快照是否存在且小于2秒 |
+| `GET /healthz` | Agent实例身份、父进程心跳，以及同一实例的output快照是否小于2秒 |
 | `GET /api/v1/perception` | 感知快照 |
 | `GET /api/v1/decision` | 决策快照 |
 | `GET /api/v1/output` | 输出快照 |
@@ -530,9 +584,9 @@ cd /home/zero/桌面/bangboo_sitting_sp/仿真
 ROS_DOMAIN_ID=77 ./start.sh
 ```
 
-仿真默认读取Agent的 `127.0.0.1:8878` API，订阅四个ROS2输出topic，并向 `/bangboo/simulation/physical_input` 发布D线触摸心跳。B线视频只在B面板显示；DECISION面板展示判定证据但不重复视频。“结束仿真”会先释放触摸再停止仿真服务，不会停止Agent。
+仿真默认读取Agent的 `127.0.0.1:8878` API，订阅五个ROS2输出topic，并向 `/bangboo/simulation/physical_input` 发布D线触摸心跳。B线视频只在B面板显示；DECISION面板展示判定证据但不重复视频。“结束仿真”会先释放触摸再停止仿真服务，不会停止Agent。
 
-如果只需要检查感知/决策JSON和B线画面，不需要ROS2模型动作，可使用普通 `./start.sh` 启动Agent；此时仿真能看到API数据，但收不到四个ROS2输出topic。
+如果只需要检查感知/决策JSON和B线画面，不需要ROS2模型动作，可使用普通 `./start.sh` 启动Agent；此时仿真能看到API数据，但收不到五个ROS2输出topic。
 
 ## 17. 可替换接口
 
@@ -603,7 +657,10 @@ arecord -D default -f S16_LE -r 16000 -c 1 -d 3 /tmp/mic-test.wav
 
 ### `Address already in use`
 
-默认8878已被旧Agent占用。查找并停止旧实例，或修改 `[api].port`；网页仿真也要同步指定新的 `--agent-api`。
+新启动入口会在创建任何worker前拦截重复Agent：同模式直接复用，不同模式明确拒绝。
+若仍出现该错误，8878通常由旧版本Agent或非Agent进程占用；当前入口会同步失败，不会再让
+Supervisor每8秒重启API。查明占用者后停止它，或修改 `[api].port`，同时给网页仿真传入
+对应的 `--agent-api`。
 
 ### `/opt/ros/jazzy/setup.bash: AMENT_TRACE_SETUP_FILES: 未绑定的变量`
 

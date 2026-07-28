@@ -34,7 +34,14 @@ TOPICS = {
     "body": "/body_control/target",
     "ears": "/ear_servo/target",
     "display": "/esp32/display_command",
+    "gaze": "/esp32/gaze_command",
     "speaker": "/esp32/speaker_command",
+}
+GAZE_LIMITS = {
+    "left_x": (-48.0, 48.0),
+    "left_y": (-22.0, 22.0),
+    "right_x": (-48.0, 48.0),
+    "right_y": (-22.0, 22.0),
 }
 TOUCH_INPUT_TOPIC = "/bangboo/simulation/physical_input"
 TOUCH_AREAS = (
@@ -44,6 +51,7 @@ TOUCH_AREAS = (
 FORCE_TOUCH_AREAS = {"head_top", "head_back", "belly"}
 TOUCH_HEARTBEAT_TTL_SECONDS = 0.45
 ROS_CHANNEL_FRESH_SECONDS = 1.5
+GAZE_FRESH_SECONDS = 0.25
 ROS_WATCHDOG_STALE_SECONDS = 3.0
 ROS_WATCHDOG_RESTART_COOLDOWN_SECONDS = 5.0
 ROS_WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
@@ -97,6 +105,19 @@ def ears_to_model(payload: str) -> tuple[dict, dict, float | None]:
         "rightear_roll_link": clamp(math.radians(right_roll), JOINT_LIMITS["rightear_roll_link"]),
     }
     return physical, model, transition
+
+
+def gaze_from_command(payload: str) -> dict[str, float]:
+    tokens = payload.replace(",", " ").split()
+    if len(tokens) != 5 or tokens[0].lower() != "gaze":
+        raise ValueError("expected 'gaze <left_x> <left_y> <right_x> <right_y>'")
+    values = [float(value) for value in tokens[1:]]
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("gaze contains a non-finite number")
+    return {
+        name: clamp(value, GAZE_LIMITS[name])
+        for name, value in zip(GAZE_LIMITS, values)
+    }
 
 
 def resolve_asset(root: Path | tuple[Path, ...], candidate: str, suffix: str) -> Path:
@@ -213,6 +234,8 @@ class SimulationState:
         self.expression_metadata: dict | None = None
         self.expression_asset_version = 0
         self.expression_frame_sequence = 0
+        self.expression_gaze = {name: 0.0 for name in GAZE_LIMITS}
+        self.expression_gaze_sequence = 0
         self.audio_path: Path | None = None
         self.audio_version = 0
         self.agent_perception: dict | None = None
@@ -373,6 +396,17 @@ class SimulationState:
             with self.lock:
                 self._channel("display", payload, f"{type(error).__name__}: {error}")
 
+    def update_gaze(self, payload: str) -> None:
+        try:
+            gaze = gaze_from_command(payload)
+            with self.lock:
+                self.expression_gaze = gaze
+                self.expression_gaze_sequence += 1
+                self._channel("gaze", payload)
+        except Exception as error:
+            with self.lock:
+                self._channel("gaze", payload, f"{type(error).__name__}: {error}")
+
     def update_speaker(self, payload: str) -> None:
         try:
             command, _, argument = payload.strip().partition(" ")
@@ -471,9 +505,13 @@ class SimulationState:
                 item["topic"] = TOPICS[name]
                 item["age_seconds"] = (None if value["monotonic_at"] is None
                                        else round(max(0.0, now - value["monotonic_at"]), 3))
+                fresh_seconds = (
+                    GAZE_FRESH_SECONDS if name == "gaze"
+                    else ROS_CHANNEL_FRESH_SECONDS
+                )
                 item["fresh"] = (
                     item["age_seconds"] is not None
-                    and item["age_seconds"] < ROS_CHANNEL_FRESH_SECONDS
+                    and item["age_seconds"] < fresh_seconds
                 )
                 channels[name] = item
             targets = [self.joints[name] for name in JOINT_NAMES]
@@ -483,6 +521,11 @@ class SimulationState:
                 if fallback is not None:
                     targets = fallback
                     target_source = "agent_api_fallback"
+            effective_gaze = (
+                self.expression_gaze
+                if channels["gaze"]["received"] and channels["gaze"]["fresh"]
+                else {name: 0.0 for name in GAZE_LIMITS}
+            )
             return {
                 "schema_version": 1, "updated_at": time.time(),
                 "joint_names": list(JOINT_NAMES),
@@ -501,6 +544,10 @@ class SimulationState:
                     "asset_version": self.expression_asset_version,
                     "frame_sequence": self.expression_frame_sequence,
                     "frame": self.expression_frame,
+                    "gaze": {
+                        **effective_gaze,
+                        "sequence": self.expression_gaze_sequence,
+                    },
                     **(self.expression_metadata or {}),
                     "url": (f"/api/expression?v={self.expression_asset_version}"
                             if self.expression_path else None),
@@ -531,6 +578,7 @@ def create_ros_node(state: SimulationState):
             self.create_subscription(String, TOPICS["body"], lambda msg: state.update_body(msg.data), 10)
             self.create_subscription(String, TOPICS["ears"], lambda msg: state.update_ears(msg.data), 10)
             self.create_subscription(String, TOPICS["display"], lambda msg: state.update_display(msg.data), 10)
+            self.create_subscription(String, TOPICS["gaze"], lambda msg: state.update_gaze(msg.data), 10)
             self.create_subscription(String, TOPICS["speaker"], lambda msg: state.update_speaker(msg.data), 10)
             self.touch_publisher = self.create_publisher(String, TOUCH_INPUT_TOPIC, 10)
             self.create_timer(0.05, self._publish_touch_input)
@@ -711,37 +759,26 @@ class WebContext:
         self.state = state
         self.agent_api = agent_api.rstrip("/")
         self.stopping = False
-        self.vision_condition = threading.Condition()
+        self.vision_lock = threading.Lock()
         self.vision_frame: bytes | None = None
         self.vision_captured_at: str | None = None
         self.vision_error: str | None = "waiting for Agent video"
 
     def update_vision(self, frame: bytes | None, captured_at: str | None,
                       error: str | None) -> None:
-        with self.vision_condition:
+        with self.vision_lock:
             if frame is not None:
                 self.vision_frame = frame
                 self.vision_captured_at = captured_at
             self.vision_error = error
-            self.vision_condition.notify_all()
 
     def vision_snapshot(self) -> tuple[bytes | None, str | None, str | None]:
-        with self.vision_condition:
-            return self.vision_frame, self.vision_captured_at, self.vision_error
-
-    def wait_vision(self, after: str | None, timeout: float = 1.0):
-        with self.vision_condition:
-            self.vision_condition.wait_for(
-                lambda: self.stopping or (self.vision_frame is not None and
-                                           self.vision_captured_at != after),
-                timeout=timeout,
-            )
+        with self.vision_lock:
             return self.vision_frame, self.vision_captured_at, self.vision_error
 
     def stop(self) -> None:
-        with self.vision_condition:
+        with self.vision_lock:
             self.stopping = True
-            self.vision_condition.notify_all()
 
 
 class SimulationHandler(SimpleHTTPRequestHandler):
@@ -749,7 +786,7 @@ class SimulationHandler(SimpleHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/state", "/api/vision-stream"}:
+        if path not in {"/api/state", "/api/vision-frame"}:
             super().log_message(format, *args)
 
     @property
@@ -797,31 +834,6 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             self.send_header("X-Bangboo-Captured-At", captured_at)
         self.end_headers(); self.wfile.write(frame)
 
-    def _vision_stream(self) -> None:
-        boundary = b"bangboo-frame"
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type",
-                         "multipart/x-mixed-replace; boundary=bangboo-frame")
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        previous = None
-        while not self.context.stopping:
-            frame, captured_at, _ = self.context.wait_vision(previous, timeout=1.0)
-            if frame is None or captured_at == previous:
-                continue
-            stamp = (captured_at or "").encode("ascii", errors="replace")
-            headers = (boundary.join((b"--", b"\r\n")) +
-                       b"Content-Type: image/jpeg\r\n" +
-                       f"Content-Length: {len(frame)}\r\n".encode("ascii") +
-                       b"X-Bangboo-Captured-At: " + stamp + b"\r\n\r\n")
-            try:
-                self.wfile.write(headers); self.wfile.write(frame); self.wfile.write(b"\r\n")
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                return
-            previous = captured_at
-
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/api/state":
@@ -847,8 +859,6 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             self._asset(asset, "audio/mpeg"); return
         if path == "/api/vision-frame":
             self._vision_frame(); return
-        if path == "/api/vision-stream":
-            self._vision_stream(); return
         super().do_GET()
 
     def do_POST(self) -> None:

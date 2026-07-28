@@ -37,8 +37,8 @@ h2 { margin-top: 3px; font-size: 15px; }
 .line-tag.decision { color: #c6a8ff; }
 .line-tag.output { color: #75e7b1; }
 .vision-frame { position: relative; aspect-ratio: 16 / 9; overflow: hidden; background: #050a0d; border: 1px solid #243943; border-radius: 9px; }
-.vision-frame img { width: 100%; height: 100%; display: none; object-fit: contain; }
-.vision-frame img.visible { display: block; }
+.vision-frame canvas { width: 100%; height: 100%; display: none; object-fit: contain; }
+.vision-frame canvas.visible { display: block; }
 #vision-placeholder { position: absolute; inset: 0; padding: 20px; display: grid; place-items: center; color: #77909b; text-align: center; font-size: 11px; line-height: 1.55; }
 .compact-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
 .metrics > div { min-width: 0; padding: 8px; background: #0a151a; border-radius: 7px; }
@@ -114,7 +114,20 @@ h2 { margin-top: 3px; font-size: 15px; }
 .expression-surface img, #expression-lottie { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
 .expression-surface img { object-fit: contain; }
 .expression-surface img.visible, #expression-lottie.visible { display: block; }
-#expression-lottie canvas { width: 100% !important; height: 100% !important; display: block; }
+#expression-lottie { overflow: hidden; isolation: isolate; }
+#expression-lottie .expression-lottie-pass {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+  display: block;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+}
+#expression-lottie .expression-lottie-eye {
+  transition: transform 80ms linear;
+  will-change: transform;
+}
 .audio-output { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-content: center; }
 .audio-output > span, .audio-output small { color: #78909a; font-size: 9px; }
 .audio-output strong { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
@@ -178,7 +191,7 @@ h2 { margin-top: 3px; font-size: 15px; }
 .decision-flow span { color: #81789a; font-size: 7px; }
 .decision-flow strong { margin-top: 3px; color: #d7cdea; font-size: 9px; }
 .decision-flow > b { align-self: center; color: #655b7a; font-size: 9px; }
-.vision-frame img { transform: translateZ(0); will-change: contents; }
+.vision-frame canvas { transform: translateZ(0); will-change: contents; }
 
 @media (max-width: 560px) {
   .card-tools .mini-status { max-width: 105px; overflow: hidden; text-overflow: ellipsis; }
