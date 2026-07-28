@@ -34,9 +34,40 @@ class StateApiHandler(BaseHTTPRequestHandler):
         if path == "/healthz":
             output = read_json(runtime / "output_snapshot.json", {}) or {}
             age = time.monotonic() - float(output.get("monotonic_at", 0.0))
-            healthy = bool(output) and age < 2.0
-            self._reply(HTTPStatus.OK if healthy else HTTPStatus.SERVICE_UNAVAILABLE,
-                        {"ok": healthy, "output_age_seconds": round(age, 3) if output else None})
+            instance_path = getattr(self.server, "instance_state_path", None)
+            instance = read_json(instance_path, {}) if instance_path else {}
+            heartbeat_age = (
+                time.monotonic() - float(instance["heartbeat_monotonic"])
+                if instance and "heartbeat_monotonic" in instance
+                else None
+            )
+            identity_ok = (
+                True
+                if not instance_path
+                else bool(instance)
+                and instance.get("status") == "running"
+                and heartbeat_age is not None
+                and heartbeat_age < 2.5
+                and output.get("instance_id") == instance.get("instance_id")
+            )
+            healthy = bool(output) and age < 2.0 and identity_ok
+            self._reply(
+                HTTPStatus.OK if healthy else HTTPStatus.SERVICE_UNAVAILABLE,
+                {
+                    "ok": healthy,
+                    "service": "bangboo-agent",
+                    "instance_id": instance.get("instance_id"),
+                    "pid": instance.get("pid"),
+                    "mode_id": instance.get("mode_id"),
+                    "instance_status": instance.get("status"),
+                    "output_age_seconds": round(age, 3) if output else None,
+                    "instance_heartbeat_age_seconds": (
+                        round(heartbeat_age, 3)
+                        if heartbeat_age is not None
+                        else None
+                    ),
+                },
+            )
             return
         if path == "/api/v1/vision-frame":
             lock = getattr(self.server, "video_lock", None)
@@ -79,6 +110,8 @@ def api_worker(config: dict, stop_event, video_queue=None) -> None:
     server = ThreadingHTTPServer((api["host"], int(api["port"])), StateApiHandler)
     server.timeout = 0.05
     server.runtime = Path(config["paths"]["runtime"])
+    state_path = config.get("_instance", {}).get("state_path")
+    server.instance_state_path = Path(state_path) if state_path else None
     server.asset_summary = ActionLibrary(config["paths"]["action_library"]).summary()
     server.video_lock = threading.Lock()
     server.video_frame = None

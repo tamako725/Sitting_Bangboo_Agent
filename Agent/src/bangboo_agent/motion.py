@@ -677,6 +677,7 @@ class MotionPlayer:
     def sample(self, now: float) -> dict:
         terminal_hold_seconds = 0.0
         frame_count = 0
+        motion_blend_weight = 1.0
         if self.code in {None, "SAFETY_OVERRIDE", "COMMAND_STOP"}:
             pose, phase, frame, fps, path = np.zeros(7), "safe", 0, 100.0, None
             frame_position = 0.0
@@ -736,12 +737,26 @@ class MotionPlayer:
             ratio = np.clip((now - self.blend_at) / self.blend_seconds, 0.0, 1.0)
             smooth = ratio * ratio * (3.0 - 2.0 * ratio)
             pose = self.blend_from + smooth * (pose - self.blend_from)
+            motion_blend_weight = float(smooth)
         self.last_pose = np.asarray(pose, dtype=np.float64)
         return {"code": self.code, "variant": self.variant,
                 "audio_code": self.audio_override_code or self.code, "phase": phase,
                 "frame": int(frame), "frame_count": int(frame_count), "fps": float(fps),
                 "motion_path": str(path) if path else None, "joints": self.last_pose.copy(),
+                "motion_blend_weight": motion_blend_weight,
                 **overlay}
+
+    def commit_output_pose(self, pose: np.ndarray) -> None:
+        """Remember the actual displayed pose after caller-side overlays.
+
+        Action activation uses ``last_pose`` as its blend origin. Committing
+        spatial attention here keeps the next action continuous with what the
+        robot was physically displaying, rather than with the unmodified BVH.
+        """
+        value = np.asarray(pose, dtype=np.float64)
+        if value.shape != (len(JOINT_NAMES),) or not np.isfinite(value).all():
+            raise ValueError("output pose must contain seven finite joint values")
+        self.last_pose = np.clip(value, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1])
 
 
 def _png_expression_frame(library: ActionLibrary, sample: dict) -> Path | None:

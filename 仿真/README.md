@@ -11,20 +11,21 @@
 | 头部3电机 | ROS2 `/body_control/target` | 模型 pitch/roll/yaw |
 | 双耳4电机 | ROS2 `/ear_servo/target` | 左右耳 pitch/roll |
 | 动态表情 | ROS2 `/esp32/display_command` | PNG 或逐帧 Lottie 面屏贴图和 OUTPUT 预览 |
+| 双眼注视 | ROS2 `/esp32/gaze_command` | 在 Lottie 与3D模型面屏中平移常态左右眼 |
 | 音频 | ROS2 `/esp32/speaker_command` | 主机扬声器播放；可选浏览器播放 |
 | B线识别画面 | Agent `/api/v1/vision-frame` | 左右镜像后的识别标注画面 |
-| 人脸方向参考 | Agent B线 `face_target_screen` | 机器人前方0.65米方向球；0.15秒平滑，丢脸0.5秒后隐藏 |
+| 人脸方向参考 | Agent B线 `face_target_screen` | 机器人前方0.65米方向球；0.15秒平滑，丢脸0.5秒后隐藏；正式Agent按逐动作策略把同一方向叠加到头部输出 |
 | B/C/D感知状态 | Agent `/api/v1/perception` | 视觉、ASR、声音电平和线路健康度 |
 | 决策状态 | Agent `/api/v1/decision` | M与原因、E/U/I分维度来源、刺激、身份调制、候选及最终动作 |
-| 输出状态 | Agent `/api/v1/output` | BVH阶段、7轴目标、表情和音频路径 |
+| 输出状态 | Agent `/api/v1/output` | BVH阶段、7轴目标、表情、注视偏移和音频路径 |
 | D线抚摸输入 | ROS2 `/bangboo/simulation/physical_input` | 10个模型热点；头顶、后脑勺、肚子含力度；六轴IMU固定为零 |
 
-只有使用 `--enable-hardware` 启动 Agent 时，四个ROS2输出话题才会发布。该参数同时允许真实硬件订阅者接收命令，因此联调前应确认机械空间和急停状态，或确保实体电机、耳朵及ESP32接收节点未连接。
+只有使用 `--enable-hardware` 启动 Agent 时，五个ROS2输出话题才会发布。该参数同时允许真实硬件订阅者接收命令，因此联调前应确认机械空间和急停状态，或确保实体电机、耳朵及ESP32接收节点未连接。
 
 ## 目录组成
 
-- `src/simulation_server.py`：四个ROS2输出topic订阅、D线触摸topic发布、Agent只读API代理、MJPEG共享缓存、表情/音频校验和结束接口。
-- `src/main.js`：五个监控面板、3D触摸热点、50 Hz 状态轮询、视频流、浏览器音频和结束按钮。
+- `src/simulation_server.py`：五个ROS2输出topic订阅、D线触摸topic发布、Agent只读API代理、JPEG单帧缓存、表情/注视/音频校验和结束接口。
+- `src/main.js`：五个监控面板、3D触摸热点、20 Hz 状态轮询、10 FPS视频单帧拉取、浏览器音频和结束按钮。
 - `src/expression-display.js`：兼容 PNG 的 Lottie Canvas 加载、逐帧定位和预览渲染。
 - `src/face-display.js`：将 PNG 或 Lottie Canvas 同步到机器人面屏的 Three.js CanvasTexture。
 - `src/styles.css`：网页布局和可缩小面板样式。
@@ -81,8 +82,9 @@ B线、C线、D线、DECISION、OUTPUT五个监控窗都可以独立缩小和恢
 - **B线**：唯一的视频窗口，显示Agent共享的标注JPEG、视觉字段，以及脱敏身份标签、友好度、熟悉度、注册状态和档案版本；不显示人脸特征、session或内部用户ID。
 - **C线**：显示ASR文本、语音情绪、语义意图、VAD/声音电平及线路状态。
 - **D线**：显示屏作为正脸/脑袋前部，另有左右侧脸、头顶、后脑勺、肚子、左右屁股和左右手，共10个按钮及同位置3D热点。头顶、后脑勺和肚子使用0–1力度滑杆；其他位置仅提供区域与持续时间。按住期间每100毫秒发送心跳，后端超过0.5秒未收到时自动释放。`M3U0I0E0` 中，后脑勺和左右屁股播放后摸变体，其他触摸点播放前摸变体。
+- M3位置响应以触摸点所在侧为准：接受/享受动作主要通过头部横滚向左右脸、手或屁股所在侧倾靠，只伴随少量转头；不适/回避/慌张动作则横向倾离该侧，`M3U1I1E0`先躲再靠近。松手后保留最后触摸侧直到M3结束，位置切换使用0.25秒平滑。
 - **DECISION**：显示B/C/D与身份判定证据、感知序号、M判定原因、身份友好度调制、E/U/I数值及分维度氛围/事件来源、本帧刺激、候选动作和最终动作；不重复显示视频。
-- **OUTPUT**：显示7电机输出、动作播放阶段、动态表情和音频状态。
+- **OUTPUT**：显示7电机输出、动作播放阶段、带人脸注视偏移的动态表情和音频状态。
 
 OUTPUT中的“网页声音”默认关闭，需用户点击开启，以符合浏览器自动播放限制。主机声音和网页声音可以同时启用，联调时避免造成重复播放。
 
@@ -100,24 +102,35 @@ Lottie 路径允许包含空格，接收端始终从命令末尾解析帧号。�
 
 切换到另一个 Lottie JSON 时，后端递增 `expression.asset_version`，前端销毁旧实例并加载新源码；同一路径逐帧更新只递增 `frame_sequence`，不会重复下载 JSON。`M1U0I1E0` 的 `ip=0`，原有 0–140 同号锁定及第 140 帧保持行为不受绝对帧修正影响。
 
+双眼注视使用独立的 `/esp32/gaze_command`，不会改变上述显示命令的兼容格式：
+
+```text
+gaze <left_x> <left_y> <right_x> <right_y>
+```
+
+四个值都是最终 `640×262` 面屏画布上的像素偏移，X向右为正、Y向下为正；左右眼水平范围分别为 `[-48, 48]`，垂直范围分别为 `[-22, 22]`。Agent的人脸锁定可以使用完整范围；全部8个M1以及 `M2U1I0E0`、`M2U1I0E1` 在没有锁定用户时跟随原动画头部方向，通常只使用水平±18、垂直±10像素。其余动作保持回中。有限越界值会被限幅，字段缺失、多余字段和 `NaN/Inf` 会整条拒绝。Agent当前让两眼同向移动，但接收端和 `/api/state.expression.gaze` 始终保留四个独立字段。
+
+网页渲染器按原Lottie由底到顶的图层顺序合成，只平移顶层精确名为 `常态左眼`、`常态右眼` 的通道；闭眼、睡觉、开心弯眼、晕眩叉眼等其他图层不动。偏移在Lottie缩放到最终画布后应用，因此单位始终是面屏像素。人脸追踪窗口优先于动作方向，M1尾段40%头部追踪权重已对应完整眼睛锁定幅度；温和寻找动作在移开观察阶段跟随原动画，从转向用户阶段开始锁定。Agent在环境方向、人脸锁定和正常回中之间使用0.18秒指数输出滤波，网页与实体接收端直接渲染收到的连续坐标，不应再次叠加常规平滑；安全停止和接收超时仍立即归中。Agent以30 Hz持续发送当前值和归中零值；仿真超过0.25秒未收到合法 gaze 命令时仅将眼睛归中，同时保留最后payload、计数和错误诊断。实体接收端应实现相同限幅和超时规则。
+
 ## B线识别画面
 
 B线画面在 Agent 中完成处理，仿真只转发，不会再次打开摄像头或二次识别：
 
 - 输入为左右镜像，不是上下颠倒的180°旋转；对应Agent配置为 `camera.rotation_degrees=0`、`camera.mirror_horizontal=true`。
-- 主用户人脸框中心按 `camera.horizontal_fov_degrees=90` 换算为镜像画面中的方位角和俯仰角；垂直FOV按实际画面宽高与方形像素动态推算。
+- 主用户人脸框中心按 `camera.horizontal_fov_degrees=90` 换算为方位角和俯仰角；跟随目标的水平方向已反转（镜像画面右侧输出负方位角，左侧输出正方位角），垂直FOV按实际画面宽高与方形像素动态推算。
 - YOLO在独立子进程中异步运行，单槽队列只保留最新帧；检测框可能相对当前画面有少量异步延迟。
 - 红色粗框表示主用户，绿色细框表示其他人物；人脸使用浅色框和中心点。
 - 顶部三行依次显示人员/主用户、距离/手势、表情/对视/水平目标。
 - 3D场景中的青色圆球固定在距机器人面部0.65米的方向球面上，仅表示人脸方向，不表示真实人脸深度。
+- 机器人是否真正转向该圆球由Agent `output.face_tracking`逐动作策略决定；全部M1在现有BVH尾段以40%权重面向用户，睡觉、普通待机、回避和不适动作仍显式保持原BVH。
 - 人脸关键点、DeepFace、头部方向和Pose的处理顺序与旧 `bombu_live_demo.py` 对齐。
 - JPEG质量由 Agent `camera.jpeg_quality` 控制；设 `camera.share_annotated_frames=false` 会停止共享视频。
 
-后端只拉取一次Agent JPEG并缓存，再通过持久MJPEG连接分发给所有浏览器页面，不会为每个页面重复执行识别。
+后端只拉取一次Agent JPEG并缓存；每个浏览器以10 FPS顺序请求缓存单帧，解码到可复用Canvas后立即关闭`ImageBitmap`。页面不再建立持久MJPEG连接，避免Chrome为连续帧累积共享内存文件描述符；这也不会为每个页面重复执行识别。
 
 ## 资源与安全边界
 
-PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作集` 或其同级共享根目录 `../邦布面部表情Lottie动画`；其他路径、符号链接越界、错误扩展名和不存在的文件都会被拒绝。Lottie 仍只接受自包含 JSON：后端会校验大小、画布、帧率、`ip/op`、命令绝对帧和图层，并拒绝引用外部图片的动画；`.lottie`/dotLottie 容器不在当前协议范围内。资源 HTTP 响应使用固定 MIME 和 `nosniff`。网页仅发布范围固定的仿真D线触觉状态，不能选择动作、写入决策或触发安全状态，所有反应仍经过 Agent 的 M3 决策与输出链路。
+PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作集` 或其同级共享根目录 `../邦布面部表情Lottie动画`；其他路径、符号链接越界、错误扩展名和不存在的文件都会被拒绝。Lottie 仍只接受自包含 JSON：后端会校验大小、画布、帧率、`ip/op`、命令绝对帧和图层，并拒绝引用外部图片的动画；`.lottie`/dotLottie 容器不在当前协议范围内。Gaze命令只接受四个有限数值并再次限幅。资源 HTTP 响应使用固定 MIME 和 `nosniff`。网页仅发布范围固定的仿真D线触觉状态，不能选择动作、写入决策或触发安全状态，所有反应仍经过 Agent 的 M3 决策与输出链路。
 
 浏览器将触摸操作POST到本仿真服务的 `/api/touch-input`，再由后端发布固定 `schema_version=1` 的ROS2 JSON包。该接口不是Agent的 `8878` 只读API。结束仿真时会先发布释放状态。
 
@@ -137,7 +150,7 @@ PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作
 
 ### 模型不动、没有表情或声音
 
-确认 Agent 使用 `--enable-hardware` 启动，并检查四个ROS2话题是否存在。表情/音频还要求当前动作标签在 `../动作集` 中具有匹配资源。Lottie 联调时可检查 `/api/state` 中 `expression.asset_version` 是否只在资源切换时变化，而 `expression.frame_sequence` 是否随逐帧命令递增。
+确认 Agent 使用 `--enable-hardware` 启动，并检查五个ROS2输出话题是否存在。表情/音频还要求当前动作标签在 `../动作集` 中具有匹配资源。Lottie 联调时可检查 `/api/state` 中 `expression.asset_version` 是否只在资源切换时变化、`expression.frame_sequence` 是否随逐帧命令递增，以及 `channels.gaze.fresh` 与 `expression.gaze` 是否持续更新。
 
 仿真内置ROS接收看门狗：当Agent API持续有硬件输出，但body/ears话题超过3秒未更新时，
 会重建ROS node/executor，并在5秒冷却后允许再次尝试。重建期间3D模型临时使用Agent API
@@ -147,7 +160,7 @@ ROS输出新鲜时才返回200。
 
 ### 按下触摸点但D线没有反应
 
-确认 Agent 带 `--physical-simulation` 启动，两个进程使用相同 `ROS_DOMAIN_ID`，并检查 `/bangboo/simulation/physical_input`。此功能不要求 `--enable-hardware`，但没有该硬件门时只能在Agent决策/API中看到M3反应，模型收不到四个输出topic。
+确认 Agent 带 `--physical-simulation` 启动，两个进程使用相同 `ROS_DOMAIN_ID`，并检查 `/bangboo/simulation/physical_input`。此功能不要求 `--enable-hardware`，但没有该硬件门时只能在Agent决策/API中看到M3反应，模型收不到五个输出topic。
 
 ### 画面显示 `cover_camera`
 

@@ -25,7 +25,8 @@ from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS, MotionPlayer,
                                   validate_lottie_animation, validate_lottie_catalog)
 from bangboo_agent.output_service import (ActionAudioTrigger, action_frame,
                                           display_command, display_snapshot,
-                                          load_audio_timing, physical_targets)
+                                          gaze_command, load_audio_timing,
+                                          physical_targets)
 
 
 CONFIG = Path(__file__).parents[1] / "config" / "agent.toml"
@@ -156,6 +157,40 @@ def test_agent_audio_trigger_keeps_undocumented_audio_immediate_and_disabled_rul
     assert command == "stop"
     assert state["status"] == "silent"
     assert state["document_enabled"] is False
+
+
+def test_agent_audio_trigger_cools_down_each_audio_for_five_seconds_without_delayed_replay():
+    trigger = ActionAudioTrigger({})
+    first_audio = Path("voice-a.mp3")
+    second_audio = Path("voice-b.mp3")
+
+    first = {"code": "M1U0I0E0", "variant": None, "frame": 0, "motion_path": None}
+    command, state = trigger.update(first, first_audio, now=100.0)
+    assert command == f"play {first_audio}"
+    assert state["status"] == "triggered"
+
+    repeated = {**first, "code": "M1U0I0E1"}
+    command, state = trigger.update(repeated, first_audio, now=101.0)
+    assert command is None
+    assert state["status"] == "cooldown"
+    assert state["triggered"] is False
+
+    different = {**first, "code": "M1U0I1E0"}
+    command, state = trigger.update(different, second_audio, now=102.0)
+    assert command == f"play {second_audio}"
+    assert state["status"] == "triggered"
+
+    after_cooldown = {**first, "code": "M1U0I1E1"}
+    command, state = trigger.update(after_cooldown, first_audio, now=105.0)
+    assert command == f"play {first_audio}"
+    assert state["status"] == "triggered"
+
+    # A suppressed trigger is dropped, rather than replayed late when its
+    # cooldown expires while the same action remains active.
+    drop_trigger = ActionAudioTrigger({})
+    assert drop_trigger.update(first, first_audio, now=200.0)[0] == f"play {first_audio}"
+    assert drop_trigger.update(repeated, first_audio, now=201.0)[0] is None
+    assert drop_trigger.update(repeated, first_audio, now=206.0)[0] is None
 
 
 def test_bvh_ear_roll_is_reversed_from_bone_local_x(tmp_path):
@@ -436,6 +471,41 @@ def test_display_commands_keep_png_compatibility_and_seek_lottie_by_frame():
     source = inspect.getsource(output_service.output_worker)
     assert 'publisher.send("display", "clear")' in source
     assert load_config(CONFIG)["output"]["display_publish_fps"] == 30.0
+
+
+def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
+    assert gaze_command({
+        "left_x": -12.5,
+        "left_y": 3,
+        "right_x": -11.25,
+        "right_y": -0.0,
+    }) == "gaze -12.500 3.000 -11.250 0.000"
+    assert gaze_command(None) == "gaze 0.000 0.000 0.000 0.000"
+
+    config = load_config(CONFIG)
+    assert config["output"]["gaze_topic"] == "/esp32/gaze_command"
+    assert config["output"]["gaze_publish_fps"] == 30.0
+    assert config["face_tracking"]["gaze_max_x_pixels"] == 48.0
+    assert config["face_tracking"]["gaze_max_y_pixels"] == 22.0
+    assert config["face_tracking"]["gaze_face_full_weight"] == 0.4
+    assert config["face_tracking"]["gaze_smoothing_seconds"] == 0.18
+    assert config["face_tracking"]["gaze_environment_x_gain"] == 1.4
+    assert config["face_tracking"]["gaze_environment_y_gain"] == 0.7
+    assert config["face_tracking"]["gaze_environment_max_x_pixels"] == 18.0
+    assert config["face_tracking"]["gaze_environment_max_y_pixels"] == 10.0
+
+
+def test_gaze_ros_stream_republishes_current_and_zero_offsets():
+    import bangboo_agent.output_service as output_service
+
+    publisher_source = inspect.getsource(output_service.Ros2Publisher)
+    worker_source = inspect.getsource(output_service.output_worker)
+    assert '"gaze": self.node.create_publisher(String, config["gaze_topic"], 2)' \
+        in publisher_source
+    assert 'if started >= next_gaze:' in worker_source
+    assert 'eye_gaze.update(face_tracking_state, sample, now=started)' in worker_source
+    assert 'publisher.send("gaze", gaze_payload)' in worker_source
+    assert 'publisher.send("gaze", gaze_command(None))' in worker_source
 
 
 def test_lottie_validator_rejects_timing_and_shape_errors():

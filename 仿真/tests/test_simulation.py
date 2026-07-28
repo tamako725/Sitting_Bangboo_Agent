@@ -55,7 +55,7 @@ class SimulationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 simulation.resolve_asset(root, "/etc/hosts", ".png")
 
-    def test_state_accepts_all_four_output_channels(self):
+    def test_state_accepts_all_output_channels(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             face = root / "face.png"; face.write_bytes(b"png")
@@ -64,12 +64,87 @@ class SimulationTests(unittest.TestCase):
             state.update_body("0.1 0.2 0.3")
             state.update_ears("1 2 3 4 0.08")
             state.update_display(f"image {face}")
+            state.update_gaze("gaze 8 -4 8 -4")
             state.update_speaker(f"play {audio}")
             snapshot = state.snapshot()
             self.assertTrue(all(item["received"] for item in snapshot["channels"].values()))
             self.assertEqual(snapshot["expression"]["name"], "face.png")
             self.assertEqual(snapshot["expression"]["type"], "image")
+            self.assertEqual(
+                snapshot["expression"]["gaze"],
+                {
+                    "left_x": 8.0,
+                    "left_y": -4.0,
+                    "right_x": 8.0,
+                    "right_y": -4.0,
+                    "sequence": 1,
+                },
+            )
             self.assertEqual(snapshot["audio"]["name"], "voice.mp3")
+
+    def test_gaze_command_clamps_each_eye_axis_and_rejects_invalid_payloads(self):
+        self.assertEqual(
+            simulation.gaze_from_command("gaze 60 -30 -70 28"),
+            {
+                "left_x": 48.0,
+                "left_y": -22.0,
+                "right_x": -48.0,
+                "right_y": 22.0,
+            },
+        )
+        for payload in (
+            "8 -4 8 -4",
+            "look 8 -4 8 -4",
+            "gaze 1 2 3",
+            "gaze 1 2 3 4 5",
+            "gaze nan 0 0 0",
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    simulation.gaze_from_command(payload)
+
+    def test_invalid_gaze_does_not_replace_last_valid_offsets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            state.update_gaze("gaze 9 -3 7 2")
+            state.update_gaze("gaze bad 0 0 0")
+            snapshot = state.snapshot()
+            self.assertEqual(snapshot["expression"]["gaze"]["left_x"], 0.0)
+            self.assertEqual(snapshot["expression"]["gaze"]["right_y"], 0.0)
+            self.assertEqual(state.expression_gaze["left_x"], 9.0)
+            self.assertEqual(state.expression_gaze["right_y"], 2.0)
+            self.assertEqual(snapshot["expression"]["gaze"]["sequence"], 1)
+            self.assertEqual(snapshot["channels"]["gaze"]["count"], 2)
+            self.assertIsNotNone(snapshot["channels"]["gaze"]["error"])
+
+    def test_stale_gaze_returns_to_center_without_losing_channel_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            state.update_gaze("gaze 18 -7 18 -7")
+            received_at = state.channels["gaze"]["monotonic_at"]
+
+            fresh = state.snapshot(now=received_at + 0.1)
+            self.assertTrue(fresh["channels"]["gaze"]["fresh"])
+            self.assertEqual(fresh["expression"]["gaze"]["left_x"], 18.0)
+
+            stale = state.snapshot(
+                now=received_at + simulation.GAZE_FRESH_SECONDS + 0.001)
+            self.assertFalse(stale["channels"]["gaze"]["fresh"])
+            self.assertEqual(
+                stale["expression"]["gaze"],
+                {
+                    "left_x": 0.0,
+                    "left_y": 0.0,
+                    "right_x": 0.0,
+                    "right_y": 0.0,
+                    "sequence": 1,
+                },
+            )
+            self.assertEqual(stale["channels"]["gaze"]["payload"],
+                             "gaze 18 -7 18 -7")
+            self.assertEqual(stale["channels"]["gaze"]["count"], 1)
 
     def test_snapshot_falls_back_to_fresh_agent_targets_when_ros_is_stale(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -318,14 +393,12 @@ class SimulationTests(unittest.TestCase):
             state.update_touch_input({"active": True, "area": "belly", "force": 0.5})
             self.assertEqual(state.physical_input_payload()["touch"]["force"], 0.5)
 
-    def test_vision_relay_cache_is_shared_and_wakes_stream_readers(self):
+    def test_vision_relay_cache_exposes_latest_single_frame(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
             context = simulation.WebContext(state, "http://127.0.0.1:8878")
             context.update_vision(b"jpeg-frame", "123.456", None)
             self.assertEqual(context.vision_snapshot(), (b"jpeg-frame", "123.456", None))
-            self.assertEqual(context.wait_vision(None, timeout=0.01)[:2],
-                             (b"jpeg-frame", "123.456"))
 
     def test_runtime_source_does_not_reference_old_project(self):
         sources = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "src").glob("*.py"))
