@@ -369,6 +369,55 @@ def test_direct_lottie_clamps_exclusive_out_point_to_the_final_frame():
     assert last["end_behavior"] == "hold_last"
 
 
+def test_sleep_loop_holds_last_complete_sleep_eye_frame_until_exit():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M4U0I0E0"]
+    loop_path = next(
+        path for path, phase in zip(assets.motions, assets.phases)
+        if phase == "loop"
+    )
+    loop_motion = library.motion(loop_path)
+    penultimate_loop = display_frame(library, {
+        "code": assets.code,
+        "phase": "loop",
+        "frame": len(loop_motion["targets"]) - 2,
+        "frame_count": len(loop_motion["targets"]),
+        "fps": loop_motion["fps"],
+        "motion_path": str(loop_path),
+    })
+    last_loop = display_frame(library, {
+        "code": assets.code,
+        "phase": "loop",
+        "frame": len(loop_motion["targets"]) - 1,
+        "frame_count": len(loop_motion["targets"]),
+        "fps": loop_motion["fps"],
+        "motion_path": str(loop_path),
+    })
+
+    exit_path = next(
+        path for path, phase in zip(assets.motions, assets.phases)
+        if phase == "exit"
+    )
+    exit_motion = library.motion(exit_path)
+    first_exit = display_frame(library, {
+        "code": assets.code,
+        "phase": "exit",
+        "frame": 0,
+        "frame_count": len(exit_motion["targets"]),
+        "fps": exit_motion["fps"],
+        "motion_path": str(exit_path),
+    })
+
+    assert penultimate_loop["action_frame"] == 207
+    assert penultimate_loop["frame"] == 206
+    assert penultimate_loop["loop_boundary_hold"] is True
+    assert last_loop["action_frame"] == 208
+    assert last_loop["frame"] == 206
+    assert last_loop["loop_boundary_hold"] is True
+    assert first_exit["action_frame"] == first_exit["frame"] == 208
+    assert first_exit["loop_boundary_hold"] is False
+
+
 def test_direct_lottie_loop_clip_keeps_its_global_frame_offset():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
     assets = library.actions["M4U0I0E1"]

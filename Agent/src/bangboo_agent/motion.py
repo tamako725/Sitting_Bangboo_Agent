@@ -16,6 +16,12 @@ SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 LOTTIE_CATALOG_NAME = "lottie-expression-mapping.json"
 SLEEP_MOTION_CODE = "M4U0I0E0"
 HALF_AWAKE_MOTION_CODE = "M4U0I1E0"
+# The inclusive sleep-loop BVH contains action frames 207 and 208, which are
+# already the authored eye transition into the exit clip. Keep the expression
+# on the final complete sleep-eye frame until the exit phase actually starts.
+DIRECT_LOTTIE_PHASE_END_FRAMES = {
+    (SLEEP_MOTION_CODE, "loop"): 206,
+}
 JOINT_NAMES = (
     "pitch_link", "roll_link", "yaw_link", "leftear_pitch_link",
     "leftear_roll_link", "rightear_pitch_link", "rightear_roll_link",
@@ -954,7 +960,14 @@ def _direct_lottie_display_frame(
         if known_path is not None:
             motion_start_frame = _range_start(known_path)
     action_frame = motion_start_frame + motion_frame
-    local_frame = min(action_frame, animation["frame_count"] - 1)
+    phase_end_frame = DIRECT_LOTTIE_PHASE_END_FRAMES.get(
+        (assets.code, str(sample.get("phase") or ""))
+    )
+    display_action_frame = (
+        min(action_frame, phase_end_frame)
+        if phase_end_frame is not None else action_frame
+    )
+    local_frame = min(display_action_frame, animation["frame_count"] - 1)
     lottie_frame = animation["in_frame"] + local_frame
     motion_fps = float(sample.get("fps", 0.0))
     return {
@@ -975,6 +988,7 @@ def _direct_lottie_display_frame(
         "motion_frame": motion_frame,
         "motion_start_frame": motion_start_frame,
         "action_frame": action_frame,
+        "loop_boundary_hold": display_action_frame != action_frame,
         "width": animation["width"],
         "height": animation["height"],
     }
