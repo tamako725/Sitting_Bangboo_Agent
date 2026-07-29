@@ -8,6 +8,7 @@ prevents a slow detector from blocking camera acquisition.
 from __future__ import annotations
 
 import pickle
+from pathlib import Path
 import struct
 import sys
 
@@ -38,7 +39,27 @@ def _write_message(stream, value) -> None:
     stream.flush()
 
 
+def _run_tensorrt(model_name: str, confidence: float, inference_imgsz: int) -> None:
+    from tensorrt_yolo import TensorRTYolo
+
+    detector = TensorRTYolo(model_name, confidence, inference_imgsz)
+    print(
+        f"YOLO backend=tensorrt engine={model_name} device=Orin",
+        file=sys.stderr,
+        flush=True,
+    )
+    while True:
+        frame = _read_message(sys.stdin.buffer)
+        if frame is None:
+            return
+        _write_message(sys.stdout.buffer, detector(frame))
+
+
 def run(model_name: str, confidence: float, inference_imgsz: int) -> None:
+    if Path(model_name).suffix == ".engine":
+        _run_tensorrt(model_name, confidence, inference_imgsz)
+        return
+
     from ultralytics import YOLO
 
     model = YOLO(model_name)

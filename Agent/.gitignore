@@ -9,3 +9,5 @@ runtime/*.json
 runtime/*.tmp
 runtime/*.log
 private/user_library/
+models/**/*.engine
+models/legacy_vision/yolov8n.onnx

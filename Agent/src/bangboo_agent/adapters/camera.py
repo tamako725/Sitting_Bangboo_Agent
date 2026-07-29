@@ -746,11 +746,17 @@ def camera_worker(
             )
             adapter.open()
             delay = float(camera_config["reconnect_min_seconds"])
+            processing_fps = float(camera_config.get("processing_fps", 0.0))
+            processing_period = 1.0 / processing_fps if processing_fps > 0 else 0.0
+            next_frame_at = time.monotonic()
             while not stop_event.is_set():
                 state, jpeg = adapter.read()
                 put_latest(output_queue, state)
                 if camera_config.get("share_annotated_frames", True):
                     put_latest(video_queue, (state["meta"]["captured_at"], jpeg))
+                if processing_period > 0:
+                    next_frame_at = max(next_frame_at + processing_period, time.monotonic())
+                    stop_event.wait(max(0.0, next_frame_at - time.monotonic()))
         except Exception as error:
             put_latest(output_queue, neutral_state(
                 "reconnecting",

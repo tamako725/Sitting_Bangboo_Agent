@@ -16,8 +16,11 @@ mirror_horizontal = true
 # Used to turn the detected face centre into a camera-ray angle. Vertical FOV
 # is derived at runtime from the oriented frame aspect ratio and square pixels.
 horizontal_fov_degrees = 90.0
-yolo_model = "models/legacy_vision/yolov8n.pt"
+yolo_model = "models/legacy_vision/yolov8n_fp16.engine"
 yolo_inference_imgsz = 416
+# MediaPipe uses CPU/XNNPACK on Jetson. Capping the complete vision pipeline
+# prevents it from consuming every CPU core while TensorRT handles YOLO.
+processing_fps = 15.0
 face_landmarker_model = "models/legacy_vision/face_landmarker.task"
 gesture_recognizer_model = "models/legacy_vision/gesture_recognizer.task"
 hsemotion_model = "models/legacy_vision/enet_b2_7.onnx"

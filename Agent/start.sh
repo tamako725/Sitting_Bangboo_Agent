@@ -22,5 +22,9 @@ for CUDA_LIB in "$SITE_PACKAGES"/nvidia/*/lib "$SITE_PACKAGES"/cusparselt/lib; d
     export LD_LIBRARY_PATH="$CUDA_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 done
 
-export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+# JetPack provides TensorRT in the system dist-packages directory. Keep it
+# visible inside the isolated Agent environment while project modules retain
+# priority over system packages.
+JETPACK_PYTHON="/usr/lib/python3.12/dist-packages"
+export PYTHONPATH="$ROOT/src:$JETPACK_PYTHON${PYTHONPATH:+:$PYTHONPATH}"
 exec "$ROOT/.venv/bin/python" "$ROOT/run_agent.py" --config "$ROOT/config/agent.toml" run "$@"

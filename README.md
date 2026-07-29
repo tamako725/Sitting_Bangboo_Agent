@@ -41,6 +41,32 @@ npm run build
 ROS_DOMAIN_ID=77 ./start.sh  # http://127.0.0.1:8890
 ```
 
+要看完整网页仿真，需要开两个终端。
+
+  终端一：启动 Agent
+
+  cd /home/onana/ONANA/Sitting_Bangboo_Agent/Agent
+  ROS_DOMAIN_ID=77 ./start.sh --enable-hardware --physical-simulation
+
+  终端二：启动网页仿真
+
+  cd /home/onana/ONANA/Sitting_Bangboo_Agent/仿真
+  ROS_DOMAIN_ID=77 ./start.sh
+
+  然后浏览器打开：
+
+  http://127.0.0.1:8890 (http://127.0.0.1:8890)
+
+  页面可以看到：
+
+  - 3D 邦布动作与耳朵运动
+  - 面部 Lottie 表情
+  - 摄像头识别画面
+  - B/C/D 感知状态
+  - Agent 决策结果
+  - 七轴输出
+  - 模型触摸点仿真
+
 `--enable-hardware` 会发布真实 ROS2 输出topic。联调前请确认实体执行器已断开，或机械空间与急停状态安全。
 
 ## 校验
