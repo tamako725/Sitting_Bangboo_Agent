@@ -19,11 +19,17 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
     model_fields = {
         "camera": (
             "yolo_model",
+            "face_detector_model",
+            "face_landmarker_engine",
             "face_landmarker_model",
             "gesture_recognizer_model",
+            "hand_detector_engine",
+            "hand_landmarker_engine",
+            "gesture_embedder_engine",
+            "gesture_classifier_engine",
             "hsemotion_model",
         ),
-        "audio_input": ("asr_model", "intent_model"),
+        "audio_input": ("asr_model", "asr_tensorrt_engine", "intent_model"),
     }
     for section, names in model_fields.items():
         for name in names:

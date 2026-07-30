@@ -18,12 +18,19 @@ mirror_horizontal = true
 horizontal_fov_degrees = 90.0
 yolo_model = "models/legacy_vision/yolov8n_fp16.engine"
 yolo_inference_imgsz = 416
-# MediaPipe uses CPU/XNNPACK on Jetson. Capping the complete vision pipeline
-# prevents it from consuming every CPU core while TensorRT handles YOLO.
-processing_fps = 15.0
+# Face, hand gesture, YOLO and HSEmotion models use TensorRT on Orin.
+processing_fps = 10.0
+face_backend = "tensorrt"
+face_detector_model = "models/legacy_vision/mediapipe_trt/face_detector_fp16.engine"
+face_landmarker_engine = "models/legacy_vision/mediapipe_trt/face_landmarks_detector_fp16.engine"
 face_landmarker_model = "models/legacy_vision/face_landmarker.task"
 gesture_recognizer_model = "models/legacy_vision/gesture_recognizer.task"
-hsemotion_model = "models/legacy_vision/enet_b2_7.onnx"
+gesture_backend = "tensorrt"
+hand_detector_engine = "models/legacy_vision/mediapipe_trt/hand_detector_fp16.engine"
+hand_landmarker_engine = "models/legacy_vision/mediapipe_trt/hand_landmarks_detector_fp16.engine"
+gesture_embedder_engine = "models/legacy_vision/mediapipe_trt/gesture_embedder_fp16.engine"
+gesture_classifier_engine = "models/legacy_vision/mediapipe_trt/canned_gesture_classifier_fp16.engine"
+hsemotion_model = "models/legacy_vision/enet_b2_7_fp16.engine"
 share_annotated_frames = true
 jpeg_quality = 78
 reconnect_min_seconds = 0.5
@@ -40,10 +47,19 @@ calibration_seconds = 1.0
 clipping_ratio_limit = 0.05
 asr_enabled = true
 asr_model = "models/SenseVoiceSmall"
+asr_tensorrt_engine = "models/SenseVoiceSmall/sensevoice_fp16.engine"
+asr_tensorrt_enabled = true
 intent_model = "models/bge-small-zh-v1.5"
-asr_device = "cpu"
+asr_device = "tensorrt"
+asr_fallback_device = "cpu"
 asr_threads = 4
 vad_threads = 1
+# Cheap RMS gate skips Silero on clear silence; active speech always runs full VAD.
+vad_energy_gate_enabled = true
+vad_energy_min_rms = 0.006
+vad_energy_max_rms = 0.015
+vad_energy_noise_multiplier = 2.0
+vad_energy_hangover_seconds = 0.35
 asr_language = "auto"
 asr_min_audio_seconds = 0.35
 asr_max_audio_seconds = 10.0

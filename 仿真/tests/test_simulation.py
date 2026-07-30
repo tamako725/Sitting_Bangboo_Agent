@@ -52,6 +52,11 @@ class SimulationTests(unittest.TestCase):
             (root / "face.png").write_bytes(b"png")
             (root / "voice.mp3").write_bytes(b"mp3")
             self.assertEqual(simulation.resolve_asset(root, str(root / "face.png"), ".png"), root / "face.png")
+            moved = f"/home/another-machine/project/{root.name}/voice.mp3"
+            self.assertEqual(
+                simulation.resolve_asset(root, moved, ".mp3"),
+                root / "voice.mp3",
+            )
             with self.assertRaises(ValueError):
                 simulation.resolve_asset(root, "/etc/hosts", ".png")
 

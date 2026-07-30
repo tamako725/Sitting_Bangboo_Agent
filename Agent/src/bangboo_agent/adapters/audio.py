@@ -31,6 +31,35 @@ def neutral_state(status: str = "disabled", error: str | None = None, counters: 
     }
 
 
+class VadEnergyGate:
+    """Skip neural VAD on clear silence while preserving active speech."""
+
+    def __init__(self, *, enabled: bool = True, min_rms: float = 0.006,
+                 max_rms: float = 0.015, noise_multiplier: float = 2.0,
+                 hangover_seconds: float = 0.35):
+        self.enabled = bool(enabled)
+        self.min_rms = max(0.0, float(min_rms))
+        self.max_rms = max(self.min_rms, float(max_rms))
+        self.noise_multiplier = max(1.0, float(noise_multiplier))
+        self.hangover_seconds = max(0.0, float(hangover_seconds))
+        self.noise_rms = self.min_rms / self.noise_multiplier
+        self.active_until = 0.0
+
+    @property
+    def threshold(self) -> float:
+        return min(self.max_rms, max(self.min_rms, self.noise_rms * self.noise_multiplier))
+
+    def should_run(self, rms: float, now: float, speaking: bool = False) -> bool:
+        if not self.enabled or speaking:
+            return True
+        rms = max(0.0, float(rms))
+        if rms >= self.threshold:
+            self.active_until = now + self.hangover_seconds
+            return True
+        self.noise_rms = 0.995 * self.noise_rms + 0.005 * rms
+        return now < self.active_until
+
+
 class AdaptiveAudioFeatures:
     def __init__(self, sample_rate: int, chunk_ms: int = 20,
                  calibration_seconds: float = 1.0, clipping_ratio_limit: float = 0.05):
@@ -162,6 +191,13 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
 
     torch.set_num_threads(max(1, int(config.get("vad_threads", 1))))
     vad_model = load_silero_vad()
+    vad_gate = VadEnergyGate(
+        enabled=config.get("vad_energy_gate_enabled", True),
+        min_rms=config.get("vad_energy_min_rms", 0.006),
+        max_rms=config.get("vad_energy_max_rms", 0.015),
+        noise_multiplier=config.get("vad_energy_noise_multiplier", 2.0),
+        hangover_seconds=config.get("vad_energy_hangover_seconds", 0.35),
+    )
     endpoint = legacy.SpeechEndpointDetector()
     loud_detector = legacy.LoudNoiseDetector()
     beat_detector = legacy.BeatDetector()
@@ -186,6 +222,8 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
         "asr_error": None,
         "asr_latency_seconds": None,
         "asr_audio_seconds": None,
+        "vad_backend": "silero_cpu_energy_gated",
+        "vad_energy_gated": False,
     }
     last_result_at: float | None = None
     frame_bytes = legacy.FRAME_SIZE * 2
@@ -243,10 +281,17 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                         beat = bool(beat_detector.update(frame, now))
                         continuous["beat_detected"] = beat
 
-                        with torch.inference_mode():
-                            speech_probability = float(
-                                vad_model(torch.from_numpy(frame), legacy.SAMPLE_RATE).item()
-                            )
+                        run_vad = vad_gate.should_run(
+                            rms, now, speaking=endpoint.state == "SPEAKING"
+                        )
+                        continuous["vad_energy_gated"] = not run_vad
+                        if run_vad:
+                            with torch.inference_mode():
+                                speech_probability = float(
+                                    vad_model(torch.from_numpy(frame), legacy.SAMPLE_RATE).item()
+                                )
+                        else:
+                            speech_probability = 0.0
                         is_speech_raw = speech_probability >= legacy.VAD_THRESHOLD
                         event = endpoint.update(
                             frame,

@@ -306,47 +306,102 @@ class OpenCVCameraAdapter:
         self.profile_result_ttl = max(
             0.1, float(profile_config.get("result_ttl_seconds", 2.0))
         )
-        if not Path(config["face_landmarker_model"]).exists():
-            raise FileNotFoundError(config["face_landmarker_model"])
         legacy.ensure_gesture_recognizer_model(config["gesture_recognizer_model"])
-
-        face_options = legacy.mp_vision.FaceLandmarkerOptions(
-            base_options=legacy.mp_tasks.BaseOptions(
-                model_asset_path=str(config["face_landmarker_model"])
-            ),
-            running_mode=legacy.mp_vision.RunningMode.VIDEO,
-            num_faces=1,
-            min_face_detection_confidence=legacy.FACE_MIN_DETECTION_CONFIDENCE,
-            min_face_presence_confidence=legacy.FACE_MIN_PRESENCE_CONFIDENCE,
-            min_tracking_confidence=legacy.FACE_MIN_TRACKING_CONFIDENCE,
-        )
-        self.face_landmarker = legacy.mp_vision.FaceLandmarker.create_from_options(face_options)
-
-        face_scout_options = legacy.mp_vision.FaceLandmarkerOptions(
-            base_options=legacy.mp_tasks.BaseOptions(
-                model_asset_path=str(config["face_landmarker_model"])
-            ),
-            running_mode=legacy.mp_vision.RunningMode.IMAGE,
-            num_faces=1,
-            min_face_detection_confidence=legacy.FACE_MIN_DETECTION_CONFIDENCE,
-            min_face_presence_confidence=legacy.FACE_MIN_PRESENCE_CONFIDENCE,
-        )
-        self.face_scout_landmarker = legacy.mp_vision.FaceLandmarker.create_from_options(
-            face_scout_options
-        )
-        gesture_options = legacy.mp_vision.GestureRecognizerOptions(
-            base_options=legacy.mp_tasks.BaseOptions(
-                model_asset_path=str(config["gesture_recognizer_model"])
-            ),
-            running_mode=legacy.mp_vision.RunningMode.VIDEO,
-            num_hands=1,
-            min_hand_detection_confidence=legacy.HAND_GESTURE_MIN_HAND_DETECTION_CONFIDENCE,
-            min_hand_presence_confidence=legacy.HAND_GESTURE_MIN_HAND_PRESENCE_CONFIDENCE,
-            min_tracking_confidence=legacy.HAND_GESTURE_MIN_TRACKING_CONFIDENCE,
-        )
-        self.gesture_recognizer = legacy.mp_vision.GestureRecognizer.create_from_options(
-            gesture_options
-        )
+        self.face_backend = "mediapipe"
+        self.face_landmarker = None
+        self.face_scout_landmarker = None
+        if config.get("face_backend") == "tensorrt":
+            try:
+                from .tensorrt_face import TensorRTFaceLandmarker
+                face_landmarker = TensorRTFaceLandmarker(
+                    config["face_detector_model"],
+                    config["face_landmarker_engine"],
+                    legacy.FACE_MIN_DETECTION_CONFIDENCE,
+                    legacy.FACE_MIN_PRESENCE_CONFIDENCE,
+                )
+                self.face_landmarker = face_landmarker
+                self.face_scout_landmarker = face_landmarker
+                self.face_backend = "tensorrt"
+                print(
+                    "FaceLandmarker backend=tensorrt "
+                    f"detector={config['face_detector_model']} "
+                    f"landmarks={config['face_landmarker_engine']} device=Orin",
+                    flush=True,
+                )
+            except Exception as error:
+                print(
+                    "FaceLandmarker TensorRT unavailable; falling back to MediaPipe: "
+                    f"{type(error).__name__}: {error}",
+                    flush=True,
+                )
+        if self.face_landmarker is None:
+            if not Path(config["face_landmarker_model"]).exists():
+                raise FileNotFoundError(config["face_landmarker_model"])
+            face_options = legacy.mp_vision.FaceLandmarkerOptions(
+                base_options=legacy.mp_tasks.BaseOptions(
+                    model_asset_path=str(config["face_landmarker_model"])
+                ),
+                running_mode=legacy.mp_vision.RunningMode.VIDEO,
+                num_faces=1,
+                min_face_detection_confidence=legacy.FACE_MIN_DETECTION_CONFIDENCE,
+                min_face_presence_confidence=legacy.FACE_MIN_PRESENCE_CONFIDENCE,
+                min_tracking_confidence=legacy.FACE_MIN_TRACKING_CONFIDENCE,
+            )
+            self.face_landmarker = legacy.mp_vision.FaceLandmarker.create_from_options(
+                face_options
+            )
+            face_scout_options = legacy.mp_vision.FaceLandmarkerOptions(
+                base_options=legacy.mp_tasks.BaseOptions(
+                    model_asset_path=str(config["face_landmarker_model"])
+                ),
+                running_mode=legacy.mp_vision.RunningMode.IMAGE,
+                num_faces=1,
+                min_face_detection_confidence=legacy.FACE_MIN_DETECTION_CONFIDENCE,
+                min_face_presence_confidence=legacy.FACE_MIN_PRESENCE_CONFIDENCE,
+            )
+            self.face_scout_landmarker = legacy.mp_vision.FaceLandmarker.create_from_options(
+                face_scout_options
+            )
+        self.gesture_backend = "mediapipe"
+        self.gesture_recognizer = None
+        if config.get("gesture_backend") == "tensorrt":
+            try:
+                from .tensorrt_gesture import TensorRTGestureRecognizer
+                self.gesture_recognizer = TensorRTGestureRecognizer(
+                    config["hand_detector_engine"],
+                    config["hand_landmarker_engine"],
+                    config["gesture_embedder_engine"],
+                    config["gesture_classifier_engine"],
+                    legacy.HAND_GESTURE_MIN_HAND_DETECTION_CONFIDENCE,
+                    legacy.HAND_GESTURE_MIN_HAND_PRESENCE_CONFIDENCE,
+                )
+                self.gesture_backend = "tensorrt"
+                print(
+                    "GestureRecognizer backend=tensorrt "
+                    f"detector={config['hand_detector_engine']} "
+                    f"landmarks={config['hand_landmarker_engine']} device=Orin",
+                    flush=True,
+                )
+            except Exception as error:
+                print(
+                    "GestureRecognizer TensorRT unavailable; falling back to MediaPipe: "
+                    f"{type(error).__name__}: {error}",
+                    flush=True,
+                )
+        if self.gesture_recognizer is None:
+            gesture_options = legacy.mp_vision.GestureRecognizerOptions(
+                base_options=legacy.mp_tasks.BaseOptions(
+                    model_asset_path=str(config["gesture_recognizer_model"])
+                ),
+                running_mode=legacy.mp_vision.RunningMode.VIDEO,
+                num_hands=1,
+                min_hand_detection_confidence=legacy.HAND_GESTURE_MIN_HAND_DETECTION_CONFIDENCE,
+                min_hand_presence_confidence=legacy.HAND_GESTURE_MIN_HAND_PRESENCE_CONFIDENCE,
+                min_tracking_confidence=legacy.HAND_GESTURE_MIN_TRACKING_CONFIDENCE,
+            )
+            self.gesture_recognizer = legacy.mp_vision.GestureRecognizer.create_from_options(
+                gesture_options
+            )
 
         self.tracker = legacy.PrimaryUserTracker()
         self.emotion = legacy.EmotionRecognizer(config["hsemotion_model"])
@@ -476,7 +531,8 @@ class OpenCVCameraAdapter:
             self.capture.release()
             self.capture = None
         self.face_landmarker.close()
-        self.face_scout_landmarker.close()
+        if self.face_scout_landmarker is not self.face_landmarker:
+            self.face_scout_landmarker.close()
         self.gesture_recognizer.close()
         self.yolo_worker.close()
 
@@ -763,7 +819,10 @@ class OpenCVCameraAdapter:
                 if self.tracker.lost_since is not None else None
             ),
             "device": str(self.device),
-            "recognizer": "yolov8_mediapipe_face_gesture_hsemotion",
+            "recognizer": (
+                f"yolov8_{self.face_backend}_face_"
+                f"{self.gesture_backend}_gesture_hsemotion"
+            ),
         })
         session_id = self._publish_identity_observation(
             primary_present=primary is not None,

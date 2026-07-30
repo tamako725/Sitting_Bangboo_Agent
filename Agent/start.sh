@@ -27,4 +27,11 @@ done
 # priority over system packages.
 JETPACK_PYTHON="/usr/lib/python3.12/dist-packages"
 export PYTHONPATH="$ROOT/src:$JETPACK_PYTHON${PYTHONPATH:+:$PYTHONPATH}"
+# PyTorch/OpenMP worker pools must sleep while SenseVoice waits for speech.
+# Active recognition still uses the configured thread count.
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+export KMP_BLOCKTIME="${KMP_BLOCKTIME:-0}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
+
 exec "$ROOT/.venv/bin/python" "$ROOT/run_agent.py" --config "$ROOT/config/agent.toml" run "$@"

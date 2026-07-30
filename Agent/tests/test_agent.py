@@ -15,7 +15,7 @@ import numpy as np
 from bangboo_agent.config import load_config, with_runtime_overrides
 from bangboo_agent.adapters.physical import simulation_payload_to_state
 from bangboo_agent.api import StateApiHandler
-from bangboo_agent.adapters.audio import AdaptiveAudioFeatures
+from bangboo_agent.adapters.audio import AdaptiveAudioFeatures, VadEnergyGate
 from bangboo_agent.asr import (UtteranceSegmenter, classify_intent, detect_keyword,
                                extract_emotion)
 from bangboo_agent.decision import RuleEngine
@@ -730,6 +730,16 @@ def test_read_only_state_api(tmp_path):
         server.shutdown(); server.server_close(); thread.join(timeout=2)
 
 
+def test_vad_energy_gate_skips_silence_and_preserves_speech():
+    gate = VadEnergyGate(min_rms=0.006, max_rms=0.015, noise_multiplier=2.0,
+                         hangover_seconds=0.35)
+    assert not gate.should_run(0.001, 1.0)
+    assert gate.should_run(0.02, 2.0)
+    assert gate.should_run(0.001, 2.2)
+    assert not gate.should_run(0.001, 2.5)
+    assert gate.should_run(0.0, 3.0, speaking=True)
+
+
 def test_clipped_microphone_is_degraded_and_cannot_emit_events():
     features = AdaptiveAudioFeatures(16000, chunk_ms=20, calibration_seconds=0.02,
                                      clipping_ratio_limit=0.05)
@@ -767,11 +777,12 @@ def test_updated_visual_models_are_local_real_files_and_pose_is_removed():
     assert all(Path(config["agent_root"]) in path.parents for path in paths)
     assert "pose_landmarker_model" not in config["camera"]
     assert config["camera"]["yolo_inference_imgsz"] == 416
+    assert Path(config["camera"]["hsemotion_model"]).suffix == ".engine"
     minimum_sizes = (
         6_000_000,
         3_000_000,
         8_000_000,
-        30_000_000,
+        15_000_000,
         38_000_000,
         7_000_000,
     )
@@ -833,3 +844,37 @@ def test_asr_metadata_and_utterance_segmentation():
     assert result is not None
     assert result.dtype == np.float32
     assert len(result) == 960
+
+
+def test_tensorrt_hand_gesture_models_are_configured_and_complete():
+    from bangboo_agent.adapters.tensorrt_gesture import (
+        _GESTURE_LABELS, _normalize_object_landmarks, _palm_anchors,
+    )
+
+    config = load_config(CONFIG)["camera"]
+    assert config["gesture_backend"] == "tensorrt"
+    paths = [
+        Path(config["hand_detector_engine"]),
+        Path(config["hand_landmarker_engine"]),
+        Path(config["gesture_embedder_engine"]),
+        Path(config["gesture_classifier_engine"]),
+    ]
+    assert all(path.is_file() and path.suffix == ".engine" for path in paths)
+    assert all(path.stat().st_size > minimum for path, minimum in zip(
+        paths, (3_000_000, 5_000_000, 600_000, 20_000)
+    ))
+    anchors = _palm_anchors()
+    assert anchors.shape == (2016, 2)
+    assert np.isfinite(anchors).all()
+    assert _GESTURE_LABELS == (
+        "None", "Closed_Fist", "Open_Palm", "Pointing_Up",
+        "Thumb_Down", "Thumb_Up", "Victory", "ILoveYou",
+    )
+
+    landmarks = np.asarray([
+        [0.2, 0.3, 0.1], [0.4, 0.3, 0.1], [0.2, 0.7, 0.3],
+    ], dtype=np.float32)
+    normalized = _normalize_object_landmarks(landmarks)
+    assert np.allclose(normalized[0], 0.0)
+    assert np.isclose(np.ptp(normalized[:, 1]), 0.4 / 0.40001, atol=1e-5)
+    assert np.isclose(normalized[2, 2], 0.2 / 0.40001, atol=1e-5)

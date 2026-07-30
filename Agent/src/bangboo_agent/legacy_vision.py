@@ -528,16 +528,25 @@ class HSEmotionRecognizer:
     def __init__(self, model_name=EMOTION_MODEL_NAME, model_path=None):
         if model_name != EMOTION_MODEL_NAME:
             raise ValueError(f"unsupported HSEmotion model: {model_name}")
-        if ort is None:
-            raise RuntimeError("onnxruntime is required for HSEmotion inference")
         path = Path(model_path or HSEMOTION_MODEL_PATH)
         if not path.is_file():
             raise FileNotFoundError(path)
-        self._session = ort.InferenceSession(
-            str(path), providers=["CPUExecutionProvider"]
-        )
-        self._input_name = self._session.get_inputs()[0].name
         self.img_size = 260
+        self._backend = "tensorrt" if path.suffix.lower() == ".engine" else "onnxruntime"
+        if self._backend == "tensorrt":
+            from .adapters.tensorrt_yolo import TensorRTClassifier
+            self._classifier = TensorRTClassifier(str(path), (1, 3, 260, 260))
+            print(f"HSEmotion backend=tensorrt engine={path} device=Orin", flush=True)
+            self._session = None
+            self._input_name = None
+        else:
+            if ort is None:
+                raise RuntimeError("onnxruntime is required for HSEmotion inference")
+            self._session = ort.InferenceSession(
+                str(path), providers=["CPUExecutionProvider"]
+            )
+            self._input_name = self._session.get_inputs()[0].name
+            self._classifier = None
 
     def _preprocess(self, image):
         value = cv2.resize(image, (self.img_size, self.img_size)).astype(np.float32) / 255.0
@@ -547,9 +556,11 @@ class HSEmotionRecognizer:
         return value.transpose(2, 0, 1)[np.newaxis, ...]
 
     def predict_emotions(self, image, logits=True):
-        scores = self._session.run(
-            None, {self._input_name: self._preprocess(image)}
-        )[0][0]
+        tensor = self._preprocess(image)
+        if self._backend == "tensorrt":
+            scores = self._classifier(tensor)[0]
+        else:
+            scores = self._session.run(None, {self._input_name: tensor})[0][0]
         prediction = int(np.argmax(scores))
         if not logits:
             shifted = scores - np.max(scores)

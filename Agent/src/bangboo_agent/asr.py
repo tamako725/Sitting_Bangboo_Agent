@@ -221,14 +221,32 @@ class AsyncSenseVoice:
                 return latest
 
     def _run(self) -> None:
+        tensorrt_recognizer = None
         try:
             model_path = Path(self.config["asr_model"])
             if not (model_path / "model.pt").is_file():
                 raise FileNotFoundError(f"SenseVoice model is incomplete: {model_path}")
+            model = None
+            if self.config.get("asr_tensorrt_enabled", False):
+                try:
+                    from .adapters.tensorrt_sensevoice import TensorRTSenseVoice
+                    tensorrt_recognizer = TensorRTSenseVoice(
+                        self.config["asr_tensorrt_engine"], model_path
+                    )
+                    print(
+                        "SenseVoice backend=tensorrt "
+                        f"engine={self.config['asr_tensorrt_engine']} device=Orin",
+                        flush=True,
+                    )
+                except Exception as error:
+                    tensorrt_recognizer = None
+                    print(
+                        "SenseVoice TensorRT unavailable; falling back to CPU: "
+                        f"{type(error).__name__}: {error}",
+                        flush=True,
+                    )
             import torch
             _install_torchaudio_compat()
-            import funasr.models.sense_voice.model  # noqa: F401
-            from funasr import AutoModel
             from funasr.utils.postprocess_utils import rich_transcription_postprocess
 
             torch.set_num_threads(max(1, int(self.config.get("asr_threads", 4))))
@@ -236,8 +254,16 @@ class AsyncSenseVoice:
                 torch.set_num_interop_threads(1)
             except RuntimeError:
                 pass
-            model = AutoModel(model=str(model_path), device=self.config.get("asr_device", "cpu"),
-                              disable_update=True, disable_log=True, disable_pbar=True)
+            if tensorrt_recognizer is None:
+                import funasr.models.sense_voice.model  # noqa: F401
+                from funasr import AutoModel
+                model = AutoModel(
+                    model=str(model_path),
+                    device=self.config.get("asr_fallback_device", "cpu"),
+                    disable_update=True,
+                    disable_log=True,
+                    disable_pbar=True,
+                )
             from sentence_transformers import SentenceTransformer
             from .legacy_audio import (IntentClassifier, detect_keyword as legacy_detect_keyword,
                                        extract_emotion_from_raw_text as legacy_extract_emotion)
@@ -254,14 +280,26 @@ class AsyncSenseVoice:
         while True:
             audio = self.input_queue.get()
             if audio is None:
+                if tensorrt_recognizer is not None:
+                    tensorrt_recognizer.close()
                 return
             started = time.monotonic()
             self._status("recognizing")
             try:
-                result = model.generate(input=audio, cache={},
-                                        language=self.config.get("asr_language", "auto"),
-                                        use_itn=True)
-                raw_text = result[0].get("text", "") if result else ""
+                if tensorrt_recognizer is not None:
+                    raw_text = tensorrt_recognizer.transcribe(
+                        audio,
+                        language=self.config.get("asr_language", "auto"),
+                        use_itn=True,
+                    )
+                else:
+                    result = model.generate(
+                        input=audio,
+                        cache={},
+                        language=self.config.get("asr_language", "auto"),
+                        use_itn=True,
+                    )
+                    raw_text = result[0].get("text", "") if result else ""
                 text = rich_transcription_postprocess(raw_text).strip()
                 keyword = legacy_detect_keyword(text)
                 intent, confidence = intent_classifier.classify(text)
@@ -301,4 +339,4 @@ class AsyncSenseVoice:
                 self.input_queue.put_nowait(None)
             except queue.Empty:
                 pass
-        self.thread.join(timeout=2.0)
+        self.thread.join(timeout=30.0)

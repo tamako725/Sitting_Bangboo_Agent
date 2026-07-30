@@ -121,9 +121,31 @@ def gaze_from_command(payload: str) -> dict[str, float]:
 
 
 def resolve_asset(root: Path | tuple[Path, ...], candidate: str, suffix: str) -> Path:
-    path = Path(candidate).expanduser().resolve(strict=True)
     roots = (root,) if isinstance(root, Path) else root
-    if not any(path.is_relative_to(allowed_root.resolve()) for allowed_root in roots):
+    roots = tuple(allowed_root.resolve() for allowed_root in roots)
+    candidate_path = Path(candidate).expanduser()
+    try:
+        path = candidate_path.resolve(strict=True)
+    except FileNotFoundError:
+        # ROS commands may outlive a checkout move or arrive from another
+        # developer machine. Rebase only a recognizable asset-root suffix;
+        # the normal containment and extension checks below still apply.
+        path = None
+        parts = candidate_path.parts
+        for allowed_root in roots:
+            try:
+                marker_index = len(parts) - 1 - tuple(reversed(parts)).index(
+                    allowed_root.name
+                )
+            except ValueError:
+                continue
+            rebased = allowed_root.joinpath(*parts[marker_index + 1:])
+            if rebased.exists():
+                path = rebased.resolve(strict=True)
+                break
+        if path is None:
+            raise
+    if not any(path.is_relative_to(allowed_root) for allowed_root in roots):
         raise ValueError("asset path is outside the configured asset roots")
     if not path.is_file() or path.suffix.lower() != suffix:
         raise ValueError(f"asset must be an existing {suffix} file")

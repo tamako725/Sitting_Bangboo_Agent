@@ -12,3 +12,7 @@ runtime/*.lock
 private/user_library/
 models/**/*.engine
 models/legacy_vision/yolov8n.onnx
+models/audio/*.onnx
+models/legacy_vision/mediapipe_trt/*.onnx
+models/legacy_vision/mediapipe_trt/*.tflite
+models/SenseVoiceSmall/onnx/*

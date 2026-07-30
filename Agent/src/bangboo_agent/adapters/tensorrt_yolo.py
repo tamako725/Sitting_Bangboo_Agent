@@ -148,3 +148,87 @@ class TensorRTYolo:
                 context.pop()
             except Exception:
                 pass
+
+
+class TensorRTClassifier:
+    """Fixed-shape TensorRT classifier used by lightweight vision models."""
+
+    def __init__(self, engine_path: str, input_shape: tuple[int, ...]):
+        path = Path(engine_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"TensorRT engine not found: {path}")
+        cuda.init()
+        if cuda.Device.count() < 1:
+            raise RuntimeError("TensorRT classifier requested but no CUDA device is visible")
+        self.cuda_context = cuda.Device(0).make_context()
+        self.stream = cuda.Stream()
+        self.logger = trt.Logger(trt.Logger.WARNING)
+        self.runtime = trt.Runtime(self.logger)
+        self.engine = self.runtime.deserialize_cuda_engine(path.read_bytes())
+        if self.engine is None:
+            raise RuntimeError(f"failed to deserialize TensorRT engine: {path}")
+        self.context = self.engine.create_execution_context()
+        inputs, outputs = [], []
+        for index in range(self.engine.num_io_tensors):
+            name = self.engine.get_tensor_name(index)
+            mode = self.engine.get_tensor_mode(name)
+            (inputs if mode == trt.TensorIOMode.INPUT else outputs).append(name)
+        if len(inputs) != 1 or len(outputs) != 1:
+            raise RuntimeError(f"expected one classifier input/output, got {inputs=} {outputs=}")
+        self.input_name, self.output_name = inputs[0], outputs[0]
+        self.input_shape = tuple(input_shape)
+        if any(dimension < 0 for dimension in self.engine.get_tensor_shape(self.input_name)):
+            if not self.context.set_input_shape(self.input_name, self.input_shape):
+                raise RuntimeError(f"failed to set TensorRT input shape: {self.input_shape}")
+        actual_input_shape = tuple(self.context.get_tensor_shape(self.input_name))
+        self.output_shape = tuple(self.context.get_tensor_shape(self.output_name))
+        if actual_input_shape != self.input_shape:
+            raise RuntimeError(f"unexpected TensorRT input shape: {actual_input_shape}")
+        self.input_host = cuda.pagelocked_empty(int(np.prod(self.input_shape)), np.float32)
+        self.output_host = cuda.pagelocked_empty(int(np.prod(self.output_shape)), np.float32)
+        self.input_device = cuda.mem_alloc(self.input_host.nbytes)
+        self.output_device = cuda.mem_alloc(self.output_host.nbytes)
+        self.context.set_tensor_address(self.input_name, int(self.input_device))
+        self.context.set_tensor_address(self.output_name, int(self.output_device))
+        self.cuda_context.pop()
+
+    def __call__(self, tensor: np.ndarray) -> np.ndarray:
+        value = np.ascontiguousarray(tensor, dtype=np.float32)
+        if value.shape != self.input_shape:
+            raise ValueError(f"expected classifier input {self.input_shape}, got {value.shape}")
+        self.cuda_context.push()
+        try:
+            np.copyto(self.input_host, value.ravel())
+            cuda.memcpy_htod_async(self.input_device, self.input_host, self.stream)
+            if not self.context.execute_async_v3(stream_handle=self.stream.handle):
+                raise RuntimeError("TensorRT classifier execution failed")
+            cuda.memcpy_dtoh_async(self.output_host, self.output_device, self.stream)
+            self.stream.synchronize()
+            return self.output_host.reshape(self.output_shape).copy()
+        finally:
+            self.cuda_context.pop()
+
+    def close(self):
+        context = getattr(self, "cuda_context", None)
+        if context is None:
+            return
+        context.push()
+        try:
+            self.input_device = None
+            self.output_device = None
+            self.input_host = None
+            self.output_host = None
+            self.context = None
+            self.engine = None
+            self.runtime = None
+            self.stream = None
+        finally:
+            context.pop()
+        context.detach()
+        self.cuda_context = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
