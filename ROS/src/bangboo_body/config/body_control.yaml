@@ -1,0 +1,248 @@
+body_control_node:
+  ros__parameters:
+    # Main tuning points for the three body axes are the axis.mit_* values below.
+    # The yaw/roll/pitch dm_motor_node sections only define CAN routing and send rate.
+    feedback_log_path: /tmp/body_axis_feedback.log
+    open_feedback_terminal: true
+    control_topic: body_control/test_command
+    test_control_topic: body_control/test_command
+    external_target_topic: /body_control/target
+    startup_check_period_ms: 100
+    enable_retry_period_ms: 200
+    offline_timeout_ms: 1000
+    disable_period_ms: 10
+    recovery_min_hz: 80.0
+    print_period_ms: 100
+    torque_feedforward_period_ms: 20
+    ear_target_topic: /ear_servo/target
+    ear_can_tx_topic: can_tx
+    ear_can_id: 24
+    ear_position_scale: 100.0
+    # Set any sign to -1.0 if that servo channel moves in the opposite direction.
+    left_ear_roll_sign: 1.0
+    left_ear_pitch_sign: 1.0
+    right_ear_roll_sign: 1.0
+    right_ear_pitch_sign: 1.0
+    ear_can_publish_rate_hz: 30.0
+    # The HLS3606 serial controller owns /ear_servo/target in hardware mode.
+    # Disable legacy ear CAN output to prevent two hardware backends.
+    enable_ear_can_output: false
+
+    # === Axis tuning: yaw ===
+    # Tune these first: yaw.mit_kp, yaw.mit_kd, yaw.mit_position_min/max, yaw.torque_feedforward_limit.
+    yaw.command_topic: dm_motor/yaw/command
+    yaw.feedback_topic: dm_motor/yaw/feedback
+    yaw.motor_can_id: 3
+    yaw.master_id: 19
+    yaw.mit_position: 0.0
+    yaw.mit_position_min: -0.7
+    yaw.mit_position_max: 0.7
+    yaw.mit_velocity: 0.0
+    yaw.mit_kp: 3.6
+    yaw.mit_kd: 0.24
+    yaw.mit_torque: 0.0
+    # Set to -1.0 if the physical yaw motor direction is reversed.
+    yaw.position_sign: 1.0
+    yaw.controller_measurement_topic: body_control/yaw_ff/measurement
+    yaw.controller_target_topic: body_control/yaw_ff/target
+    yaw.controller_output_topic: body_control/yaw_ff/output
+    yaw.torque_feedforward_limit: 0.125
+
+    # === Axis tuning: roll ===
+    # Tune these first: roll.mit_kp, roll.mit_kd, roll.mit_position_min/max, roll.torque_feedforward_limit.
+    roll.command_topic: dm_motor/roll/command
+    roll.feedback_topic: dm_motor/roll/feedback
+    roll.motor_can_id: 2
+    roll.master_id: 18
+    roll.mit_position: 0.0
+    roll.mit_position_min: -0.54
+    roll.mit_position_max: 0.54
+    roll.mit_velocity: 0.0
+    roll.mit_kp: 6.0
+    roll.mit_kd: 0.5
+    roll.mit_torque: 0.0
+    # Set to -1.0 if the physical roll motor direction is reversed.
+    roll.position_sign: 1.0
+    roll.controller_measurement_topic: body_control/roll_ff/measurement
+    roll.controller_target_topic: body_control/roll_ff/target
+    roll.controller_output_topic: body_control/roll_ff/output
+    roll.torque_feedforward_limit: 0.4
+
+    # === Axis tuning: pitch ===
+    # Tune these first: pitch.mit_kp, pitch.mit_kd, pitch.mit_position_min/max, pitch.torque_feedforward_limit.
+    pitch.command_topic: dm_motor/pitch/command
+    pitch.feedback_topic: dm_motor/pitch/feedback
+    pitch.motor_can_id: 1
+    pitch.master_id: 17
+    pitch.mit_position: 0.0
+    pitch.mit_position_min: -0.4
+    pitch.mit_position_max: 0.5
+    pitch.mit_velocity: 0.0
+    pitch.mit_kp: 6.0
+    pitch.mit_kd: 0.5
+    pitch.mit_torque: 0.0
+    # Set to -1.0 if the physical pitch motor direction is reversed.
+    pitch.position_sign: 1.0
+    pitch.controller_measurement_topic: body_control/pitch_ff/measurement
+    pitch.controller_target_topic: body_control/pitch_ff/target
+    pitch.controller_output_topic: body_control/pitch_ff/output
+    pitch.torque_feedforward_limit: 0.5
+
+yaw_dm_motor:
+  ros__parameters:
+    motor_model: DM3507
+    motor_can_id: 3
+    master_id: 19
+    tx_topic: can_tx
+    rx_topic: can_rx
+    command_topic: dm_motor/yaw/command
+    feedback_topic: dm_motor/yaw/feedback
+    command_rate_hz: 150.0
+    command_phase_us: 0
+    start_mit: true
+    enable_keyboard: false
+    feedback_log_path: /tmp/dm_motor_yaw_feedback.log
+    open_feedback_terminal: false
+
+roll_dm_motor:
+  ros__parameters:
+    motor_model: DM3507
+    motor_can_id: 2
+    master_id: 18
+    tx_topic: can_tx
+    rx_topic: can_rx
+    command_topic: dm_motor/roll/command
+    feedback_topic: dm_motor/roll/feedback
+    command_rate_hz: 150.0
+    command_phase_us: 2222
+    start_mit: true
+    enable_keyboard: false
+    feedback_log_path: /tmp/dm_motor_roll_feedback.log
+    open_feedback_terminal: false
+
+pitch_dm_motor:
+  ros__parameters:
+    motor_model: DM3507
+    motor_can_id: 1
+    master_id: 17
+    tx_topic: can_tx
+    rx_topic: can_rx
+    command_topic: dm_motor/pitch/command
+    feedback_topic: dm_motor/pitch/feedback
+    command_rate_hz: 150.0
+    command_phase_us: 4444
+    start_mit: true
+    enable_keyboard: false
+    feedback_log_path: /tmp/dm_motor_pitch_feedback.log
+    open_feedback_terminal: false
+
+# Secondary feedforward controllers. Usually leave these alone; main axis tuning is above.
+yaw_torque_feedforward_controller:
+  ros__parameters:
+    measurement_topic: body_control/yaw_ff/measurement
+    target_topic: body_control/yaw_ff/target
+    output_topic: body_control/yaw_ff/output
+    status_topic: body_control/yaw_ff/status
+    control_rate_hz: 100.0
+    start_enabled: false
+    pid.kp: 0.25
+    pid.max_output: 0.2
+    pid.angle_mode: radian
+
+roll_torque_feedforward_controller:
+  ros__parameters:
+    measurement_topic: body_control/roll_ff/measurement
+    target_topic: body_control/roll_ff/target
+    output_topic: body_control/roll_ff/output
+    status_topic: body_control/roll_ff/status
+    control_rate_hz: 100.0
+    start_enabled: false
+    pid.kp: 0.46
+    pid.max_output: 0.8
+    pid.angle_mode: radian
+
+pitch_torque_feedforward_controller:
+  ros__parameters:
+    measurement_topic: body_control/pitch_ff/measurement
+    target_topic: body_control/pitch_ff/target
+    output_topic: body_control/pitch_ff/output
+    status_topic: body_control/pitch_ff/status
+    control_rate_hz: 100.0
+    start_enabled: false
+    pid.kp: 0.6
+    pid.max_output: 0.8
+    pid.angle_mode: radian
+
+body_motion_node:
+  ros__parameters:
+    body_control_topic: body_control/test_command
+    motion_command_topic: body_motion/keyboard
+    status_topic: body_motion/status
+    open_control_terminal: true
+    calibration_bvh_path: ""
+    motion_root: "/home/onana/Desktop/test_workspacce/测试动画"
+    idle_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M4-U0-I0-E1 常态待机循环"
+    sleepy_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M4-U0-I0-E0犯困睡觉"
+    alert_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M2-U1-I1-E0戒备偷看"
+    protest_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M2-U1-I0-E1受到惊吓、生气抗议"
+    happy_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M2-U0-I1-E1开心撒娇、热烈欢迎"
+    idle_loop_count: 3
+    expressive_loop_count: 1
+    playback_rate_hz: 100.0
+    status_period_ms: 100
+    yaw_feedback_topic: dm_motor/yaw/feedback
+    roll_feedback_topic: dm_motor/roll/feedback
+    pitch_feedback_topic: dm_motor/pitch/feedback
+    yaw_min: -0.7
+    yaw_max: 0.7
+    roll_min: -0.54
+    roll_max: 0.54
+    pitch_min: -0.4
+    pitch_max: 0.5
+    yaw_scale: 1.0
+    roll_scale: 1.0
+    pitch_scale: 1.0
+    ear_target_topic: /ear_servo/target
+    # BVH channels are 1-based. Bone.002 is Y+ side, Bone.003 is Y- side.
+    # Default mapping uses local Xrotation as roll and Yrotation as pitch.
+    left_ear_pitch_channel: 11
+    left_ear_roll_channel: 10
+    right_ear_pitch_channel: 20
+    right_ear_roll_channel: 19
+    left_ear_pitch_scale: 1.0
+    left_ear_roll_scale: 1.0
+    right_ear_pitch_scale: 1.0
+    right_ear_roll_scale: 1.0
+    left_ear_pitch_offset: 0.0
+    left_ear_roll_offset: 0.0
+    right_ear_pitch_offset: 0.0
+    right_ear_roll_offset: 0.0
+    ear_pitch_min: -90.0
+    ear_pitch_max: 90.0
+    ear_roll_min: -90.0
+    ear_roll_max: 90.0
+
+
+camera_node:
+  ros__parameters:
+    # Use rpicam for Raspberry Pi CSI/libcamera cameras; use v4l2 for USB UVC cameras.
+    source_type: rpicam
+    camera_index: 0
+    device_path: ""
+    gstreamer_pipeline: ""
+    rpicam_command: rpicam-vid
+    rpicam_extra_args: "--denoise cdn_off"
+    # OpenCV backend for source_type=v4l2. 200 is cv::CAP_V4L2; use 0 for cv::CAP_ANY.
+    api_preference: 200
+    frame_id: bangboo_camera
+    image_topic: camera/image_raw
+    camera_info_topic: camera/camera_info
+    image_info_topic: camera/image_info
+    frame_width: 640
+    frame_height: 480
+    fps: 30.0
+    show_window: false
+    window_name: Bangboo Camera Raw
+    reconnect_period_ms: 1000
+    max_empty_frames: 30
+    publish_image_info: false

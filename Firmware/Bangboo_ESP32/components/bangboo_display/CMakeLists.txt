@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS
+        "bangboo_display.c"
+        "hub75_bridge.cpp"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        driver
+        esphome_esp_hub75
+        espressif__esp_lvgl_port
+        heap
+        lvgl__lvgl
+)

@@ -521,13 +521,15 @@ def test_physical_output_order_signs_units_and_limits():
     joints = np.array([0.2, -0.3, 0.4, 0.1, -0.2, 0.3, -0.2])
     result = physical_targets(joints, 0.08)
     assert result["body_payload"] == "-0.400000 0.300000 -0.200000"
-    assert math.isclose(result["ears"]["left_pitch"], -math.degrees(0.1))
-    assert math.isclose(result["ears"]["left_roll"], -math.degrees(0.2))
-    assert math.isclose(result["ears"]["right_pitch"], math.degrees(0.3))
-    assert math.isclose(result["ears"]["right_roll"], -math.degrees(0.2))
+    assert math.isclose(result["ears"]["left_pitch"], -3.31 - math.degrees(0.1))
+    assert math.isclose(result["ears"]["left_roll"], 0.09 - math.degrees(0.2))
+    assert math.isclose(result["ears"]["right_pitch"], -5.80 + math.degrees(0.3))
+    assert math.isclose(result["ears"]["right_roll"], 4.74 - math.degrees(0.2))
     assert result["ear_payload"].endswith(" 0.08")
+    neutral = physical_targets(np.zeros(7), 0.08)
+    assert neutral["ear_payload"] == "0.090 -3.310 4.740 -5.800 0.08"
     limited = physical_targets(np.array([0, 0, 0, 0, 0, 0, 1.0]), 0.08)
-    assert math.isclose(limited["ears"]["right_roll"], 19.775391)
+    assert math.isclose(limited["ears"]["right_roll"], 11.22)
 
 
 def test_safety_is_immediate_and_m2_requires_hold():

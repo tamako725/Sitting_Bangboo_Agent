@@ -291,10 +291,10 @@ body.pitch = -pitch_link
 耳朵方向换算：
 
 ```text
-left_roll  = +degrees(leftear_roll_link)
-left_pitch = -degrees(leftear_pitch_link)
-right_roll = +degrees(rightear_roll_link)
-right_pitch= +degrees(rightear_pitch_link)
+left_roll  =  0.09 + degrees(leftear_roll_link)
+left_pitch = -3.31 - degrees(leftear_pitch_link)
+right_roll =  4.74 + degrees(rightear_roll_link)
+right_pitch= -5.80 + degrees(rightear_pitch_link)
 ```
 
 硬件输出限制：
@@ -304,12 +304,12 @@ right_pitch= +degrees(rightear_pitch_link)
 | body yaw | -0.70 rad | 0.70 rad |
 | body roll | -0.54 rad | 0.54 rad |
 | body pitch | -0.40 rad | 0.50 rad |
-| left roll | -19.775391° | 77.343750° |
-| left pitch | -48.779297° | 34.101562° |
-| right roll | -82.441406° | 19.775391° |
-| right pitch | -49.218750° | 34.453125° |
+| left roll | -13.23° | 25.09° |
+| left pitch | -45.00° | 29.02° |
+| right roll | -20.26° | 11.22° |
+| right pitch | -44.91° | 29.22° |
 
-右耳roll正上限19.775391°来自当前机械限制。左右耳roll都以同号下发；BVH骨骼局部X轴到关节坐标的取反已在BVH解析层完成，这里不再额外取反。左耳pitch下发取反，右耳pitch同号下发。
+四轴动画值均作为相对实测中立位的增量，再裁剪到HLS3606的5°有效安全范围。实机方向为：左roll增加向外、左pitch增加向前、右roll增加向内、右pitch增加向前。ROS字段顺序固定为 `left_roll left_pitch right_roll right_pitch duration`。
 
 如果决策快照超过2秒，输出服务把请求动作切换为 `COMMAND_STOP`。注意：终止Agent时只保证发送扬声器 `stop` 并关闭ROS上下文，不应把软件退出当作物理急停；真实系统仍必须有独立急停和下游超时归零机制。
 

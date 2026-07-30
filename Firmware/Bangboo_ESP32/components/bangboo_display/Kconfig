@@ -1,0 +1,27 @@
+menu "Bangboo Matrix Display"
+
+    choice ESP32_S3_MATRIX_LINE_DECODER
+        prompt "Line Decoder Mode"
+        default ESP32_S3_MATRIX_LINE_DECODER_SM5368
+        help
+            Select how panel rows are addressed.
+
+            Standard HUB75 panels use binary ABCDE row addressing.
+            RGB-Matrix-Px-96x48 uses an SM5368-style row controller where
+            A/B/C are row clock, BK, and row data.
+
+        config ESP32_S3_MATRIX_LINE_DECODER_BINARY
+            bool "Binary ABCDE"
+
+        config ESP32_S3_MATRIX_LINE_DECODER_SM5368
+            bool "SM5368 Serial Row Decode"
+    endchoice
+
+    config ESP32_S3_MATRIX_SWAP_RB
+        bool "Swap R/B Data Pins"
+        default y if ESP32_S3_MATRIX_LINE_DECODER_SM5368
+        default n
+        help
+            Swap the red and blue data channels in software.
+
+endmenu

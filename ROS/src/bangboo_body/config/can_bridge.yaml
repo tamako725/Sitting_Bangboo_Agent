@@ -1,0 +1,9 @@
+can_bridge_node:
+  ros__parameters:
+    interface_name: can0
+    tx_topic: can_tx
+    rx_topic: can_rx
+    enable_keyboard: false
+    print_received_frames: false
+    max_tx_rate_hz: 500.0
+    max_tx_queue_size: 120

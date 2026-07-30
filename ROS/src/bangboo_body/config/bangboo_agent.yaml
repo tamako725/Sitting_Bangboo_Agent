@@ -1,0 +1,30 @@
+bangboo_upper_computer_node:
+  ros__parameters:
+    agent_root: ""
+    decision_state_path: ""
+    start_legacy_pipeline: true
+    # Media hardware is owned by bangboo_body provider nodes; the agent consumes their APIs.
+    connect_camera_api: true
+    camera_topic: /camera/image_raw
+    connect_audio_api: true
+    audio_topic: /esp32_audio/pcm_s16le
+    audio_sample_rate: 16000
+    audio_channels: 2
+    python_executable: ""
+    publish_body_motion: true
+    # Drop ACTION.wav or ACTION/*.wav into this directory to enable automatic playback.
+    publish_audio_events: true
+    play_action_audio: true
+    audio_assets_root: ""
+    audio_event_topic: /bangboo/audio_event
+    speaker_command_topic: /esp32/speaker_command
+    publish_esp32_expression: true
+    display_command_topic: /esp32/display_command
+    # 96x48 RGB565 is about 9.2 KiB per frame; use 1 FPS at 115200 baud.
+    expression_fps: 1.0
+    poll_hz: 30.0
+    start_web: true
+    open_browser: false
+    web_host: 0.0.0.0
+    web_port: 8765
+    web_control_topic: /bangboo/web_test/control

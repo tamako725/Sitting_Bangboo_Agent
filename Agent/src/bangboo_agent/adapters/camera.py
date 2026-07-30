@@ -215,6 +215,79 @@ class YoloInferenceWorker:
         self._process = None
 
 
+class RosImageCapture:
+    """VideoCapture-compatible reader for a ROS 2 sensor_msgs/Image topic."""
+
+    def __init__(self, topic: str, timeout_seconds: float = 3.0):
+        import rclpy
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.signals import SignalHandlerOptions
+        from sensor_msgs.msg import Image
+
+        self.rclpy = rclpy
+        self.timeout_seconds = max(0.1, float(timeout_seconds))
+        self.condition = threading.Condition()
+        self.frame = None
+        self.closed = False
+        rclpy.init(args=None, signal_handler_options=SignalHandlerOptions.NO)
+        self.node = Node("bangboo_agent_camera_input")
+        self.subscription = self.node.create_subscription(
+            Image, topic, self._on_image, qos_profile_sensor_data
+        )
+        self.thread = threading.Thread(
+            target=rclpy.spin, args=(self.node,), name="ros-camera-input", daemon=True
+        )
+        self.thread.start()
+
+    def _on_image(self, message) -> None:
+        import numpy as np
+
+        encoding = message.encoding.lower()
+        channels = {"bgr8": 3, "rgb8": 3, "bgra8": 4, "rgba8": 4,
+                    "mono8": 1, "8uc1": 1}.get(encoding)
+        if channels is None:
+            return
+        height, width, step = int(message.height), int(message.width), int(message.step)
+        raw = np.frombuffer(message.data, dtype=np.uint8)
+        if raw.size < step * height:
+            return
+        pixels = raw[:step * height].reshape(height, step)[:, :width * channels]
+        frame = (pixels.reshape(height, width) if channels == 1
+                 else pixels.reshape(height, width, channels))
+        if encoding == "rgb8":
+            frame = frame[:, :, ::-1]
+        elif encoding == "rgba8":
+            frame = frame[:, :, [2, 1, 0, 3]]
+        with self.condition:
+            self.frame = frame.copy()
+            self.condition.notify_all()
+
+    def isOpened(self) -> bool:
+        return not self.closed
+
+    def read(self):
+        deadline = time.monotonic() + self.timeout_seconds
+        with self.condition:
+            while self.frame is None and not self.closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False, None
+                self.condition.wait(remaining)
+            return ((False, None) if self.frame is None
+                    else (True, self.frame.copy()))
+
+    def release(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        with self.condition:
+            self.condition.notify_all()
+        self.rclpy.shutdown(context=self.node.context)
+        self.thread.join(timeout=1.0)
+        self.node.destroy_node()
+
+
 class OpenCVCameraAdapter:
     """Current camera acquisition wrapped around the original full B-line recognizer."""
 
@@ -403,6 +476,17 @@ class OpenCVCameraAdapter:
         return sanitized
 
     def open(self) -> None:
+        if self.config["backend"] == "ros2_image":
+            topic = str(self.config.get("topic", "/camera/image_raw"))
+            capture = RosImageCapture(
+                topic, float(self.config.get("frame_timeout_seconds", 3.0))
+            )
+            ok, _ = capture.read()
+            if ok:
+                self.capture, self.device = capture, topic
+                return
+            capture.release()
+            raise RuntimeError(f"no ROS image received from {topic}")
         cv2 = self.cv2
         for candidate in _device_candidates(self.config["device"]):
             capture = cv2.VideoCapture(candidate)
@@ -732,7 +816,7 @@ def camera_worker(
         )
         stop_event.wait()
         return
-    if camera_config["backend"] != "opencv":
+    if camera_config["backend"] not in {"opencv", "ros2_image"}:
         raise ValueError(f"unsupported camera backend: {camera_config['backend']}")
     delay = float(camera_config["reconnect_min_seconds"])
     while not stop_event.is_set():

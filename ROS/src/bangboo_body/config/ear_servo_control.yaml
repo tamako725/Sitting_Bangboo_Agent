@@ -1,0 +1,79 @@
+ear_servo_control_node:
+  ros__parameters:
+    port: auto
+    baud_rate: 1000000
+    serial_timeout_ms: 50
+    control_rate_hz: 50.0
+    # Isolated test topics: the Agent publishes /ear_servo/target and cannot arm this node.
+    target_topic: /ear_servo/test_target
+    command_topic: /ear_servo/test_command
+    status_topic: /ear_servo/test_status
+    open_control_terminal: false
+    status_period_ms: 200
+    print_torque_feedback: true
+    torque_report_period_ms: 1000
+    transition_seconds: 1.0
+    # Agent-compatible streaming planner: 10 Hz goals, continuous 50 Hz setpoints.
+    max_setpoint_velocity_deg_s: 120.0
+    max_setpoint_acceleration_deg_s2: 600.0
+    # After a valid four-axis feedback read, move once to the measured neutral pose.
+    # A dedicated 5 second startup safety window releases all servo torque afterwards.
+    startup_home_on_start: true
+    startup_home_duration_seconds: 1.0
+    startup_home_timeout_seconds: 5.0
+    # Stop applying outward current 5 degrees before each calibrated boundary.
+    limit_margin_deg: 5.0
+    position_slack: 5
+    enable_position_limit_protection: true
+    print_positions: true
+    restore_position_mode: true
+    # Original HLS driver ceiling, restored after direction/limit calibration.
+    max_current_raw: 150
+    # Startup homing remains conservative even when Agent tracking allows 150.
+    startup_home_max_current_raw: 30
+    # Missing fresh test commands always releases torque.
+    command_timeout_seconds: 1.5
+    left_roll.servo_id: 3
+    left_roll.neutral_deg: 0.09
+    # Calibrated 2026-07-29: angle increases outward. The outer boundary is
+    # extended 30 degrees from the observed neutral (0.09 deg/raw 2271), so
+    # the 5 degree protection margin leaves 25 degrees of usable travel.
+    left_roll.min_deg: -18.23
+    left_roll.max_deg: 30.09
+    left_roll.min_position: 2037
+    left_roll.max_position: 2654
+    left_roll.kp: 14.0
+    left_roll.kd: 0.80
+    left_roll.current_sign: -1
+    left_pitch.servo_id: 2
+    left_pitch.neutral_deg: -3.31
+    # Angle increases forward; raw position decreases.
+    left_pitch.min_deg: -50.00
+    left_pitch.max_deg: 34.02
+    left_pitch.min_position: 2994
+    left_pitch.max_position: 2051
+    left_pitch.kp: 14.0
+    left_pitch.kd: 0.80
+    left_pitch.current_sign: 1
+    right_roll.servo_id: 0
+    right_roll.neutral_deg: 4.74
+    # Calibrated 2026-07-29: angle increases inward. The outer boundary is
+    # extended 30 degrees from the observed neutral (4.74 deg/raw 1889), so
+    # the 5 degree protection margin leaves 25 degrees of usable travel.
+    right_roll.min_deg: -25.26
+    right_roll.max_deg: 16.22
+    right_roll.min_position: 1502
+    right_roll.max_position: 2037
+    right_roll.kp: 14.0
+    right_roll.kd: 0.80
+    right_roll.current_sign: -1
+    right_pitch.servo_id: 1
+    right_pitch.neutral_deg: -5.80
+    # Angle increases forward; raw position increases.
+    right_pitch.min_deg: -49.91
+    right_pitch.max_deg: 34.22
+    right_pitch.min_position: 1086
+    right_pitch.max_position: 2051
+    right_pitch.kp: 14.0
+    right_pitch.kd: 0.80
+    right_pitch.current_sign: -1

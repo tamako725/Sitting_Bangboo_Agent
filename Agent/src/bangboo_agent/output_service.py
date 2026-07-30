@@ -13,9 +13,15 @@ from .state_io import ChangeAwareWriter, read_json
 
 
 BODY_LIMITS = {"yaw": (-0.70, 0.70), "roll": (-0.54, 0.54), "pitch": (-0.40, 0.50)}
+# Calibrated HLS3606 logical angles. Agent motion values are relative to the
+# measured neutral pose and are clamped to the effective 5-degree safety range.
+EAR_NEUTRALS = {
+    "left_roll": 0.09, "left_pitch": -3.31,
+    "right_roll": 4.74, "right_pitch": -5.80,
+}
 EAR_LIMITS = {
-    "left_roll": (-19.775391, 77.343750), "left_pitch": (-48.779297, 34.101562),
-    "right_roll": (-82.441406, 19.775391), "right_pitch": (-49.218750, 34.453125),
+    "left_roll": (-13.23, 25.09), "left_pitch": (-45.00, 29.02),
+    "right_roll": (-20.26, 11.22), "right_pitch": (-44.91, 29.22),
 }
 AUDIO_TIMING_RELATIVE_PATH = Path("网页仿真") / "audio-timing.json"
 
@@ -132,17 +138,21 @@ def physical_targets(joints: np.ndarray, ear_transition_seconds: float) -> dict:
         "roll": _clamp(-raw["roll_link"], BODY_LIMITS["roll"]),
         "pitch": _clamp(-raw["pitch_link"], BODY_LIMITS["pitch"]),
     }
+    ear_offsets = {
+        "left_roll": math.degrees(raw["leftear_roll_link"]),
+        "left_pitch": -math.degrees(raw["leftear_pitch_link"]),
+        "right_roll": math.degrees(raw["rightear_roll_link"]),
+        "right_pitch": math.degrees(raw["rightear_pitch_link"]),
+    }
     ears = {
-        "left_roll": _clamp(math.degrees(raw["leftear_roll_link"]), EAR_LIMITS["left_roll"]),
-        "left_pitch": _clamp(-math.degrees(raw["leftear_pitch_link"]), EAR_LIMITS["left_pitch"]),
-        "right_roll": _clamp(math.degrees(raw["rightear_roll_link"]), EAR_LIMITS["right_roll"]),
-        "right_pitch": _clamp(math.degrees(raw["rightear_pitch_link"]), EAR_LIMITS["right_pitch"]),
+        name: _clamp(EAR_NEUTRALS[name] + ear_offsets[name], EAR_LIMITS[name])
+        for name in ("left_roll", "left_pitch", "right_roll", "right_pitch")
     }
     body_payload = f"{body['yaw']:.6f} {body['roll']:.6f} {body['pitch']:.6f}"
     ear_payload = " ".join(f"{ears[name]:.3f}" for name in
                            ("left_roll", "left_pitch", "right_roll", "right_pitch"))
     ear_payload += f" {ear_transition_seconds:.2f}"
-    return {"raw_joints_rad": raw, "body": body, "ears": ears,
+    return {"raw_joints_rad": raw, "body": body, "ear_offsets": ear_offsets, "ears": ears,
             "body_payload": body_payload, "ear_payload": ear_payload}
 
 
