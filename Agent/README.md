@@ -249,7 +249,7 @@ PYTHONPATH=src python run_agent.py profiles remove known01 --yes
 - 没有MP3：不输出音频；若上个动作有音频，发布 `stop`。
 - `SAFETY_OVERRIDE` 和 `COMMAND_STOP`：进入软件安全零位。
 
-当前验证库存（2026-07-27）：31个实际动作目录、55个BVH、17个共享 Lottie profile、10个动作专用 Lottie、7个共享源码。
+当前验证库存（2026-07-30）：31个实际动作目录、60个BVH、20个共享 Lottie profile、10个动作专用 Lottie、7个共享源码。`M1U0I0E1` 和 `M1U1I0E0` 的单段 BVH 均为251帧、约10.46秒，普通同级/低级切换会至少保护完整动作时长；`M1U1I0E1` 使用 entry/loop/exit 三段并保留3秒切换保护。
 
 ## 10. BVH到7轴输出
 
@@ -280,7 +280,7 @@ BVH解析阶段会裁剪到软件关节限制；实际ROS2下发前还会进行�
 | 半梦半醒/陪伴/偷看 | `M4U0I1E0`、`M4U0I1E1`、`M4U1I1E0`、`M4U1I1E1` |
 | 显式关闭 | `M2U1I0E0`、`M2U1I0E1`、`M3U0I0E0`、`M3U0I0E1`、`M3U0I1E0`、`M3U1I0E0`、`M3U1I0E1`、`M3U1I1E1`、`M4U0I0E0`、`M4U0I0E1`、`M4U1I0E0`、`M4U1I0E1` |
 
-其中“温和找人”按搜索反方向、转向人脸、锁定、释放四段重定向；谨慎/害羞动作只在原动画看回用户的窗口追踪；安静/犹豫陪伴会周期性移开视线，避免持续凝视。当前动作库只有 `M1U0I0E0`、`M1U0I1E0`、`M1U0I1E1` 含BVH，因此其余5个M1要等动作资源补齐后才会实际产生尾段追踪。目标方位先做0.35秒滤波，首次捕获用0.25秒渐入；短暂丢脸保持0.30秒，再用0.35秒回到原BVH。目标限制为yaw ±25°、pitch ±22°。`SAFETY_OVERRIDE` 与 `COMMAND_STOP` 不添加面部追踪。
+其中“温和找人”按搜索反方向、转向人脸、锁定、释放四段重定向；谨慎/害羞动作只在原动画看回用户的窗口追踪；安静/犹豫陪伴会周期性移开视线，避免持续凝视。当前动作库已有6个M1含BVH，只有 `M1U1I1E0`、`M1U1I1E1` 尚缺BVH。目标方位先做0.35秒滤波，首次捕获用0.25秒渐入；短暂丢脸保持0.30秒，再用0.35秒回到原BVH。目标限制为yaw ±25°、pitch ±22°。`SAFETY_OVERRIDE` 与 `COMMAND_STOP` 不添加面部追踪。
 
 `EyeGazeController` 在每帧从三种注视来源中择一。人脸追踪窗口有效时优先锁定用户，复用上述目标滤波、首次捕获、丢脸保持、渐退回中和安全关闭结果；M1尾段的头部追踪权重达到0.4时，眼睛已达到完整人脸注视幅度。`M1U0I1E0` 的 `search-away` 阶段仍跟随原动画观察方向，从 `search-turn-to-face` 开始切换为用户锁定。
 
@@ -314,7 +314,7 @@ M1在20秒互动窗口内保持M1，不因单次动作结束而提前切换到M4
 | 双眼注视 | `/esp32/gaze_command` | `gaze <left_x> <left_y> <right_x> <right_y>`，最终面屏像素 | 30 Hz持续发布 |
 | 扬声器 | `/esp32/speaker_command` | `play <MP3绝对路径>` 或 `stop` | 动作变化或退出时 |
 
-PNG命令仅保留协议兼容；当前27个可播放动作均输出 Lottie。Lottie命令每当解析出的源码帧变化时发送，接收端应加载JSON并将动画直接定位到给定绝对帧；路径可能包含中文，帧号是最后一个空格后的十进制整数。
+PNG命令仅保留协议兼容；当前30个可播放动作均输出 Lottie。Lottie命令每当解析出的源码帧变化时发送，接收端应加载JSON并将动画直接定位到给定绝对帧；路径可能包含中文，帧号是最后一个空格后的十进制整数。
 
 注视坐标基于最终 `640×262` 面屏画布，X向右为正、Y向下为正。协议总范围为 `left_x/right_x ∈ [-48, 48]`、`left_y/right_y ∈ [-22, 22]`；其中环境观察通常只使用±18/±10像素，人脸锁定可使用完整范围。发送值固定保留三位小数。当前控制器给左右眼写入相同值，但接收端必须独立解析和保存四个值，不应自行合并字段。`/esp32/display_command` 的既有格式没有改变；接收端将最新 gaze 状态叠加到当前 Lottie 帧，只平移 `常态左眼`、`常态右眼` 两个顶层图层。
 
@@ -515,7 +515,7 @@ PYTHONPATH=src python run_agent.py assets
 PYTHONPATH=src python run_agent.py assets --deep
 ```
 
-`check` 会解析全部BVH、验证7轴矩阵、数值有限性、关节范围、专用 Lottie、catalog完整覆盖、共享源码路径、片段边界及phase规则，不会修改动作集。`check --json` 的 `lottie_timing` 会列出每个动作使用的源码、源码帧率、末帧策略或 `hold/source_time/fit` 模式；`lottie_catalog` 汇总17个 profile 和7个共享源码。25/约24 FPS不相等属于显式诊断，实际显示仍由BVH帧权威驱动。
+`check` 会解析全部BVH、验证7轴矩阵、数值有限性、关节范围、专用 Lottie、catalog完整覆盖、共享源码路径、片段边界及phase规则，不会修改动作集。`check --json` 的 `lottie_timing` 会列出每个动作使用的源码、源码帧率、末帧策略或 `hold/source_time/fit` 模式；`lottie_catalog` 汇总20个 profile 和7个共享源码。25/约24 FPS不相等属于显式诊断，实际显示仍由BVH帧权威驱动。
 
 ### ROS2检查
 

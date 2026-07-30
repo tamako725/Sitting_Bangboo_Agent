@@ -98,3 +98,18 @@ def test_urgent_channels_do_not_refresh_or_clear_the_m1_window():
     m, _reason, force = limiter.update("M1", "present", 20.0)
     assert m == "M4"
     assert force is True
+
+
+def test_new_single_m1_actions_are_protected_until_their_full_bvh_duration():
+    for code in ("M1U0I0E1", "M1U1I0E0"):
+        assert decision_engine.ACTION_DURATIONS[code] == 10.46
+
+        selector = decision_engine.ActionSelector()
+        selector.update(code, 0.0, force=True)
+        selector.update("M1U0I0E0", 0.0)
+
+        before = selector.update("M1U0I0E0", 10.459)
+        completed = selector.update("M1U0I0E0", 10.46)
+
+        assert before["action_code"] == code
+        assert completed["action_code"] == "M1U0I0E0"
