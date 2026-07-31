@@ -44,11 +44,11 @@ if (!source.includes("localStorage.setItem(panelStateKey") || !source.includes("
   throw new Error('缩小状态或定频单帧视频逻辑缺失');
 }
 if (source.includes("/api/vision-stream")
-    || !source.includes('VISION_FRAME_INTERVAL_MS = 100')
+    || !source.includes('VISION_FRAME_INTERVAL_MS = 200')
     || !source.includes('createImageBitmap')
     || !source.includes('bitmap.close()')
     || !source.includes('AbortController')) {
-  throw new Error('视频必须使用10 FPS单帧拉取并显式释放ImageBitmap');
+  throw new Error('视频必须使用5 FPS单帧拉取并显式释放ImageBitmap');
 }
 if (!source.includes("/api/touch-input") || !source.includes("setInterval") || !source.includes("pointercancel")) {
   throw new Error('抚摸输入、心跳或异常释放逻辑缺失');
@@ -56,11 +56,20 @@ if (!source.includes("/api/touch-input") || !source.includes("setInterval") || !
 if (!source.includes('TOUCH_AREA_INFO') || !source.includes('Raycaster') || !source.includes('addTouchHotspots')) {
   throw new Error('3D模型触摸热点或射线点击逻辑缺失');
 }
+if (!source.includes('WEBGL_debug_renderer_info')
+    || !source.includes('UNMASKED_RENDERER_WEBGL')
+    || !source.includes('GPU: ${this.gpuRenderer}')) {
+  throw new Error('网页必须显示实际WebGL渲染器，不能只假定Firefox使用GPU');
+}
 if (!source.includes('FaceTargetOverlay') || !source.includes('face_target_screen')) {
   throw new Error('摄像头人脸角度参考球未接入实时B线状态');
 }
-if (!source.includes('STATE_POLL_INTERVAL_MS = 50') || !source.includes('ExpressionDisplay')) {
-  throw new Error('20 Hz表情状态轮询或统一表情渲染器缺失');
+if (!source.includes('STATE_POLL_INTERVAL_MS = 100')
+    || !source.includes('VIEWER_FRAME_INTERVAL_MS = 1000 / 20')
+    || !source.includes('BACKGROUND_POLL_INTERVAL_MS = 1000')
+    || !source.includes('document.hidden')
+    || !source.includes('ExpressionDisplay')) {
+  throw new Error('10 Hz状态、20 FPS三维渲染上限、后台降载或统一表情渲染器缺失');
 }
 if (!source.includes("state.target_source === 'agent_api_fallback'")) {
   throw new Error('ROS断链时的Agent API目标兜底标记缺失');

@@ -53,8 +53,13 @@ const M_REASON_LABELS = {
   "无信号(默认兜底)": "当前没有有效交互信号，进入默认待机",
   M2: "检测到非接触互动信号",
 };
-const STATE_POLL_INTERVAL_MS = 50;
-const VISION_FRAME_INTERVAL_MS = 100;
+// The robot output itself remains at 100 Hz, but browsers do not benefit from
+// rebuilding the dashboard at that rate.  Keep the control view responsive
+// while leaving CPU time for perception and ASR on the Orin.
+const STATE_POLL_INTERVAL_MS = 100;
+const VISION_FRAME_INTERVAL_MS = 200;
+const VIEWER_FRAME_INTERVAL_MS = 1000 / 20;
+const BACKGROUND_POLL_INTERVAL_MS = 1000;
 let expressionDisplay = null;
 
 class Viewer {
@@ -62,7 +67,10 @@ class Viewer {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x081116);
     this.camera = new THREE.PerspectiveCamera(40, 1, 0.01, 20);
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: false,
+      powerPreference: 'high-performance',
+    });
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.robot = null;
     this.face = null;
@@ -73,7 +81,13 @@ class Viewer {
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
     this.lastTime = performance.now();
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.4));
+    this.lastRenderTime = this.lastTime - VIEWER_FRAME_INTERVAL_MS;
+    this.renderer.setPixelRatio(1);
+    const gl = this.renderer.getContext();
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+    this.gpuRenderer = debugInfo
+      ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
+      : gl.getParameter(gl.RENDERER);
     $('viewport').append(this.renderer.domElement);
     this.camera.position.set(0.62, 0.34, 0.72);
     this.controls.target.set(0.08, 0.12, 0);
@@ -97,7 +111,7 @@ class Viewer {
         this.scene.add(robot);
         this.addTouchHotspots();
         this.installTouchInteraction();
-        $('model-status').textContent = '模型就绪 · 红色=位置/时间 · 橙色=含力度';
+        $('model-status').textContent = `模型就绪 · GPU: ${this.gpuRenderer} · 红色=位置/时间 · 橙色=含力度`;
         resolve();
       }, undefined, reject);
     });
@@ -187,8 +201,15 @@ class Viewer {
 
   animate(now = performance.now()) {
     requestAnimationFrame((time) => this.animate(time));
+    if (document.hidden) {
+      this.lastTime = now;
+      this.lastRenderTime = now;
+      return;
+    }
+    if (now - this.lastRenderTime < VIEWER_FRAME_INTERVAL_MS) return;
     const dt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
     this.lastTime = now;
+    this.lastRenderTime = now;
     const blend = 1 - Math.exp(-dt / 0.045);
     if (this.robot) JOINTS.forEach((name, index) => {
       this.current[index] += (this.targets[index] - this.current[index]) * blend;
@@ -630,6 +651,10 @@ $('touch-force').addEventListener('input', () => {
 
 async function pollState() {
   while (!stopped) {
+    if (document.hidden) {
+      await new Promise((resolve) => setTimeout(resolve, BACKGROUND_POLL_INTERVAL_MS));
+      continue;
+    }
     const began = performance.now();
     try {
       const response = await fetch('/api/state', { cache: 'no-store' });
@@ -649,6 +674,10 @@ async function pollVisionFrames() {
   const canvas = $('vision-image');
   const context = canvas.getContext('2d', { alpha: false });
   while (!stopped) {
+    if (document.hidden) {
+      await new Promise((resolve) => setTimeout(resolve, BACKGROUND_POLL_INTERVAL_MS));
+      continue;
+    }
     const began = performance.now();
     const controller = new AbortController();
     visionFrameAbortController = controller;

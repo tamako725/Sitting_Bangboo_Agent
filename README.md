@@ -70,6 +70,42 @@ ROS_DOMAIN_ID=77 ./start.sh  # http://127.0.0.1:8890
 
 `--enable-hardware` 会发布真实 ROS2 输出topic。联调前请确认实体执行器已断开，或机械空间与急停状态安全。
 
+使用两个终端启动，保持ROS本机隔离。
+
+  终端1：启动Agent
+
+  cd /home/onana/ONANA/Sitting_Bangboo_Agent/Agent
+
+  ROS_LOCALHOST_ONLY=1 \
+  ROS_DOMAIN_ID=77 \
+  ./start.sh --enable-hardware --physical-simulation
+
+  终端2：启动网页仿真
+
+  cd /home/onana/ONANA/Sitting_Bangboo_Agent/仿真
+
+  ROS_LOCALHOST_ONLY=1 \
+  ROS_DOMAIN_ID=77 \
+  ./start.sh --no-host-audio
+
+  然后用Firefox打开：
+
+  http://127.0.0.1:8890
+
+  说明：
+
+  - 两边的 ROS_DOMAIN_ID 必须相同。
+  - --physical-simulation 启用网页触摸输入，不连接Body电机。
+  - --no-host-audio 避免主机重复播放声音。
+  - 停止时分别在两个终端按 Ctrl+C。
+  - 如果8890被占用，可以改用：
+
+  ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=77 \
+  ./start.sh --no-host-audio --port 8891
+
+  然后打开 http://127.0.0.1:8891。
+
+
 ## 校验
 
 ```bash
