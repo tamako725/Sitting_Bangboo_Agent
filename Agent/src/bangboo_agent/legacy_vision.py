@@ -556,10 +556,14 @@ class HSEmotionRecognizer:
         return value.transpose(2, 0, 1)[np.newaxis, ...]
 
     def predict_emotions(self, image, logits=True):
-        tensor = self._preprocess(image)
         if self._backend == "tensorrt":
-            scores = self._classifier(tensor)[0]
+            scores = self._classifier.predict_image(
+                image,
+                means=(0.485, 0.456, 0.406),
+                stds=(0.229, 0.224, 0.225),
+            )[0]
         else:
+            tensor = self._preprocess(image)
             scores = self._session.run(None, {self._input_name: tensor})[0][0]
         prediction = int(np.argmax(scores))
         if not logits:

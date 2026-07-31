@@ -9,6 +9,13 @@ user_library = "private/user_library"
 enabled = true
 backend = "opencv"
 device = "auto"
+# USB YUY2 enters NVMM through the Jetson VIC, then NVIDIA's GPU converter
+# produces the BGR frame consumed by the TensorRT/CUDA perception chain.
+capture_backend = "nvmm"
+capture_width = 640
+capture_height = 480
+capture_fps = 30
+nvmm_required = true
 # Laptop preview uses a left/right mirror, not an upside-down 180-degree rotation.
 # Camera selection remains configurable so the temporary device can be replaced later.
 rotation_degrees = 0
@@ -177,4 +184,4 @@ port = 8878
 [supervisor]
 restart_min_seconds = 0.5
 restart_max_seconds = 8.0
-shutdown_timeout_seconds = 3.0
+shutdown_timeout_seconds = 15.0

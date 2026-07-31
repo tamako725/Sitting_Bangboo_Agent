@@ -26,7 +26,8 @@ done
 # visible inside the isolated Agent environment while project modules retain
 # priority over system packages.
 JETPACK_PYTHON="/usr/lib/python3.12/dist-packages"
-export PYTHONPATH="$ROOT/src:$JETPACK_PYTHON${PYTHONPATH:+:$PYTHONPATH}"
+VPI_PYTHON="/opt/nvidia/vpi4/lib/aarch64-linux-gnu/python"
+export PYTHONPATH="$ROOT/src:$JETPACK_PYTHON:$VPI_PYTHON${PYTHONPATH:+:$PYTHONPATH}"
 # PyTorch/OpenMP worker pools must sleep while SenseVoice waits for speech.
 # Active recognition still uses the configured thread count.
 export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"

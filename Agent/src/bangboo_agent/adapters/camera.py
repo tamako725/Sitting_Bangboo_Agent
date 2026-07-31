@@ -248,7 +248,11 @@ class YoloInferenceWorker:
         try:
             self._requests.put_nowait(None)
         except queue.Full:
-            pass
+            try:
+                self._requests.get_nowait()
+                self._requests.put_nowait(None)
+            except queue.Empty:
+                pass
         self._io_thread.join(timeout=3.0)
         if process.poll() is None:
             if process.stdin is not None:
@@ -424,6 +428,7 @@ class OpenCVCameraAdapter:
         self.started_at = time.time()
         self.last_timestamp_ms = -1
         self.capture = None
+        self.capture_backend = None
         self.device = None
         self.yolo_worker = YoloInferenceWorker(
             str(config["yolo_model"]),
@@ -517,13 +522,49 @@ class OpenCVCameraAdapter:
     def open(self) -> None:
         cv2 = self.cv2
         for candidate in _device_candidates(self.config["device"]):
-            capture = cv2.VideoCapture(candidate)
+            if self.config.get("capture_backend") == "nvmm":
+                device = (
+                    f"/dev/video{candidate}"
+                    if isinstance(candidate, int)
+                    else str(candidate)
+                )
+                width = int(self.config.get("capture_width", 640))
+                height = int(self.config.get("capture_height", 480))
+                fps = int(self.config.get("capture_fps", 30))
+                pipeline = (
+                    f"v4l2src device={device} io-mode=2 ! "
+                    f"video/x-raw,format=YUY2,width={width},height={height},"
+                    f"framerate={fps}/1 ! "
+                    "nvvidconv compute-hw=VIC ! "
+                    f"video/x-raw(memory:NVMM),format=BGRx,width={width},height={height} ! "
+                    "nvvidconv compute-hw=GPU ! "
+                    f"video/x-raw,format=BGR,width={width},height={height} ! "
+                    "appsink drop=true max-buffers=1 sync=false"
+                )
+                capture = cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
+                backend = "gstreamer_nvmm_vic_gpu"
+            else:
+                capture = cv2.VideoCapture(candidate)
+                backend = "opencv"
             if capture.isOpened():
                 ok, _ = capture.read()
                 if ok:
                     self.capture, self.device = capture, candidate
+                    self.capture_backend = backend
+                    print(
+                        f"Camera capture backend={backend} device={candidate}",
+                        flush=True,
+                    )
                     return
             capture.release()
+        if (
+            self.config.get("capture_backend") == "nvmm"
+            and self.config.get("nvmm_required", True)
+        ):
+            raise RuntimeError(
+                f"NVMM camera pipeline unavailable for "
+                f"{_device_candidates(self.config['device'])}"
+            )
         raise RuntimeError(f"no usable camera from {_device_candidates(self.config['device'])}")
 
     def close(self) -> None:

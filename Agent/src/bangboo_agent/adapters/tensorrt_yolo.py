@@ -7,12 +7,18 @@ returns the same ``bbox``/``conf`` dictionaries as the CPU Ultralytics path.
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pycuda.driver as cuda
 import tensorrt as trt
+
+try:
+    from .cuda_image import CudaImagePreprocessor
+except ImportError:  # Loaded as a standalone module by yolo_process_worker.py.
+    from cuda_image import CudaImagePreprocessor
 
 
 class TensorRTYolo:
@@ -64,26 +70,25 @@ class TensorRTYolo:
         self.output_shape = output_shape
         self.input_device = cuda.mem_alloc(self.input_host.nbytes)
         self.output_device = cuda.mem_alloc(self.output_host.nbytes)
+        self.preprocessor = CudaImagePreprocessor(self.stream)
         self.context.set_tensor_address(self.input_name, int(self.input_device))
         self.context.set_tensor_address(self.output_name, int(self.output_device))
+        self.closed = False
+        self.cuda_context.pop()
 
     def _preprocess(self, frame: np.ndarray):
         height, width = frame.shape[:2]
-        scale = min(self.image_size / width, self.image_size / height)
-        resized_width = int(round(width * scale))
-        resized_height = int(round(height * scale))
-        resized = cv2.resize(
-            frame, (resized_width, resized_height), interpolation=cv2.INTER_LINEAR
+        scale, pad_x, pad_y = self.preprocessor.letterbox(
+            frame,
+            self.input_device,
+            width=self.image_size,
+            height=self.image_size,
+            fill=114.0,
+            value_scale=1.0 / 255.0,
+            value_bias=0.0,
+            swap_rb=True,
+            chw=True,
         )
-        pad_x = (self.image_size - resized_width) // 2
-        pad_y = (self.image_size - resized_height) // 2
-        canvas = np.full(
-            (self.image_size, self.image_size, 3), 114, dtype=np.uint8
-        )
-        canvas[pad_y:pad_y + resized_height, pad_x:pad_x + resized_width] = resized
-        tensor = canvas[:, :, ::-1].transpose(2, 0, 1)
-        tensor = np.ascontiguousarray(tensor, dtype=np.float32) / 255.0
-        np.copyto(self.input_host, tensor.ravel())
         return scale, pad_x, pad_y, width, height
 
     @staticmethod
@@ -111,8 +116,14 @@ class TensorRTYolo:
         return keep
 
     def __call__(self, frame: np.ndarray) -> list[dict]:
+        self.cuda_context.push()
+        try:
+            return self._infer(frame)
+        finally:
+            self.cuda_context.pop()
+
+    def _infer(self, frame: np.ndarray) -> list[dict]:
         scale, pad_x, pad_y, width, height = self._preprocess(frame)
-        cuda.memcpy_htod_async(self.input_device, self.input_host, self.stream)
         if not self.context.execute_async_v3(stream_handle=self.stream.handle):
             raise RuntimeError("TensorRT YOLO execution failed")
         cuda.memcpy_dtoh_async(self.output_host, self.output_device, self.stream)
@@ -141,13 +152,35 @@ class TensorRTYolo:
             for index in self._nms(boxes, scores)
         ]
 
-    def __del__(self):
+    def close(self) -> None:
         context = getattr(self, "cuda_context", None)
-        if context is not None:
-            try:
-                context.pop()
-            except Exception:
-                pass
+        if context is None or self.closed:
+            return
+        self.closed = True
+        context.push()
+        try:
+            self.stream.synchronize()
+            self.preprocessor.close()
+            self.preprocessor = None
+            self.input_device = None
+            self.output_device = None
+            self.input_host = None
+            self.output_host = None
+            self.context = None
+            self.engine = None
+            self.runtime = None
+            self.stream = None
+            gc.collect()
+        finally:
+            context.pop()
+        context.detach()
+        self.cuda_context = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class TensorRTClassifier:
@@ -188,6 +221,7 @@ class TensorRTClassifier:
         self.output_host = cuda.pagelocked_empty(int(np.prod(self.output_shape)), np.float32)
         self.input_device = cuda.mem_alloc(self.input_host.nbytes)
         self.output_device = cuda.mem_alloc(self.output_host.nbytes)
+        self.preprocessor = CudaImagePreprocessor(self.stream)
         self.context.set_tensor_address(self.input_name, int(self.input_device))
         self.context.set_tensor_address(self.output_name, int(self.output_device))
         self.cuda_context.pop()
@@ -208,12 +242,40 @@ class TensorRTClassifier:
         finally:
             self.cuda_context.pop()
 
+    def predict_image(
+        self,
+        image: np.ndarray,
+        *,
+        means: tuple[float, float, float],
+        stds: tuple[float, float, float],
+    ) -> np.ndarray:
+        """Run resize/normalization/CHW conversion directly into TRT input."""
+        self.cuda_context.push()
+        try:
+            self.preprocessor.resize_normalize_chw(
+                image,
+                self.input_device,
+                width=self.input_shape[3],
+                height=self.input_shape[2],
+                means=means,
+                stds=stds,
+            )
+            if not self.context.execute_async_v3(stream_handle=self.stream.handle):
+                raise RuntimeError("TensorRT classifier execution failed")
+            cuda.memcpy_dtoh_async(self.output_host, self.output_device, self.stream)
+            self.stream.synchronize()
+            return self.output_host.reshape(self.output_shape).copy()
+        finally:
+            self.cuda_context.pop()
+
     def close(self):
         context = getattr(self, "cuda_context", None)
         if context is None:
             return
         context.push()
         try:
+            self.preprocessor.close()
+            self.preprocessor = None
             self.input_device = None
             self.output_device = None
             self.input_host = None

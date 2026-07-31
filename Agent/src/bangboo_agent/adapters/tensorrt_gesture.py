@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 import pycuda.driver as cuda
+from .cuda_image import CudaImagePreprocessor
 from .tensorrt_face import _FixedEngine
 
 _GESTURE_LABELS = ("None", "Closed_Fist", "Open_Palm", "Pointing_Up", "Thumb_Down", "Thumb_Up", "Victory", "ILoveYou")
@@ -64,6 +65,7 @@ class TensorRTGestureRecognizer:
             self.landmarker = _FixedEngine(landmarker_engine, self.stream)
             self.embedder = _FixedEngine(embedder_engine, self.stream)
             self.classifier = _FixedEngine(classifier_engine, self.stream)
+            self.preprocessor = CudaImagePreprocessor(self.stream)
         finally:
             self.cuda_context.pop()
         self.anchors = _palm_anchors()
@@ -83,14 +85,38 @@ class TensorRTGestureRecognizer:
         return canvas, scale, px, py
 
     def _palm_detection(self, rgb: np.ndarray):
-        canvas, scale, px, py = self._letterbox(rgb)
-        output = self.detector({self.detector.inputs[0]: (canvas.astype(np.float32) / 255.0)[None]})
-        logits = output["Identity_1"][0, :, 0]
-        scores = 1.0 / (1.0 + np.exp(-np.clip(logits, -80.0, 80.0)))
-        index = int(np.argmax(scores)); score = float(scores[index])
+        input_name = self.detector.inputs[0]
+        _host, input_device, shape, dtype = self.detector.buffers[input_name]
+        if shape != (1, 192, 192, 3) or dtype != np.dtype(np.float32):
+            raise RuntimeError(f"unexpected BlazePalm input: {shape} {dtype}")
+        scale, px, py = self.preprocessor.letterbox(
+            rgb,
+            input_device,
+            width=192,
+            height=192,
+            fill=128.0,
+            value_scale=1.0 / 255.0,
+            value_bias=0.0,
+        )
+        self.detector.execute_device_only()
+        _rh, regressors_device, regressors_shape, _rd = self.detector.buffers[
+            "Identity"
+        ]
+        _lh, logits_device, logits_shape, _ld = self.detector.buffers[
+            "Identity_1"
+        ]
+        if regressors_shape != (1, 2016, 18) or logits_shape != (1, 2016, 1):
+            raise RuntimeError(
+                f"unexpected BlazePalm outputs: {regressors_shape} {logits_shape}"
+            )
+        index, score, raw = self.preprocessor.argmax_gather(
+            logits_device,
+            regressors_device,
+            count=2016,
+            dimensions=18,
+        )
         if score < self.min_detection_confidence:
             return None
-        raw = output["Identity"][0, index]
         center_x = (self.anchors[index, 0] + raw[0] / 192.0) * 192.0
         center_y = (self.anchors[index, 1] + raw[1] / 192.0) * 192.0
         width, height = max(1.0, float(raw[2])), max(1.0, float(raw[3]))
@@ -120,16 +146,26 @@ class TensorRTGestureRecognizer:
                              center - x_axis * side / 2 + y_axis * side / 2], dtype=np.float32)
         matrix = cv2.getAffineTransform(source, np.asarray([[0, 0], [223, 0], [0, 223]], dtype=np.float32))
         inverse = cv2.invertAffineTransform(matrix)
-        crop = cv2.warpAffine(rgb, matrix, (224, 224), flags=cv2.INTER_LINEAR,
-                              borderMode=cv2.BORDER_REPLICATE)
-        return crop, inverse, side, angle, score
+        return inverse, side, angle, score
 
     def _recognize_rgb(self, rgb: np.ndarray):
         roi = self._hand_roi(rgb)
         if roi is None:
             return SimpleNamespace(gestures=[], handedness=[], hand_landmarks=[])
-        crop, inverse, side, angle, _score = roi
-        output = self.landmarker({self.landmarker.inputs[0]: (crop.astype(np.float32) / 255.0)[None]})
+        inverse, side, angle, _score = roi
+        input_name = self.landmarker.inputs[0]
+        _host, input_device, shape, dtype = self.landmarker.buffers[input_name]
+        if shape != (1, 224, 224, 3) or dtype != np.dtype(np.float32):
+            raise RuntimeError(f"unexpected hand-landmark input: {shape} {dtype}")
+        self.preprocessor.affine(
+            rgb,
+            input_device,
+            width=224,
+            height=224,
+            inverse_matrix=inverse,
+            value_scale=1.0 / 255.0,
+        )
+        output = self.landmarker.execute_preloaded()
         presence = float(output["Identity_1"].reshape(-1)[0])
         if presence < self.min_presence_confidence:
             return SimpleNamespace(gestures=[], handedness=[], hand_landmarks=[])
@@ -189,6 +225,7 @@ class TensorRTGestureRecognizer:
             return
         self.closed = True; self.cuda_context.push()
         try:
+            self.preprocessor.close()
             for name in ("detector", "landmarker", "embedder", "classifier"):
                 getattr(self, name).close(); setattr(self, name, None)
             self.stream = None

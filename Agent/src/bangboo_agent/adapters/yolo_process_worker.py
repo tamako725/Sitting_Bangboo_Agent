@@ -48,11 +48,14 @@ def _run_tensorrt(model_name: str, confidence: float, inference_imgsz: int) -> N
         file=sys.stderr,
         flush=True,
     )
-    while True:
-        frame = _read_message(sys.stdin.buffer)
-        if frame is None:
-            return
-        _write_message(sys.stdout.buffer, detector(frame))
+    try:
+        while True:
+            frame = _read_message(sys.stdin.buffer)
+            if frame is None:
+                return
+            _write_message(sys.stdout.buffer, detector(frame))
+    finally:
+        detector.close()
 
 
 def run(model_name: str, confidence: float, inference_imgsz: int) -> None:

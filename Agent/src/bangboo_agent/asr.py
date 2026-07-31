@@ -235,7 +235,8 @@ class AsyncSenseVoice:
                     )
                     print(
                         "SenseVoice backend=tensorrt "
-                        f"engine={self.config['asr_tensorrt_engine']} device=Orin",
+                        f"engine={self.config['asr_tensorrt_engine']} "
+                        "frontend=cuFFT device=Orin",
                         flush=True,
                     )
                 except Exception as error:

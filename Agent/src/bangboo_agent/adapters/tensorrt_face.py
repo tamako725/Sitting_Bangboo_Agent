@@ -11,6 +11,8 @@ import numpy as np
 import pycuda.driver as cuda
 import tensorrt as trt
 
+from .cuda_image import CudaImagePreprocessor
+
 
 @dataclass
 class NormalizedLandmark:
@@ -56,8 +58,10 @@ class _FixedEngine:
                 raise ValueError(f"expected {name} shape {shape}, got {array.shape}")
             np.copyto(host, array.ravel())
             cuda.memcpy_htod_async(device, host, self.stream)
-        if not self.context.execute_async_v3(stream_handle=self.stream.handle):
-            raise RuntimeError("TensorRT face execution failed")
+        return self.execute_preloaded()
+
+    def execute_preloaded(self) -> dict[str, np.ndarray]:
+        self.execute_device_only()
         for name in self.outputs:
             host, device, _, _ = self.buffers[name]
             cuda.memcpy_dtoh_async(host, device, self.stream)
@@ -66,6 +70,10 @@ class _FixedEngine:
             name: self.buffers[name][0].reshape(self.buffers[name][2]).copy()
             for name in self.outputs
         }
+
+    def execute_device_only(self) -> None:
+        if not self.context.execute_async_v3(stream_handle=self.stream.handle):
+            raise RuntimeError("TensorRT face execution failed")
 
     def close(self):
         self.buffers.clear()
@@ -123,6 +131,7 @@ class TensorRTFaceLandmarker:
                 self.detector = _FixedEngine(detector_model, self.stream)
                 self.anchors = _anchors()
             self.landmarker = _FixedEngine(landmark_engine, self.stream)
+            self.preprocessor = CudaImagePreprocessor(self.stream)
             self.min_detection_confidence = float(min_detection_confidence)
             self.min_presence_confidence = float(min_presence_confidence)
         finally:
@@ -142,16 +151,38 @@ class TensorRTFaceLandmarker:
 
     def _trt_detection(self, rgb: np.ndarray):
         image_h, image_w = rgb.shape[:2]
-        canvas, scale, px, py = self._letterbox(rgb, 128)
-        tensor = canvas.astype(np.float32) / 127.5 - 1.0
-        output = self.detector({self.detector.inputs[0]: tensor[None, ...]})
-        regressors = output["regressors"][0]
-        logits = output["classificators"][0, :, 0]
-        scores = 1.0 / (1.0 + np.exp(-np.clip(logits, -80.0, 80.0)))
-        index = int(np.argmax(scores))
-        if float(scores[index]) < self.min_detection_confidence:
+        input_name = self.detector.inputs[0]
+        _host, input_device, shape, dtype = self.detector.buffers[input_name]
+        if shape != (1, 128, 128, 3) or dtype != np.dtype(np.float32):
+            raise RuntimeError(f"unexpected BlazeFace input: {shape} {dtype}")
+        scale, px, py = self.preprocessor.letterbox(
+            rgb,
+            input_device,
+            width=128,
+            height=128,
+            fill=128.0,
+            value_scale=1.0 / 127.5,
+            value_bias=-1.0,
+        )
+        self.detector.execute_device_only()
+        _rh, regressors_device, regressors_shape, _rd = self.detector.buffers[
+            "regressors"
+        ]
+        _lh, logits_device, logits_shape, _ld = self.detector.buffers[
+            "classificators"
+        ]
+        if regressors_shape != (1, 896, 16) or logits_shape != (1, 896, 1):
+            raise RuntimeError(
+                f"unexpected BlazeFace outputs: {regressors_shape} {logits_shape}"
+            )
+        index, score, raw = self.preprocessor.argmax_gather(
+            logits_device,
+            regressors_device,
+            count=896,
+            dimensions=16,
+        )
+        if score < self.min_detection_confidence:
             return None
-        raw = regressors[index]
         center_x = (self.anchors[index, 0] + raw[0] / 128.0) * 128.0
         center_y = (self.anchors[index, 1] + raw[1] / 128.0) * 128.0
         width = max(1.0, float(raw[2]))
@@ -168,7 +199,7 @@ class TensorRTFaceLandmarker:
             x = (self.anchors[index, 0] + raw[offset] / 128.0) * 128.0
             y = (self.anchors[index, 1] + raw[offset + 1] / 128.0) * 128.0
             keypoints.append(((x - px) / scale / image_w, (y - py) / scale / image_h))
-        return bbox, keypoints, float(scores[index])
+        return bbox, keypoints, score
 
     def _cpu_detection(self, rgb: np.ndarray):
         image = self.mp.Image(
@@ -218,19 +249,26 @@ class TensorRTFaceLandmarker:
         target = np.asarray([[0, 0], [255, 0], [0, 255]], dtype=np.float32)
         matrix = cv2.getAffineTransform(source, target)
         inverse = cv2.invertAffineTransform(matrix)
-        crop = cv2.warpAffine(
-            rgb, matrix, (256, 256), flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        return crop, inverse, side
+        return inverse, side
 
     def _detect_rgb(self, rgb: np.ndarray):
         roi = self._face_roi(rgb)
         if roi is None:
             return SimpleNamespace(face_landmarks=[])
-        crop, inverse, side = roi
-        tensor = crop.astype(np.float32) / 255.0
-        output = self.landmarker({self.landmarker.inputs[0]: tensor[None, ...]})
+        inverse, side = roi
+        input_name = self.landmarker.inputs[0]
+        _host, input_device, shape, dtype = self.landmarker.buffers[input_name]
+        if shape != (1, 256, 256, 3) or dtype != np.dtype(np.float32):
+            raise RuntimeError(f"unexpected face-landmark input: {shape} {dtype}")
+        self.preprocessor.affine(
+            rgb,
+            input_device,
+            width=256,
+            height=256,
+            inverse_matrix=inverse,
+            value_scale=1.0 / 255.0,
+        )
+        output = self.landmarker.execute_preloaded()
         # Identity_1 is the face-presence logit; Identity_2 is a different scalar.
         presence_logit = float(output["Identity_1"].reshape(-1)[0])
         presence = 1.0 / (1.0 + np.exp(-np.clip(presence_logit, -80.0, 80.0)))
@@ -265,6 +303,7 @@ class TensorRTFaceLandmarker:
             self.closed = True
             self.cuda_context.push()
             try:
+                self.preprocessor.close()
                 if self.detector is not None:
                     self.detector.close()
                     self.detector = None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 
 import numpy as np
@@ -29,14 +30,8 @@ class TensorRTSenseVoice:
 
         from ..asr import _install_torchaudio_compat
         _install_torchaudio_compat()
-        from funasr.frontends.wav_frontend import WavFrontend
         from funasr.tokenizer.sentencepiece_tokenizer import SentencepiecesTokenizer
 
-        self.frontend = WavFrontend(
-            cmvn_file=str(model_dir / "am.mvn"), fs=16000, window="hamming",
-            n_mels=80, frame_length=25, frame_shift=10, lfr_m=7, lfr_n=6,
-            dither=1.0,
-        )
         self.tokenizer = SentencepiecesTokenizer(
             str(model_dir / "chn_jpn_yue_eng_ko_spectok.bpe.model")
         )
@@ -46,6 +41,8 @@ class TensorRTSenseVoice:
             raise RuntimeError("SenseVoice TensorRT requested but no CUDA device is visible")
         self.cuda_context = cuda.Device(0).make_context()
         self.stream = cuda.Stream()
+        from .cuda_audio import CudaSenseVoiceFrontend
+        self.gpu_frontend = CudaSenseVoiceFrontend(model_dir / "am.mvn", self.stream)
         self.logger = trt.Logger(trt.Logger.WARNING)
         self.runtime = trt.Runtime(self.logger)
         self.engine = self.runtime.deserialize_cuda_engine(engine_path.read_bytes())
@@ -61,6 +58,8 @@ class TensorRTSenseVoice:
         }
         if names != expected:
             raise RuntimeError(f"unexpected SenseVoice TensorRT tensors: {sorted(names)}")
+        self.closed = False
+        self.cuda_context.pop()
 
     @staticmethod
     def _dtype(value) -> np.dtype:
@@ -80,6 +79,17 @@ class TensorRTSenseVoice:
 
     def transcribe_features(
         self, features: np.ndarray, *, language: str = "auto", use_itn: bool = True
+    ) -> str:
+        self.cuda_context.push()
+        try:
+            return self._transcribe_features(
+                features, language=language, use_itn=use_itn
+            )
+        finally:
+            self.cuda_context.pop()
+
+    def _transcribe_features(
+        self, features: np.ndarray, *, language: str, use_itn: bool
     ) -> str:
         value = np.ascontiguousarray(features, dtype=np.float32)
         if value.ndim != 2 or value.shape[1] != 560:
@@ -134,25 +144,36 @@ class TensorRTSenseVoice:
     def transcribe(
         self, audio: np.ndarray, *, language: str = "auto", use_itn: bool = True
     ) -> str:
-        import torch
-
         samples = np.ascontiguousarray(audio, dtype=np.float32)
-        waveform = torch.from_numpy(samples)[None, :]
-        lengths = torch.tensor([samples.size], dtype=torch.int64)
-        with torch.no_grad():
-            features, feature_lengths = self.frontend(waveform, lengths)
-        length = int(feature_lengths[0])
+        self.cuda_context.push()
+        try:
+            features = self.gpu_frontend(samples)
+        finally:
+            self.cuda_context.pop()
         return self.transcribe_features(
-            features[0, :length].cpu().numpy(), language=language, use_itn=use_itn
+            features, language=language, use_itn=use_itn
         )
 
     def close(self) -> None:
         context = getattr(self, "cuda_context", None)
-        if context is not None:
-            try:
-                context.pop()
-            finally:
-                self.cuda_context = None
+        if context is None or self.closed:
+            return
+        self.closed = True
+        context.push()
+        try:
+            self.stream.synchronize()
+            self.gpu_frontend.close()
+            self.gpu_frontend = None
+            self.allocations.clear()
+            self.context = None
+            self.engine = None
+            self.runtime = None
+            self.stream = None
+            gc.collect()
+        finally:
+            context.pop()
+        context.detach()
+        self.cuda_context = None
 
     def __del__(self):
         try:
