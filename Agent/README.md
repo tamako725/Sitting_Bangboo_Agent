@@ -91,12 +91,14 @@ B线内部还会启动独立的 `yolo_process_worker.py`。它只加载Ultralyti
 当前执行方式已按旧 `bombu_live_demo.py` 对齐：
 
 - YOLO在独立CPU子进程异步运行，主循环提交当前帧并消费最近完成结果。
-- 摄像头使用原生分辨率和原生采集节奏，不强制设置宽高或分析FPS。
+- ROS摄像头按严格递增帧序号消费新帧，只保留最新帧；采集、预览和状态推理默认分别为设备原速、15 Hz和10 Hz。
 - `rotation_degrees=0`、`mirror_horizontal=true`：画面只做左右镜像，不上下倒置。
 - 调试绘制只作用于 `cropped_display` 副本；HSEmotion、SFace和静态手势始终读取未画点的干净裁剪。
-- 非主用户的人脸侦察约5 Hz，YOLO推理尺寸固定为416；主用户继续逐帧维护。
+- YOLO默认8 Hz、候选人脸5 Hz、静态手势5 Hz、情绪2 Hz、身份1 Hz；主用户人脸关键点随10 Hz状态循环维护。
 - 网页画面中主用户为红色粗框，其他人物为绿色细框；人脸有浅色框和中心点。
-- 顶部状态栏还显示静态手势和脱敏身份、友好度、熟悉度。
+- 顶部状态栏还显示静态手势、脱敏身份以及采集/预览/推理FPS和源帧年龄；完整指标位于 `meta.performance`。
+- 预览线程直接读取最新ROS帧并复用最近识别框；框超过 `overlay_ttl_seconds` 后自动隐藏，慢推理不会拖慢原始画面。
+- 单帧异常只丢弃当前帧；ROS超时只重建订阅，YOLO故障只重启YOLO子进程，连续异常达到阈值才重载整条B线。
 
 B线主要输出字段：
 
@@ -159,7 +161,7 @@ D线协议已保留以下结构：
 - `physical_state`：移动、晃动、姿态、跌落、物理状态及六轴IMU。
 - `safety_state.is_triggered`：规则决策的最高优先级安全输入。
 
-生产配置保持 `physical_input.enabled=false`、`backend="disabled"`。不能仅把配置改为 `true`。网页联调时可用 `--physical-simulation` 临时启用 `ros2_simulation` 后端，订阅 `/bangboo/simulation/physical_input`；该覆盖不改写配置文件。仿真支持显示屏/正脸、左右侧脸、头顶、后脑勺、肚子、左右屁股和左右手共10个触摸点，六轴IMU固定为零并带0.5秒输入超时。头顶、后脑勺和肚子额外提供0–1归一化力度；其他区域的非零力度会被拒绝。超时、非零IMU、未知区域或无效JSON都不会进入决策。接入真实外设时仍应新增独立适配器并保持上述输出契约。
+生产配置保持 `physical_input.enabled=false`、`backend="disabled"`。不能仅把配置改为 `true`。网页联调时可用 `--physical-simulation` 临时启用 `ros2_simulation` 后端，订阅 `/bangboo/simulation/physical_input`；该覆盖不改写配置文件。仿真支持左右侧脸、头顶、左右后脑勺、肚子、左右屁股和左右手共10个触摸点，六轴IMU固定为零并带0.5秒输入超时。仅肚子额外提供0–1归一化力度；其他区域的非零力度会被拒绝。超时、非零IMU、未知区域或无效JSON都不会进入决策。接入真实外设时仍应新增独立适配器并保持上述输出契约。
 
 ## 7. Coordinator与状态时效
 

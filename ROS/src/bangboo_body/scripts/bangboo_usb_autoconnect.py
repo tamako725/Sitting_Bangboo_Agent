@@ -79,7 +79,7 @@ def link_exists(interface):
     ).returncode == 0
 
 
-def setup_slcan(can_port, interface, slcan_speed, chmod_mode):
+def setup_slcan(can_port, interface, slcan_speed, uart_speed, chmod_mode):
     slcand = shutil.which('slcand')
     ip = shutil.which('ip')
     if not ip:
@@ -98,7 +98,8 @@ def setup_slcan(can_port, interface, slcan_speed, chmod_mode):
     else:
         run(['pkill', '-f', f'slcand.*{interface}'], check=False)
 
-    run([slcand, '-o', '-c', slcan_speed, str(can_port), interface])
+    run([slcand, '-o', '-c', '-f', slcan_speed, '-S', uart_speed, str(can_port), interface])
+    run([ip, 'link', 'set', interface, 'txqueuelen', '1000'])
     run([ip, 'link', 'set', interface, 'up'])
     run([ip, 'link', 'show', interface], check=False)
     return 0
@@ -115,7 +116,8 @@ def main():
     parser.add_argument(
         '--can-interface', default='can0', help='SocketCAN interface name to create.'
     )
-    parser.add_argument('--slcan-speed', default='-s8', help='slcand speed option, -s8 is 1 Mbps.')
+    parser.add_argument('--slcan-speed', default='-s8', help='slcand CAN speed option, -s8 is 1 Mbps.')
+    parser.add_argument('--uart-speed', default='1000000', help='slcand UART speed in baud.')
     parser.add_argument(
         '--chmod',
         default='666',
@@ -164,7 +166,7 @@ def main():
 
     if esp32:
         chmod_if_requested(esp32, args.chmod)
-    return setup_slcan(can, args.can_interface, args.slcan_speed, args.chmod)
+    return setup_slcan(can, args.can_interface, args.slcan_speed, args.uart_speed, args.chmod)
 
 
 if __name__ == '__main__':

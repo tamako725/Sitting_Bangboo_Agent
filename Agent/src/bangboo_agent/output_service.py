@@ -189,6 +189,8 @@ class Ros2Publisher:
         self.node = Node("bangboo_agent_physical_output")
         self.publishers = {
             "body": self.node.create_publisher(String, config["body_topic"], 10),
+            "body_control": self.node.create_publisher(
+                String, config.get("body_control_topic", "/body_control/test_command"), 10),
             "ears": self.node.create_publisher(String, config["ear_topic"], 10),
             "display": self.node.create_publisher(String, config["display_topic"], 2),
             "speaker": self.node.create_publisher(String, config["speaker_topic"], 2),
@@ -212,6 +214,9 @@ class Ros2Publisher:
 
 def output_worker(config: dict, stop_event) -> None:
     output_config = config["output"]
+    # Create ROS publishers before synchronous asset preloading so DDS discovery
+    # progresses while the motion library is being parsed.
+    publisher = Ros2Publisher(output_config) if output_config["enabled"] else None
     library = ActionLibrary(config["paths"]["action_library"])
     audio_trigger = ActionAudioTrigger(load_audio_timing(library.root))
     # Pay parsing cost once before the real-time loop; action switches then only
@@ -236,8 +241,15 @@ def output_worker(config: dict, stop_event) -> None:
         stationary_min_seconds=float(output_config.get("stationary_min_seconds", 0.5)),
         stationary_blend_seconds=float(output_config.get("stationary_blend_seconds", 0.2)),
         idle_loop_seam_seconds=float(output_config.get("idle_loop_seam_seconds", 0.2)),
+        environment_motion_variation_enabled=bool(
+            output_config.get("environment_motion_variation_enabled", False)),
+        environment_yaw_scale_min=float(
+            output_config.get("environment_yaw_scale_min", 0.85)),
+        environment_yaw_scale_max=float(
+            output_config.get("environment_yaw_scale_max", 1.15)),
+        environment_yaw_limit_degrees=float(
+            output_config.get("environment_yaw_limit_degrees", 30.0)),
     )
-    publisher = Ros2Publisher(output_config) if output_config["enabled"] else None
     runtime = Path(config["paths"]["runtime"])
     decision_path = runtime / "decision_snapshot.json"
     writer = ChangeAwareWriter(runtime / "output_snapshot.json", 0.5)
@@ -248,6 +260,7 @@ def output_worker(config: dict, stop_event) -> None:
     filtered_ears = None
     filtered_at = time.monotonic()
     last_action = last_display = None
+    next_body_arm_retry = 0.0
     decision = {}
     next_decision_read = 0.0
     next_snapshot = 0.0
@@ -285,6 +298,14 @@ def output_worker(config: dict, stop_event) -> None:
 
             if publisher:
                 publisher.send("body", targets["body_payload"])
+                # The default idle action is streamed immediately at startup; it
+                # must not arm the motors. A real Agent action explicitly arms once.
+                if requested not in {
+                    "M4U0I0E1", "COMMAND_STOP", "SAFETY_OVERRIDE"
+                } and started >= next_body_arm_retry:
+                    publisher.send("body_control", "mit_on")
+                    next_body_arm_retry = started + float(
+                        output_config.get("body_arm_retry_seconds", 0.5))
                 if started >= next_ear:
                     publisher.send("ears", targets["ear_payload"]); next_ear = started + ear_period
                 if command and started >= next_display and command != last_display:
@@ -312,6 +333,7 @@ def output_worker(config: dict, stop_event) -> None:
                 "display": display_value,
                 "audio_path": str(audio) if audio else None,
                 "audio_timing": audio_timing,
+                "environment_motion": sample["environment_motion"],
                 "idle_overlay": {
                     "active": sample["idle_overlay_active"],
                     "mix_weight": round(float(sample["idle_mix_weight"]), 6),

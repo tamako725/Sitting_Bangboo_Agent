@@ -103,11 +103,11 @@
           </div>
           <div id="panel-d-body" class="card-body">
             <div class="touch-controls" aria-label="触摸区域测试按钮">
-              <button id="touch-head-front" class="touch-button" type="button" data-touch-area="head_front">显示屏/正脸</button>
               <button id="touch-cheek-left" class="touch-button" type="button" data-touch-area="cheek_left">左侧脸</button>
               <button id="touch-cheek-right" class="touch-button" type="button" data-touch-area="cheek_right">右侧脸</button>
-              <button id="touch-head-top" class="touch-button force-capable" type="button" data-touch-area="head_top">头顶 · 力度</button>
-              <button id="touch-head-back" class="touch-button force-capable" type="button" data-touch-area="head_back">后脑勺 · 力度</button>
+              <button id="touch-head-top" class="touch-button" type="button" data-touch-area="head_top">头顶</button>
+              <button id="touch-head-back-left" class="touch-button" type="button" data-touch-area="head_back_left">左后脑勺</button>
+              <button id="touch-head-back-right" class="touch-button" type="button" data-touch-area="head_back_right">右后脑勺</button>
               <button id="touch-belly" class="touch-button force-capable" type="button" data-touch-area="belly">肚子 · 力度</button>
               <button id="touch-butt-left" class="touch-button" type="button" data-touch-area="butt_left">左屁股</button>
               <button id="touch-butt-right" class="touch-button" type="button" data-touch-area="butt_right">右屁股</button>
@@ -115,7 +115,7 @@
               <button id="touch-hand-right" class="touch-button" type="button" data-touch-area="hand_right">右手</button>
             </div>
             <label class="force-control" for="touch-force">
-              <span>力度（仅头顶、后脑勺、肚子）</span>
+              <span>力度（仅肚子）</span>
               <input id="touch-force" type="range" min="0" max="1" step="0.05" value="0.5" />
               <strong id="touch-force-value">0.50</strong>
             </label>

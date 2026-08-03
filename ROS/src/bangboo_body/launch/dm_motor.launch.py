@@ -23,15 +23,15 @@ def generate_launch_description():
     config_file = os.path.join(
         get_package_share_directory('bangboo_body'),
         'config',
-        'dm_motor.yaml',
+        'body_control.yaml',
     )
 
     return LaunchDescription(
         [
             Node(
                 package='bangboo_body',
-                executable='dm_motor_node',
-                name='dm_motor_node',
+                executable='dm_motors_node',
+                name='dm_motors_node',
                 output='screen',
                 emulate_tty=True,
                 parameters=[config_file],

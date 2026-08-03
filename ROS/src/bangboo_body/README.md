@@ -10,10 +10,9 @@
 | `camera_node` | 树莓派或 V4L2 相机采集 |
 | `esp32_serial_node` | ESP32 麦克风上行、屏幕/扬声器下行 |
 | `body_motion_node` | action code/BVH 到身体弧度和耳朵角度 |
-| `body_control_node` | 三轴限位、MIT 命令、耳朵 CAN 编码与离线保护 |
-| `dm_motor_node` | 达妙电机 CAN 编解码 |
-| `can_bridge_node` | SocketCAN 与 ROS2 话题桥接 |
-| `controller_node` | 三轴前馈/PID 辅助控制 |
+| `body_control_node` | 三轴限位、MIT 命令、启动对齐和耳朵同步回中触发 |
+| `dm_motors_node` | 单 SocketCAN、统一三轴达妙电机控制与反馈 |
+| `ear_servo_control_node` | 四路 HLS 耳朵舵机串口反馈、电流 PD 控制和故障锁存 |
 
 ## 构建与启动
 
@@ -32,8 +31,22 @@ ros2 launch bangboo_body bangboo_agent.launch.py
 ros2 launch bangboo_body body_control.launch.py
 ros2 launch bangboo_body camera.launch.py
 ros2 launch bangboo_body esp32_serial.launch.py
-ros2 launch bangboo_body can_bridge.launch.py
+ros2 launch bangboo_body dm_motor.launch.py
 ```
+
+## 独立三轴电机手动测试
+
+只启动 SocketCAN、三个 DM 电机节点和 body control：
+
+```bash
+ros2 launch bangboo_body motor_manual.launch.py
+```
+
+该入口在使能前持续发送零增益、零力矩 MIT。先发送 `enable_only`，确认反馈
+`state=1` 后读取当前 pitch 位置。再用当前实际位置作为首个目标并发送 `mit_on`，
+随后才以小步进修改 `body_target yaw roll pitch`。当前配置仅 `pitch.active=true`，
+因此三轴命令中只有第三个值会驱动 ID 1 / master 0x11。`stop` 回到零增益输出，
+`mit_off` 等价，`disable` 需直接发给对应 dm_motor command topic。
 
 ## 关键话题
 
@@ -46,14 +59,24 @@ ros2 launch bangboo_body can_bridge.launch.py
 | `/body_control/test_command` | Test-only fixed/body-motion commands such as `body_target yaw roll pitch` |
 | `/body_control/external_targets` | Agent/external target command: `targets yaw roll pitch left_ear_roll left_ear_pitch right_ear_roll right_ear_pitch` |
 | `/body_motion/ear_target` | 四路耳朵角度 |
+| `/ear_servo/command` | 耳朵控制命令：`startup_home 秒数`、`stop`、`reset`、`status` |
+| `/ear_servo/status` | 耳朵位置、电流、同步回中和故障锁存状态 |
 | `/esp32/display_command` | RGB565 屏幕命令 |
 | `/esp32/speaker_command` | 扬声器播放/停止 |
-| `/can_tx`, `/can_rx` | CAN 桥接 |
 
 ## 配置
 
 - `config/body_control.yaml`：电机 ID、限位、PID、耳朵 CAN 映射、相机。
+- `config/ear_servo_control.yaml`：舵机串口、ID、零位、角度/编码器范围和电流 PD 参数。
 - `config/esp32_serial.yaml`：串口、屏幕、麦克风和扬声器。
 - `config/bangboo_agent.yaml`：Agent 话题、网页、表情与音频输出。
 
 身体三轴使用弧度；耳朵使用度。实机运行前应先确认电机 ID、零点、转向和限位。
+
+硬件启动时，耳朵节点先只读取反馈。身体三轴保持实测位置后，
+`body_control_node` 在开始中立位过渡时发送同持续时间的 `startup_home`，
+使身体和耳朵同步回中。耳朵使用固定起终点的 minimum-jerk 轨迹，3 秒后
+继续保持中位，只有四轴位置与速度都进入配置容差才开放 Agent；第一条
+Agent 目标不会缩短尚未完成的启动轨迹。同步完成前会忽略 Agent 耳朵目标。任一舵机通信或
+状态错误会锁存 `ERROR` 并关闭全部耳朵力矩；检查硬件后必须显式发送
+`reset`，再由 `startup_home` 重新进入控制，流式 Agent 目标不会自动复位故障。

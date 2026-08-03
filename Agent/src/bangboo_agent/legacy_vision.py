@@ -566,8 +566,13 @@ class EmotionRecognizer:
     - 置信度低于阈值时输出 unknown
     """
 
-    def __init__(self, model_path=HSEMOTION_MODEL_PATH):
+    def __init__(
+        self,
+        model_path=HSEMOTION_MODEL_PATH,
+        infer_interval_seconds=EMOTION_INFER_INTERVAL_SECONDS,
+    ):
         self.last_infer_time = 0.0
+        self.infer_interval_seconds = max(0.01, float(infer_interval_seconds))
         self.vote_history = deque()   # [(timestamp, emotion_label), ...]
         self.current_emotion = "unknown"
         self._hse = HSEmotionRecognizer(
@@ -599,7 +604,7 @@ class EmotionRecognizer:
             self.current_emotion = self._majority_vote()
             return self.current_emotion
 
-        if now - self.last_infer_time < EMOTION_INFER_INTERVAL_SECONDS:
+        if now - self.last_infer_time < self.infer_interval_seconds:
             return self.current_emotion  # 还没到推理间隔，复用上次的平滑结果
 
         self.last_infer_time = now
@@ -1113,8 +1118,11 @@ class GestureDetector:
 class HandGestureRecognizer:
     """Throttle and smooth MediaPipe's seven static gesture categories."""
 
-    def __init__(self, recognizer):
+    def __init__(
+        self, recognizer, infer_interval_seconds=HAND_GESTURE_INFER_INTERVAL_SECONDS
+    ):
         self._recognizer = recognizer
+        self.infer_interval_seconds = max(0.01, float(infer_interval_seconds))
         self.vote_history = deque()
         self.current_gesture = "none"
         self.current_score = 0.0
@@ -1148,7 +1156,7 @@ class HandGestureRecognizer:
             self._trim(now)
             self.current_gesture = self._majority_label()
             return self.current_gesture, self.current_score
-        if now - self.last_infer_time < HAND_GESTURE_INFER_INTERVAL_SECONDS:
+        if now - self.last_infer_time < self.infer_interval_seconds:
             return self.current_gesture, self.current_score
 
         self.last_infer_time = now

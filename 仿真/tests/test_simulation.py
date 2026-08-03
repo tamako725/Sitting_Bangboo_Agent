@@ -93,6 +93,22 @@ class SimulationTests(unittest.TestCase):
             self.assertEqual(snapshot["target_source"], "agent_api_fallback")
             self.assertEqual(snapshot["targets"], expected)
 
+    def test_safe_mode_uses_agent_targets_without_enabling_hardware(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            expected = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            state.update_agent(
+                None, None,
+                {"hardware_enabled": False, "targets": {
+                    "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, expected)),
+                }},
+                None, now=10.0,
+            )
+            snapshot = state.snapshot(now=10.1)
+            self.assertEqual(snapshot["target_source"], "agent_api_fallback")
+            self.assertEqual(snapshot["targets"], expected)
+
     def test_ros_watchdog_restarts_receiver_when_agent_is_fresh_but_ros_is_stale(self):
         class FakeReceiver:
             def __init__(self):
@@ -288,18 +304,18 @@ class SimulationTests(unittest.TestCase):
     def test_touch_input_supports_front_back_and_deadman_release(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
-            state.update_touch_input({"active": True, "area": "head_front"}, now=10.0)
+            state.update_touch_input({"active": True, "area": "head_top"}, now=10.0)
             front = state.physical_input_payload(now=10.2)
             self.assertTrue(front["touch"]["detected"])
-            self.assertEqual(front["touch"]["area"], "head_front")
+            self.assertEqual(front["touch"]["area"], "head_top")
             self.assertEqual(front["touch"]["duration_ms"], 199)
             self.assertEqual(front["imu"], [0.0] * 6)
 
-            state.update_touch_input({"active": True, "area": "head_back", "force": 0.7}, now=10.25)
+            state.update_touch_input({"active": True, "area": "head_back_left"}, now=10.25)
             back = state.physical_input_payload(now=10.3)
             self.assertTrue(back["touch"]["detected"])
-            self.assertEqual(back["touch"]["area"], "head_back")
-            self.assertEqual(back["touch"]["force"], 0.7)
+            self.assertEqual(back["touch"]["area"], "head_back_left")
+            self.assertEqual(back["touch"]["force"], 0.0)
             expired = state.physical_input_payload(now=10.8)
             self.assertFalse(expired["touch"]["detected"])
             self.assertEqual(expired["touch"]["area"], "none")
@@ -310,11 +326,15 @@ class SimulationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 state.update_touch_input({"active": True, "area": "left"})
 
-    def test_force_is_limited_to_top_back_head_and_belly(self):
+    def test_force_is_limited_to_belly(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
             with self.assertRaises(ValueError):
                 state.update_touch_input({"active": True, "area": "hand_left", "force": 0.5})
+            with self.assertRaises(ValueError):
+                state.update_touch_input({"active": True, "area": "head_top", "force": 0.5})
+            with self.assertRaises(ValueError):
+                state.update_touch_input({"active": True, "area": "head_back_right", "force": 0.5})
             state.update_touch_input({"active": True, "area": "belly", "force": 0.5})
             self.assertEqual(state.physical_input_payload()["touch"]["force"], 0.5)
 
@@ -322,8 +342,14 @@ class SimulationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
             context = simulation.WebContext(state, "http://127.0.0.1:8878")
-            context.update_vision(b"jpeg-frame", "123.456", None)
+            context.update_vision(
+                b"jpeg-frame", "123.456", None, sequence="7", stale=False
+            )
             self.assertEqual(context.vision_snapshot(), (b"jpeg-frame", "123.456", None))
+            sequence, age, stale = context.vision_metadata()
+            self.assertEqual(sequence, "7")
+            self.assertIsNotNone(age)
+            self.assertFalse(stale)
             self.assertEqual(context.wait_vision(None, timeout=0.01)[:2],
                              (b"jpeg-frame", "123.456"))
 

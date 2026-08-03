@@ -19,9 +19,10 @@ if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   exit 1
 fi
 
-echo "警告：启动后耳朵会自动使能，并以低电流移动到已标定中立位。"
+echo "三舵机诊断模式：ID0/right_roll 已由 launch 禁用，节点不会读写 ID0。"
+echo "必须先断开舵机电源再拔 ID0；启动节点本身不会自动回中。"
 echo "节点只监听 /ear_servo/test_target，不会接收 Agent 的 /ear_servo/target。"
-echo "首次反馈读取或位置限位检查失败时拒绝归中；正常归中后看门狗会自动失能。"
+echo "启动成功后，向 /ear_servo/test_command 发布 'startup_home 3.0' 执行三轴回中。"
 
 nohup setsid ros2 launch bangboo_body ear_servo_control.launch.py >"$LOG_FILE" 2>&1 &
 echo $! > "$PID_FILE"
@@ -30,5 +31,5 @@ if ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   echo "耳朵测试节点启动失败，请查看 $LOG_FILE" >&2
   exit 1
 fi
-echo "耳朵独立测试节点已启动；正在或已经执行启动归中。日志：$LOG_FILE"
+echo "耳朵独立测试节点已启动（尚未回中）。日志：$LOG_FILE"
 echo "停止命令：./stop_ears_test.sh"

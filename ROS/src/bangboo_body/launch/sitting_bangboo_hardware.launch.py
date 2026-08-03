@@ -11,12 +11,11 @@ def generate_launch_description():
     share = Path(get_package_share_directory("bangboo_body"))
     body_cfg = str(share / "config" / "body_control.yaml")
     ear_cfg = str(share / "config" / "ear_servo_control.yaml")
-    can_cfg = str(share / "config" / "can_bridge.yaml")
     esp_cfg = str(share / "config" / "esp32_serial.yaml")
     can_if = LaunchConfiguration("can_interface")
     nodes = [
-        Node(package="bangboo_body", executable="can_bridge_node",
-             parameters=[can_cfg, {"interface_name": can_if, "enable_keyboard": False}],
+        Node(package="bangboo_body", executable="dm_motors_node",
+             parameters=[body_cfg, {"can_interface": can_if}],
              output="screen", emulate_tty=True),
         Node(package="bangboo_body", executable="esp32_serial_node",
              parameters=[esp_cfg, {"port": LaunchConfiguration("esp32_port"),
@@ -31,17 +30,10 @@ def generate_launch_description():
              }],
              output="screen", emulate_tty=True),
     ]
-    nodes.extend(Node(package="bangboo_body", executable="dm_motor_node",
-        name=f"{axis}_dm_motor", parameters=[body_cfg], output="screen", emulate_tty=True)
-        for axis in ("yaw", "roll", "pitch"))
-    nodes.extend(Node(package="bangboo_body", executable="controller_node",
-        name=f"{axis}_torque_feedforward_controller", parameters=[body_cfg],
-        output="screen", emulate_tty=True) for axis in ("yaw", "roll", "pitch"))
     nodes.extend([
         Node(package="bangboo_body", executable="body_control_node",
              parameters=[body_cfg, {
                  "open_feedback_terminal": False,
-                 "enable_ear_can_output": False,
              }],
              output="screen", emulate_tty=True),
         Node(package="bangboo_body", executable="camera_node",

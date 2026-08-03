@@ -93,6 +93,52 @@
         ]
       }
     },
+    "M1U0I0E1": {
+      "label": "主动发现感",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M1U1I0E0": {
+      "label": "谨慎环境确认",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, 10], "source": "normal", "clip": "cycle", "playback": "source_time"},
+          {"local_bvh_frames": [11, 30], "source": "serious", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [31, 92], "source": "serious", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [93, 112], "source": "serious", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [113, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M1U1I0E1": {
+      "label": "紧张确认来源",
+      "phases": {
+        "entry": [
+          {"local_bvh_frames": [0, 8], "source": "excited", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [9, 15], "source": "excited", "clip": "active", "playback": "source_time"},
+          {"local_bvh_frames": [16, 35], "source": "serious", "clip": "enter", "playback": "fit"},
+          {"local_bvh_frames": [36, null], "source": "serious", "clip": "active", "playback": "source_time"}
+        ],
+        "loop": [
+          {"local_bvh_frames": [0, null], "source": "serious", "clip": "active", "playback": "source_time"}
+        ],
+        "exit": [
+          {"local_bvh_frames": [0, 15], "source": "serious", "clip": "exit", "playback": "fit"},
+          {"local_bvh_frames": [16, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
+    "M1U1I1E0": {
+      "label": "害羞偷看",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
     "M2U0I0E0": {
       "label": "低强度接收",
       "phases": {

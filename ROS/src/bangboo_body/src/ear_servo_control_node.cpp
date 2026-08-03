@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -37,6 +38,9 @@ namespace
 {
 constexpr uint8_t kRead = 0x02;
 constexpr uint8_t kWrite = 0x03;
+constexpr uint8_t kSyncRead = 0x82;
+constexpr uint8_t kSyncWrite = 0x83;
+constexpr uint8_t kBroadcastId = 0xFE;
 constexpr uint8_t kModeAddress = 33;
 constexpr uint8_t kCurrentMode = 2;
 constexpr uint8_t kPositionMode = 0;
@@ -49,6 +53,7 @@ constexpr double kSpeedUnitDegPerSecond = 0.732 * 6.0;
 struct AxisConfig
 {
   std::string name;
+  bool enabled{true};
   int servo_id{0};
   double min_deg{0.0};
   double max_deg{0.0};
@@ -164,7 +169,80 @@ public:
         static_cast<uint8_t>((value >> 8) & 0xFFU)}, 0);
   }
 
+  std::vector<std::vector<uint8_t>> sync_read_register(
+    const std::vector<int> & ids, uint8_t address, uint8_t length)
+  {
+    if (ids.empty()) {
+      return {};
+    }
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    if (fd_ < 0) {
+      throw std::runtime_error("servo serial port is closed");
+    }
+    std::vector<uint8_t> parameters{address, length};
+    for (const int id : ids) {
+      if (id < 0 || id >= kBroadcastId) {
+        throw std::runtime_error("invalid servo ID in sync read");
+      }
+      parameters.push_back(static_cast<uint8_t>(id));
+    }
+    send_packet(kBroadcastId, kSyncRead, parameters);
+    try {
+      return receive_sync_packets(ids, address, length);
+    } catch (...) {
+      recover_input();
+      throw;
+    }
+  }
+
+  void sync_write_words(
+    uint8_t address, const std::vector<std::pair<int, uint16_t>> & values)
+  {
+    if (values.empty()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    if (fd_ < 0) {
+      throw std::runtime_error("servo serial port is closed");
+    }
+    std::vector<uint8_t> parameters{address, 2};
+    for (const auto & [id, value] : values) {
+      if (id < 0 || id >= kBroadcastId) {
+        throw std::runtime_error("invalid servo ID in sync write");
+      }
+      parameters.push_back(static_cast<uint8_t>(id));
+      parameters.push_back(static_cast<uint8_t>(value & 0xFFU));
+      parameters.push_back(static_cast<uint8_t>((value >> 8) & 0xFFU));
+    }
+    // Broadcast SYNC WRITE intentionally has no status response.
+    send_packet(kBroadcastId, kSyncWrite, parameters);
+  }
+
 private:
+  static std::string hex_bytes(const std::vector<uint8_t> & bytes)
+  {
+    std::ostringstream stream;
+    stream << std::hex << std::setfill('0');
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      if (i != 0) {
+        stream << ' ';
+      }
+      stream << std::setw(2) << static_cast<unsigned int>(bytes[i]);
+    }
+    return stream.str();
+  }
+
+  static const char * instruction_name(uint8_t instruction)
+  {
+    if (instruction == kRead) {
+      return "READ";
+    }
+    if (instruction == kWrite) {
+      return "WRITE";
+    }
+    return "UNKNOWN";
+  }
+
   [[noreturn]] void throw_system_error(const std::string & operation)
   {
     const auto message = operation + " failed: " + std::strerror(errno);
@@ -172,18 +250,13 @@ private:
     throw std::runtime_error(message);
   }
 
-  std::vector<uint8_t> transact(
-    int id, uint8_t instruction, const std::vector<uint8_t> & parameters,
-    std::size_t expected_parameters)
+  void send_packet(
+    uint8_t id, uint8_t instruction, const std::vector<uint8_t> & parameters)
   {
-    std::lock_guard<std::mutex> lock(io_mutex_);
-    if (fd_ < 0) {
-      throw std::runtime_error("servo serial port is closed");
-    }
     std::vector<uint8_t> packet(parameters.size() + 6, 0);
     packet[0] = 0xFF;
     packet[1] = 0xFF;
-    packet[2] = static_cast<uint8_t>(id);
+    packet[2] = id;
     packet[3] = static_cast<uint8_t>(parameters.size() + 2);
     packet[4] = instruction;
     std::copy(parameters.begin(), parameters.end(), packet.begin() + 5);
@@ -193,7 +266,6 @@ private:
     }
     packet.back() = static_cast<uint8_t>(~checksum & 0xFFU);
 
-    tcflush(fd_, TCIFLUSH);
     std::size_t sent = 0;
     while (sent < packet.size()) {
       const auto count = ::write(fd_, packet.data() + sent, packet.size() - sent);
@@ -204,13 +276,171 @@ private:
       }
     }
     tcdrain(fd_);
-    auto response = receive_packet(expected_parameters + 6);
+  }
+
+  std::vector<std::vector<uint8_t>> receive_sync_packets(
+    const std::vector<int> & ids, uint8_t address, uint8_t parameter_count)
+  {
+    std::vector<std::vector<uint8_t>> results(ids.size());
+    std::vector<bool> received(ids.size(), false);
+    std::size_t received_count = 0;
+    std::size_t discarded_frames = 0;
+    std::vector<uint8_t> last_bad_frame;
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(timeout_ms_);
+    while (std::chrono::steady_clock::now() < deadline && received_count < ids.size()) {
+      while (received_count < ids.size()) {
+        while (rx_buffer_.size() >= 2 &&
+          !(rx_buffer_[0] == 0xFF && rx_buffer_[1] == 0xFF))
+        {
+          rx_buffer_.erase(rx_buffer_.begin());
+        }
+        if (rx_buffer_.size() < 4) {
+          break;
+        }
+        const std::size_t packet_size = static_cast<std::size_t>(rx_buffer_[3]) + 4;
+        const std::size_t expected_size = static_cast<std::size_t>(parameter_count) + 6;
+        if (packet_size != expected_size) {
+          ++discarded_frames;
+          rx_buffer_.erase(rx_buffer_.begin());
+          continue;
+        }
+        if (rx_buffer_.size() < packet_size) {
+          break;
+        }
+        std::vector<uint8_t> response(
+          rx_buffer_.begin(), rx_buffer_.begin() + packet_size);
+        unsigned int checksum = 0;
+        for (std::size_t i = 2; i + 1 < response.size(); ++i) {
+          checksum += response[i];
+        }
+        if (response.back() != static_cast<uint8_t>(~checksum & 0xFFU)) {
+          ++discarded_frames;
+          last_bad_frame = response;
+          // Drop only one byte. A valid header may already exist inside the
+          // damaged candidate, so scan again instead of discarding the frame.
+          rx_buffer_.erase(rx_buffer_.begin());
+          continue;
+        }
+        rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.begin() + packet_size);
+        const auto id_it = std::find(ids.begin(), ids.end(), static_cast<int>(response[2]));
+        if (id_it == ids.end()) {
+          ++discarded_frames;
+          continue;
+        }
+        const auto result_index = static_cast<std::size_t>(std::distance(ids.begin(), id_it));
+        if (received[result_index]) {
+          ++discarded_frames;
+          continue;
+        }
+        if (response[4] != 0) {
+          std::ostringstream message;
+          message << "ID" << static_cast<unsigned int>(response[2]) <<
+            " sync read status error=0x" << std::hex <<
+            static_cast<unsigned int>(response[4]) << " address=0x" <<
+            static_cast<unsigned int>(address);
+          throw std::runtime_error(message.str());
+        }
+        results[result_index] = {
+          response.begin() + 5, response.end() - 1};
+        received[result_index] = true;
+        ++received_count;
+      }
+      if (received_count == ids.size()) {
+        return results;
+      }
+
+      pollfd descriptor{fd_, POLLIN, 0};
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+      const auto ready = poll(
+        &descriptor, 1, static_cast<int>(std::max<int64_t>(1, remaining)));
+      if (ready < 0 && errno != EINTR) {
+        throw std::runtime_error("serial poll failed: " + std::string(std::strerror(errno)));
+      }
+      if (ready <= 0) {
+        continue;
+      }
+      std::array<uint8_t, 256> chunk{};
+      const auto count = ::read(fd_, chunk.data(), chunk.size());
+      if (count > 0) {
+        rx_buffer_.insert(rx_buffer_.end(), chunk.begin(), chunk.begin() + count);
+      }
+    }
+    std::ostringstream message;
+    message << "sync servo response timeout on " << port_ << " address=0x" << std::hex <<
+      static_cast<unsigned int>(address) << " received=" << std::dec << received_count <<
+      "/" << ids.size() << " missing_ids=";
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      if (!received[i]) {
+        message << ids[i] << ",";
+      }
+    }
+    message << " discarded_frames=" << discarded_frames;
+    if (!last_bad_frame.empty()) {
+      message << " last_bad_frame=[" << hex_bytes(last_bad_frame) << "]";
+    }
+    throw std::runtime_error(message.str());
+  }
+
+  void recover_input()
+  {
+    rx_buffer_.clear();
+    tcflush(fd_, TCIFLUSH);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+    std::array<uint8_t, 256> discarded{};
+    while (std::chrono::steady_clock::now() < deadline) {
+      pollfd descriptor{fd_, POLLIN, 0};
+      const int ready = poll(&descriptor, 1, 2);
+      if (ready <= 0) {
+        break;
+      }
+      while (::read(fd_, discarded.data(), discarded.size()) > 0) {}
+    }
+    tcflush(fd_, TCIFLUSH);
+  }
+
+  std::vector<uint8_t> transact(
+    int id, uint8_t instruction, const std::vector<uint8_t> & parameters,
+    std::size_t expected_parameters)
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    if (fd_ < 0) {
+      throw std::runtime_error("servo serial port is closed");
+    }
+    send_packet(static_cast<uint8_t>(id), instruction, parameters);
+    std::vector<uint8_t> response;
+    try {
+      response = receive_packet(expected_parameters + 6);
+    } catch (const std::exception & error) {
+      std::ostringstream stream;
+      stream << "ID" << id << " servo transaction failed instruction=" <<
+        instruction_name(instruction) << " address=0x" << std::hex << std::setw(2) <<
+        std::setfill('0') << static_cast<unsigned int>(parameters.empty() ? 0 : parameters[0]) <<
+        ": " << error.what();
+      throw std::runtime_error(stream.str());
+    }
     if (response[2] != static_cast<uint8_t>(id)) {
-      throw std::runtime_error("received a response from an unexpected servo ID");
+      std::ostringstream stream;
+      stream << "servo response ID mismatch: requested_id=" << id <<
+        " received_id=" << static_cast<unsigned int>(response[2]) <<
+        " instruction=" << instruction_name(instruction) << "(0x" <<
+        std::hex << std::setw(2) << std::setfill('0') <<
+        static_cast<unsigned int>(instruction) << ") address=0x" <<
+        std::setw(2) << static_cast<unsigned int>(parameters.empty() ? 0 : parameters[0]) <<
+        " request_params=[" << hex_bytes(parameters) << "] response=[" <<
+        hex_bytes(response) << "]";
+      throw std::runtime_error(stream.str());
     }
     if (response[4] != 0) {
       std::ostringstream stream;
-      stream << "ID" << id << " servo error 0x" << std::hex << static_cast<int>(response[4]);
+      stream << "ID" << id << " servo status error=0x" << std::hex <<
+        std::setw(2) << std::setfill('0') << static_cast<unsigned int>(response[4]) <<
+        " instruction=" << instruction_name(instruction) << "(0x" << std::setw(2) <<
+        static_cast<unsigned int>(instruction) << ") address=0x" << std::setw(2) <<
+        static_cast<unsigned int>(parameters.empty() ? 0 : parameters[0]) <<
+        " request_params=[" << hex_bytes(parameters) << "] response=[" <<
+        hex_bytes(response) << "]";
       throw std::runtime_error(stream.str());
     }
     return {response.begin() + 5, response.end() - 1};
@@ -262,6 +492,7 @@ private:
   int baud_rate_{1000000};
   int timeout_ms_{20};
   int fd_{-1};
+  std::vector<uint8_t> rx_buffer_;
   std::mutex io_mutex_;
 };
 }  // namespace
@@ -274,7 +505,11 @@ public:
   {
     port_ = declare_parameter<std::string>("port", "auto");
     baud_rate_ = declare_parameter<int>("baud_rate", 1000000);
-    serial_timeout_ms_ = declare_parameter<int>("serial_timeout_ms", 50);
+    serial_timeout_ms_ = declare_parameter<int>("serial_timeout_ms", 15);
+    serial_failure_limit_ = static_cast<int>(std::max<int64_t>(
+      1, declare_parameter<int64_t>("serial_failure_limit", 3)));
+    serial_hold_grace_seconds_ = std::max(
+      0.0, declare_parameter<double>("serial_hold_grace_seconds", 0.2));
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 50.0);
     transition_seconds_ = declare_parameter<double>("transition_seconds", 1.0);
     max_setpoint_velocity_deg_s_ = std::max(1.0,
@@ -295,6 +530,9 @@ public:
     startup_home_max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
       declare_parameter<int64_t>("startup_home_max_current_raw", 30), 1,
       max_current_raw_));
+    startup_home_retry_max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("startup_home_retry_max_current_raw", 20), 1,
+      startup_home_max_current_raw_));
     command_timeout_seconds_ = std::max(0.1,
       declare_parameter<double>("command_timeout_seconds", 1.5));
     open_control_terminal_ = declare_parameter<bool>("open_control_terminal", true);
@@ -307,6 +545,12 @@ public:
       declare_parameter<double>("startup_home_duration_seconds", 1.0));
     startup_home_timeout_seconds_ = std::max(startup_home_duration_seconds_,
       declare_parameter<double>("startup_home_timeout_seconds", 5.0));
+    startup_home_position_tolerance_deg_ = std::max(0.1,
+      declare_parameter<double>("startup_home_position_tolerance_deg", 2.0));
+    startup_home_speed_tolerance_deg_s_ = std::max(0.1,
+      declare_parameter<double>("startup_home_speed_tolerance_deg_s", 10.0));
+    startup_sync_required_ = declare_parameter<bool>("startup_sync_required", true);
+    startup_home_complete_.store(!startup_sync_required_);
     startup_neutral_targets_ = {
       declare_parameter<double>("left_roll.neutral_deg", 0.0),
       declare_parameter<double>("left_pitch.neutral_deg", 0.0),
@@ -335,22 +579,7 @@ public:
       [this]() {print_torque_feedback();});
     control_thread_ = std::thread([this]() {control_loop();});
     if (startup_home_on_start_) {
-      try {
-        RCLCPP_WARN(
-          get_logger(),
-          "startup homing armed: LRoll=%.2f LPitch=%.2f RRoll=%.2f RPitch=%.2f duration=%.2f",
-          startup_neutral_targets_[0], startup_neutral_targets_[1],
-          startup_neutral_targets_[2], startup_neutral_targets_[3],
-          startup_home_duration_seconds_);
-        startup_homing_.store(true);
-        startup_home_until_ = std::chrono::steady_clock::now() +
-          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-          std::chrono::duration<double>(startup_home_timeout_seconds_));
-        accept_target(startup_neutral_targets_, startup_home_duration_seconds_);
-      } catch (const std::exception & error) {
-        safe_stop();
-        RCLCPP_ERROR(get_logger(), "startup homing refused: %s", error.what());
-      }
+      start_startup_home(startup_home_duration_seconds_);
     }
     if (open_control_terminal_) {
       start_keyboard_fifo();
@@ -403,6 +632,7 @@ private:
     const auto prefix = name + ".";
     auto & axis = axes_[index];
     axis.name = name;
+    axis.enabled = declare_parameter<bool>(prefix + "enabled", true);
     axis.servo_id = declare_parameter<int>(prefix + "servo_id", id);
     axis.min_deg = declare_parameter<double>(prefix + "min_deg", min_deg);
     axis.max_deg = declare_parameter<double>(prefix + "max_deg", max_deg);
@@ -430,7 +660,9 @@ private:
           return static_cast<char>(std::tolower(c));
         });
         if (name.find("usb_single_serial") != std::string::npos ||
-          name.find("1a86") != std::string::npos || name.find("feetech") != std::string::npos)
+          name.find("1a86") != std::string::npos ||
+          name.find("feetech") != std::string::npos ||
+          name.find("ftdi_ft232r_usb_uart") != std::string::npos)
         {
           matches.push_back(entry.path().string());
         }
@@ -444,10 +676,10 @@ private:
     return matches.front();
   }
 
-  ServoState read_servo(const AxisConfig & axis)
+  ServoState decode_servo_state(
+    const AxisConfig & axis, const std::vector<uint8_t> & position_speed,
+    const std::vector<uint8_t> & current_bytes) const
   {
-    const auto position_speed = bus_->read_register(axis.servo_id, kPresentPositionAddress, 4);
-    const auto current_bytes = bus_->read_register(axis.servo_id, kPresentCurrentAddress, 2);
     const auto position_raw = static_cast<uint16_t>(position_speed[0] | (position_speed[1] << 8));
     const auto speed_raw = static_cast<uint16_t>(position_speed[2] | (position_speed[3] << 8));
     const auto current_raw = static_cast<uint16_t>(current_bytes[0] | (current_bytes[1] << 8));
@@ -475,8 +707,27 @@ private:
   std::array<ServoState, 4> read_all()
   {
     std::array<ServoState, 4> states{};
+    std::vector<std::size_t> enabled_indices;
+    std::vector<int> enabled_ids;
     for (std::size_t i = 0; i < axes_.size(); ++i) {
-      states[i] = read_servo(axes_[i]);
+      if (axes_[i].enabled) {
+        enabled_indices.push_back(i);
+        enabled_ids.push_back(axes_[i].servo_id);
+      }
+    }
+    if (enabled_ids.empty()) {
+      return states;
+    }
+
+    const auto position_speed = bus_->sync_read_register(
+      enabled_ids, kPresentPositionAddress, 4);
+    const auto currents = bus_->sync_read_register(enabled_ids, kPresentCurrentAddress, 2);
+    for (std::size_t response_index = 0; response_index < enabled_indices.size();
+      ++response_index)
+    {
+      const auto axis_index = enabled_indices[response_index];
+      states[axis_index] = decode_servo_state(
+        axes_[axis_index], position_speed[response_index], currents[response_index]);
     }
     return states;
   }
@@ -500,6 +751,9 @@ private:
       return;
     }
     for (const auto & axis : axes_) {
+      if (!axis.enabled) {
+        continue;
+      }
       bus_->write_byte(axis.servo_id, kTorqueEnableAddress, 0);
       bus_->write_byte(axis.servo_id, kModeAddress, kCurrentMode);
       bus_->write_word(axis.servo_id, kGoalCurrentAddress, encode_signed_15(0));
@@ -519,9 +773,17 @@ private:
       return;
     }
     for (const auto & axis : axes_) {
-      try {bus_->write_word(axis.servo_id, kGoalCurrentAddress, encode_signed_15(0));} catch (...) {}
+      if (!axis.enabled) {
+        continue;
+      }
+      try {
+        bus_->write_word(axis.servo_id, kGoalCurrentAddress, encode_signed_15(0));
+      } catch (...) {}
     }
     for (const auto & axis : axes_) {
+      if (!axis.enabled) {
+        continue;
+      }
       try {
         bus_->write_byte(axis.servo_id, kTorqueEnableAddress, 0);
         if (restore_position_mode_) {
@@ -533,10 +795,76 @@ private:
     if (mode_ != "ERROR") {mode_ = "IDLE";}
   }
 
+  void latch_fault(const std::string & message)
+  {
+    fault_latched_.store(true);
+    startup_homing_.store(false);
+    safe_stop();
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    last_error_ = message;
+    mode_ = "ERROR";
+  }
+
+  void start_startup_home(double duration, bool is_retry = false)
+  {
+    if (fault_latched_.load()) {
+      throw std::runtime_error("ear fault is latched; send reset before startup_home");
+    }
+    duration = std::max(0.05, duration);
+    live_agent_target_received_.store(false);
+    if (!is_retry) {
+      startup_home_retry_count_.store(0);
+      startup_home_retry_active_.store(false);
+    }
+    RCLCPP_WARN(
+      get_logger(),
+      "synchronized startup homing armed: LRoll=%.2f LPitch=%.2f RRoll=%.2f "
+      "RPitch=%.2f duration=%.2f",
+      startup_neutral_targets_[0], startup_neutral_targets_[1],
+      startup_neutral_targets_[2], startup_neutral_targets_[3], duration);
+    startup_home_complete_.store(false);
+    startup_homing_.store(true);
+    const auto now = std::chrono::steady_clock::now();
+    startup_home_complete_at_ = now +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(duration));
+    startup_home_until_ = now +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(std::max(startup_home_timeout_seconds_, duration + 1.0)));
+    try {
+      accept_target(startup_neutral_targets_, duration);
+    } catch (const std::exception & error) {
+      latch_fault(error.what());
+      throw;
+    }
+  }
+
   std::array<Setpoint, 4> sample_setpoints(std::chrono::steady_clock::time_point now)
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     const double duration = std::max(0.05, trajectory_duration_);
+    if (startup_homing_.load()) {
+      const double elapsed = std::chrono::duration<double>(
+        now - trajectory_started_at_).count();
+      const double u = clamp(elapsed / duration, 0.0, 1.0);
+      const double u2 = u * u;
+      const double u3 = u2 * u;
+      const double blend = u3 * (10.0 + u * (-15.0 + 6.0 * u));
+      const double blend_velocity =
+        (30.0 * u2 - 60.0 * u3 + 30.0 * u3 * u) / duration;
+      const double blend_acceleration =
+        (60.0 * u - 180.0 * u2 + 120.0 * u3) / (duration * duration);
+      std::array<Setpoint, 4> output{};
+      for (std::size_t i = 0; i < output.size(); ++i) {
+        const double distance =
+          trajectory_goal_[i].angle_deg - trajectory_start_[i].angle_deg;
+        output[i] = {
+          trajectory_start_[i].angle_deg + blend * distance,
+          blend_velocity * distance,
+          blend_acceleration * distance};
+      }
+      return output;
+    }
     const double dt = clamp(
       std::chrono::duration<double>(now - last_setpoint_update_at_).count(), 0.0, 0.1);
     last_setpoint_update_at_ = now;
@@ -582,8 +910,13 @@ private:
     const auto states = read_all();
     const auto setpoints = sample_setpoints(std::chrono::steady_clock::now());
     std::array<int, 4> currents{};
+    std::vector<std::pair<int, uint16_t>> goal_currents;
+    goal_currents.reserve(axes_.size());
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       const auto & axis = axes_[i];
+      if (!axis.enabled) {
+        continue;
+      }
       const double effort = axis.kp * (setpoints[i].angle_deg - states[i].angle_deg) +
         axis.kd * (setpoints[i].speed_deg_s - states[i].speed_deg_s);
       int current = static_cast<int>(std::lround(effort * axis.current_sign));
@@ -591,33 +924,93 @@ private:
         current = apply_margin(axis, states[i], current);
       }
       const int current_limit = startup_homing_.load() ?
-        startup_home_max_current_raw_ : max_current_raw_;
+        (startup_home_retry_active_.load() ? startup_home_retry_max_current_raw_ :
+        startup_home_max_current_raw_) : max_current_raw_;
       current = std::clamp(current, -current_limit, current_limit);
-      bus_->write_word(axis.servo_id, kGoalCurrentAddress, encode_signed_15(current));
+      goal_currents.emplace_back(axis.servo_id, encode_signed_15(current));
       currents[i] = current;
     }
+    bus_->sync_write_words(kGoalCurrentAddress, goal_currents);
     std::lock_guard<std::mutex> lock(state_mutex_);
     states_ = states;
     setpoints_ = setpoints;
     currents_ = currents;
   }
 
+  bool startup_home_settled()
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      if (!axes_[i].enabled) {
+        continue;
+      }
+      if (std::abs(states_[i].angle_deg - startup_neutral_targets_[i]) >
+        startup_home_position_tolerance_deg_ ||
+        std::abs(states_[i].speed_deg_s) > startup_home_speed_tolerance_deg_s_)
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void log_startup_home_diagnostics(const char * reason)
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      if (!axes_[i].enabled) {
+        continue;
+      }
+      const double error_deg = startup_neutral_targets_[i] - states_[i].angle_deg;
+      RCLCPP_ERROR(
+        get_logger(),
+        "startup_home %s: axis=%s target=%.2fdeg position=%.2fdeg error=%.2fdeg "
+        "speed=%.2fdeg/s command_current_raw=%d feedback_current_raw=%d",
+        reason, axes_[i].name.c_str(), startup_neutral_targets_[i], states_[i].angle_deg,
+        error_deg, states_[i].speed_deg_s, currents_[i], states_[i].present_current);
+    }
+  }
+
   void control_loop()
   {
     const auto period = std::chrono::duration<double>(1.0 / std::max(1.0, control_rate_hz_));
     auto next = std::chrono::steady_clock::now();
+    int consecutive_serial_failures = 0;
+    auto first_serial_failure_at = std::chrono::steady_clock::now();
     while (running_.load()) {
       try {
         if (armed_.load()) {
           const double command_age = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - last_target_at_).count();
           const auto now = std::chrono::steady_clock::now();
-          if (startup_homing_.load() && now >= startup_home_until_) {
-            RCLCPP_WARN(get_logger(),
-              "startup homing safety window ended after %.3fs; disabling all servos",
-              startup_home_timeout_seconds_);
-            safe_stop();
-          } else if (!startup_homing_.load() && command_age > command_timeout_seconds_) {
+          if (startup_homing_.load()) {
+            if (now >= startup_home_until_) {
+              log_startup_home_diagnostics("timeout");
+              if (startup_home_retry_count_.load() == 0) {
+                safe_stop();
+                startup_home_retry_count_.store(1);
+                startup_home_retry_active_.store(true);
+                RCLCPP_WARN(
+                  get_logger(),
+                  "startup_home timed out; servos stopped, retrying once with current limit=%d",
+                  startup_home_retry_max_current_raw_);
+                start_startup_home(startup_home_duration_seconds_, true);
+                continue;
+              }
+              throw std::runtime_error(
+                      "synchronized startup homing safety timeout after automatic retry");
+            }
+            control_step();
+            if (now >= startup_home_complete_at_ && startup_home_settled()) {
+              startup_homing_.store(false);
+              startup_home_complete_.store(true);
+              startup_home_retry_active_.store(false);
+              last_target_at_ = now;
+              RCLCPP_WARN(get_logger(),
+                "synchronized ear neutral settled; hold neutral until first Agent target");
+            }
+          } else if (!startup_homing_.load() && live_agent_target_received_.load() &&
+            command_age > command_timeout_seconds_) {
             RCLCPP_ERROR(get_logger(),
               "ear target watchdog expired after %.3fs; disabling all servos", command_age);
             safe_stop();
@@ -625,17 +1018,44 @@ private:
             control_step();
           }
         }
-      } catch (const std::exception & error) {
-        {
-          std::lock_guard<std::mutex> lock(state_mutex_);
-          last_error_ = error.what();
-          mode_ = "ERROR";
+        if (consecutive_serial_failures > 0) {
+          RCLCPP_WARN(
+            get_logger(), "servo serial communication recovered after %d failed cycle(s)",
+            consecutive_serial_failures);
+          consecutive_serial_failures = 0;
         }
-        RCLCPP_ERROR(get_logger(), "servo control stopped: %s", error.what());
-        safe_stop();
-        {
-          std::lock_guard<std::mutex> lock(state_mutex_);
-          mode_ = "ERROR";
+      } catch (const std::exception & error) {
+        const std::string message = error.what();
+        const bool transient_serial_error =
+          message.find("servo response timeout") != std::string::npos ||
+          message.find("servo response ID mismatch") != std::string::npos ||
+          message.find("servo response checksum mismatch") != std::string::npos ||
+          message.find("servo response length mismatch") != std::string::npos;
+        if (transient_serial_error && armed_.load()) {
+          const auto failed_at = std::chrono::steady_clock::now();
+          if (consecutive_serial_failures == 0) {
+            first_serial_failure_at = failed_at;
+          }
+          ++consecutive_serial_failures;
+          const double failure_age = std::chrono::duration<double>(
+            failed_at - first_serial_failure_at).count();
+          if (consecutive_serial_failures < serial_failure_limit_ &&
+            failure_age < serial_hold_grace_seconds_)
+          {
+            RCLCPP_WARN(
+              get_logger(),
+              "transient servo communication failure %d/%d; retain previous current and retry: %s",
+              consecutive_serial_failures, serial_failure_limit_, message.c_str());
+          } else {
+            RCLCPP_ERROR(
+              get_logger(),
+              "servo communication failed %d consecutive cycle(s) over %.3fs; stopping: %s",
+              consecutive_serial_failures, failure_age, message.c_str());
+            latch_fault(message);
+          }
+        } else {
+          RCLCPP_ERROR(get_logger(), "servo control stopped: %s", message.c_str());
+          latch_fault(message);
         }
       }
       next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(period);
@@ -670,6 +1090,9 @@ private:
 
   void accept_target(const std::array<double, 4> & values, double duration)
   {
+    if (fault_latched_.load()) {
+      throw std::runtime_error("ear fault is latched; send reset before enabling torque");
+    }
     const bool needs_arm = !armed_.load();
     std::array<ServoState, 4> states{};
     if (needs_arm) {
@@ -684,14 +1107,15 @@ private:
         states_ = states;
       }
       for (std::size_t i = 0; i < axes_.size(); ++i) {
-        trajectory_goal_[i].angle_deg =
-          clamp(values[i], axes_[i].min_deg, axes_[i].max_deg);
         if (needs_arm) {
           setpoints_[i] = {
             clamp(states[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg),
             0.0,
             0.0};
         }
+        trajectory_start_[i] = setpoints_[i];
+        trajectory_goal_[i].angle_deg =
+          clamp(values[i], axes_[i].min_deg, axes_[i].max_deg);
       }
       trajectory_started_at_ = std::chrono::steady_clock::now();
       last_target_at_ = trajectory_started_at_;
@@ -708,20 +1132,44 @@ private:
 
   void handle_target(const std::string & text)
   {
+    if (fault_latched_.load()) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "ignore Agent ear target while fault is latched; send reset after inspection");
+      return;
+    }
+    if (startup_sync_required_ && !startup_home_complete_.load()) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "ignore Agent ear targets until synchronized startup_home completes");
+      return;
+    }
     if (startup_homing_.load()) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000,
         "ignore Agent ear targets until startup homing safety window ends");
       return;
     }
+    std::array<double, 4> values{};
+    double duration = transition_seconds_;
     try {
-      const auto [values, duration] = parse_target(text);
+      std::tie(values, duration) = parse_target(text);
+    } catch (const std::exception & error) {
+      RCLCPP_WARN(get_logger(), "target rejected: %s", error.what());
+      return;
+    }
+    try {
       accept_target(values, duration);
+      const bool first_live_target = !live_agent_target_received_.exchange(true);
+      if (first_live_target) {
+        RCLCPP_WARN(get_logger(), "first live Agent ear target received; watchdog enabled");
+      }
       RCLCPP_INFO(
         get_logger(), "target LRoll=%.2f LPitch=%.2f RRoll=%.2f RPitch=%.2f duration=%.2f",
         values[0], values[1], values[2], values[3], duration);
     } catch (const std::exception & error) {
-      RCLCPP_WARN(get_logger(), "target rejected: %s", error.what());
+      latch_fault(error.what());
+      RCLCPP_ERROR(get_logger(), "target activation failed and fault latched: %s", error.what());
     }
   }
 
@@ -729,13 +1177,52 @@ private:
   {
     if (text == "stop" || text == "off") {
       safe_stop();
+    } else if (text == "reset") {
+      safe_stop();
+      try {
+        std::lock_guard<std::mutex> operation_lock(operation_mutex_);
+        const auto states = read_all();
+        {
+          std::lock_guard<std::mutex> state_lock(state_mutex_);
+          states_ = states;
+          last_error_.clear();
+          mode_ = "IDLE";
+        }
+        fault_latched_.store(false);
+        startup_home_complete_.store(!startup_sync_required_);
+        startup_home_retry_count_.store(0);
+        startup_home_retry_active_.store(false);
+        live_agent_target_received_.store(false);
+        RCLCPP_WARN(get_logger(), "ear fault reset; waiting for explicit startup_home");
+      } catch (const std::exception & error) {
+        latch_fault(error.what());
+        RCLCPP_ERROR(get_logger(), "ear fault reset refused: %s", error.what());
+      }
+    } else if (text.rfind("startup_home", 0) == 0) {
+      std::istringstream stream(text);
+      std::string operation;
+      double duration = startup_home_duration_seconds_;
+      stream >> operation >> duration;
+      try {
+        start_startup_home(duration);
+      } catch (const std::exception & error) {
+        RCLCPP_ERROR(get_logger(), "startup_home refused: %s", error.what());
+      }
     } else if (text == "hold" || text == "on" || text == "start") {
+      if (fault_latched_.load() ||
+        (startup_sync_required_ && !startup_home_complete_.load()))
+      {
+        RCLCPP_ERROR(get_logger(),
+          "hold refused until fault is reset and synchronized startup_home completes");
+        return;
+      }
       try {
         const auto states = read_all();
         std::array<double, 4> values{};
         for (std::size_t i = 0; i < values.size(); ++i) {values[i] = states[i].angle_deg;}
         accept_target(values, 0.05);
       } catch (const std::exception & error) {
+        latch_fault(error.what());
         RCLCPP_ERROR(get_logger(), "hold failed: %s", error.what());
       }
     } else if (text == "status") {
@@ -756,12 +1243,22 @@ private:
     stream << "[servo-torque] mode=" << mode_ << " armed=" <<
       (armed_.load() ? "true" : "false") << " feedback_current_raw";
     for (std::size_t i = 0; i < axes_.size(); ++i) {
-      stream << " " << axes_[i].name << "=" << states_[i].present_current;
-      feedback_abs_sum += std::abs(states_[i].present_current);
+      stream << " " << axes_[i].name << "=";
+      if (axes_[i].enabled) {
+        stream << states_[i].present_current;
+        feedback_abs_sum += std::abs(states_[i].present_current);
+      } else {
+        stream << "disabled";
+      }
     }
     stream << " command_current_raw";
     for (std::size_t i = 0; i < axes_.size(); ++i) {
-      stream << " " << axes_[i].name << "=" << currents_[i];
+      stream << " " << axes_[i].name << "=";
+      if (axes_[i].enabled) {
+        stream << currents_[i];
+      } else {
+        stream << "disabled";
+      }
     }
     stream << " feedback_abs_sum=" << feedback_abs_sum;
     std::cout << stream.str() << std::endl;
@@ -769,26 +1266,21 @@ private:
 
   void publish_status()
   {
-    if (!armed_.load()) {
-      try {
-        std::lock_guard<std::mutex> operation_lock(operation_mutex_);
-        const auto latest_states = read_all();
-        std::lock_guard<std::mutex> state_lock(state_mutex_);
-        states_ = latest_states;
-      } catch (const std::exception & error) {
-        RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 2000, "servo feedback read failed: %s", error.what());
-      }
-    }
     std_msgs::msg::String message;
     std::ostringstream stream;
     std::lock_guard<std::mutex> lock(state_mutex_);
     stream << std::fixed << std::setprecision(2) << "mode=" << mode_ << " port=" << port_ <<
-      " armed=" << (armed_.load() ? "true" : "false");
+      " armed=" << (armed_.load() ? "true" : "false") <<
+      " fault_latched=" << (fault_latched_.load() ? "true" : "false") <<
+      " startup_home_complete=" << (startup_home_complete_.load() ? "true" : "false");
     for (std::size_t i = 0; i < axes_.size(); ++i) {
-      stream << " " << axes_[i].name << "_target=" << setpoints_[i].angle_deg <<
-        " " << axes_[i].name << "_position=" << states_[i].angle_deg <<
-        " " << axes_[i].name << "_current=" << currents_[i];
+      if (axes_[i].enabled) {
+        stream << " " << axes_[i].name << "_target=" << setpoints_[i].angle_deg <<
+          " " << axes_[i].name << "_position=" << states_[i].angle_deg <<
+          " " << axes_[i].name << "_current=" << currents_[i];
+      } else {
+        stream << " " << axes_[i].name << "=disabled";
+      }
     }
     if (!last_error_.empty()) {stream << " error=" << last_error_;}
     message.data = stream.str();
@@ -860,7 +1352,9 @@ private:
   std::array<AxisConfig, 4> axes_;
   std::string port_;
   int baud_rate_{1000000};
-  int serial_timeout_ms_{50};
+  int serial_timeout_ms_{15};
+  int serial_failure_limit_{3};
+  double serial_hold_grace_seconds_{0.2};
   double control_rate_hz_{50.0};
   double transition_seconds_{1.0};
   double max_setpoint_velocity_deg_s_{120.0};
@@ -874,6 +1368,7 @@ private:
   bool restore_position_mode_{true};
   int max_current_raw_{150};
   int startup_home_max_current_raw_{30};
+  int startup_home_retry_max_current_raw_{20};
   double command_timeout_seconds_{1.5};
   bool open_control_terminal_{true};
   std::string target_topic_;
@@ -883,7 +1378,17 @@ private:
   bool startup_home_on_start_{false};
   double startup_home_duration_seconds_{1.0};
   double startup_home_timeout_seconds_{5.0};
+  double startup_home_position_tolerance_deg_{2.0};
+  double startup_home_speed_tolerance_deg_s_{10.0};
+  bool startup_sync_required_{true};
   std::atomic<bool> startup_homing_{false};
+  std::atomic<bool> startup_home_complete_{false};
+  std::atomic<int> startup_home_retry_count_{0};
+  std::atomic<bool> startup_home_retry_active_{false};
+  std::atomic<bool> fault_latched_{false};
+  std::atomic<bool> live_agent_target_received_{false};
+  std::chrono::steady_clock::time_point startup_home_complete_at_{
+    std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point startup_home_until_{std::chrono::steady_clock::now()};
   std::array<double, 4> startup_neutral_targets_{};
   std::unique_ptr<HlsSerialBus> bus_;

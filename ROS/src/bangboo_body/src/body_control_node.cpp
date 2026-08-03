@@ -29,6 +29,9 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
+#include "bangboo_body/msg/body_motor_command.hpp"
+#include "bangboo_body/msg/body_motor_control.hpp"
+#include "bangboo_body/msg/body_motor_state.hpp"
 
 namespace bangboo_body
 {
@@ -44,19 +47,10 @@ struct EarTarget
 
 struct AxisState
 {
+  bool active{true};
   std::string name;
-  std::string command_topic;
-  std::string feedback_topic;
-  std::string controller_measurement_topic;
-  std::string controller_target_topic;
-  std::string controller_output_topic;
   uint32_t motor_can_id{0};
   uint32_t master_id{0};
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr command_pub;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr controller_measurement_pub;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr controller_target_pub;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr feedback_sub;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr controller_output_sub;
   rclcpp::Time last_feedback_time{0, 0, RCL_ROS_TIME};
   rclcpp::Time previous_feedback_time{0, 0, RCL_ROS_TIME};
   bool has_feedback{false};
@@ -68,14 +62,13 @@ struct AxisState
   double torque{0.0};
   double feedback_hz{0.0};
   double mit_position{0.0};
+  double neutral_position{0.0};
   double mit_position_min{-0.7};
   double mit_position_max{0.7};
   double mit_velocity{0.0};
   double mit_kp{3.0};
   double mit_kd{0.2};
   double mit_torque{0.0};
-  double torque_feedforward{0.0};
-  double torque_feedforward_limit{0.125};
   double position_sign{1.0};
   rclcpp::Time last_enable_time{0, 0, RCL_ROS_TIME};
   int enable_attempts{0};
@@ -91,32 +84,6 @@ bool read_number_after_key(const std::string & text, const std::string & key, do
   std::istringstream iss(text.substr(pos + key.size()));
   iss >> value;
   return !iss.fail();
-}
-
-bool read_number_after_key(const std::string & text, const std::string & key, int & value)
-{
-  double numeric = 0.0;
-  if (!read_number_after_key(text, key, numeric)) {
-    return false;
-  }
-  value = static_cast<int>(numeric);
-  return true;
-}
-
-bool parse_scalar(const std::string & text, double & value)
-{
-  std::istringstream direct(text);
-  if (direct >> value) {
-    return true;
-  }
-
-  const auto equal_pos = text.find('=');
-  if (equal_pos == std::string::npos) {
-    return false;
-  }
-  std::istringstream keyed(text.substr(equal_pos + 1));
-  keyed >> value;
-  return !keyed.fail();
 }
 
 std::string shell_quote(const std::string & text)
@@ -146,6 +113,9 @@ public:
     test_control_topic_ = declare_parameter<std::string>("test_control_topic", control_topic_);
     external_target_topic_ = declare_parameter<std::string>(
       "external_target_topic", "body_control/external_targets");
+    wait_for_external_target_before_enable_ = declare_parameter<bool>(
+      "wait_for_external_target_before_enable", true);
+    activation_requested_ = !wait_for_external_target_before_enable_;
     open_feedback_terminal_ = declare_parameter<bool>("open_feedback_terminal", true);
     startup_check_period_ms_ = declare_parameter<int>("startup_check_period_ms", 100);
     enable_retry_period_ms_ = declare_parameter<int>("enable_retry_period_ms", 200);
@@ -153,18 +123,27 @@ public:
     disable_period_ms_ = declare_parameter<int>("disable_period_ms", 10);
     recovery_min_hz_ = declare_parameter<double>("recovery_min_hz", 80.0);
     print_period_ms_ = declare_parameter<int>("print_period_ms", 100);
-    torque_feedforward_period_ms_ = declare_parameter<int>("torque_feedforward_period_ms", 20);
+    takeover_hold_seconds_ = std::max(0.0, declare_parameter<double>(
+        "agent_takeover_hold_seconds", 0.5));
+    takeover_transition_seconds_ = std::max(0.1, declare_parameter<double>(
+        "agent_takeover_transition_seconds", 3.0));
+    takeover_rate_hz_ = std::max(10.0, declare_parameter<double>(
+        "agent_takeover_rate_hz", 100.0));
+    max_agent_target_velocity_ = std::max(0.01, declare_parameter<double>(
+        "agent_max_target_velocity", 0.5));
+    motor_command_topic_ = declare_parameter<std::string>(
+      "motor_command_topic", "/body_motors/command");
+    motor_control_topic_ = declare_parameter<std::string>(
+      "motor_control_topic", "/body_motors/control");
+    motor_state_topic_ = declare_parameter<std::string>("motor_state_topic", "/body_motors/state");
     ear_target_topic_ = declare_parameter<std::string>("ear_target_topic",
         "body_motion/ear_target");
-    ear_can_tx_topic_ = declare_parameter<std::string>("ear_can_tx_topic", "can_tx");
-    ear_can_id_ = static_cast<uint32_t>(declare_parameter<int>("ear_can_id", 0x18));
-    ear_position_scale_ = declare_parameter<double>("ear_position_scale", 100.0);
+    ear_command_topic_ = declare_parameter<std::string>(
+      "ear_command_topic", "/ear_servo/command");
     left_ear_roll_sign_ = declare_parameter<double>("left_ear_roll_sign", 1.0) < 0.0 ? -1.0 : 1.0;
     left_ear_pitch_sign_ = declare_parameter<double>("left_ear_pitch_sign", 1.0) < 0.0 ? -1.0 : 1.0;
     right_ear_roll_sign_ = declare_parameter<double>("right_ear_roll_sign", 1.0) < 0.0 ? -1.0 : 1.0;
     right_ear_pitch_sign_ = declare_parameter<double>("right_ear_pitch_sign", 1.0) < 0.0 ? -1.0 : 1.0;
-    ear_can_publish_rate_hz_ = declare_parameter<double>("ear_can_publish_rate_hz", 200.0);
-    enable_ear_can_output_ = declare_parameter<bool>("enable_ear_can_output", true);
     init_default_axes();
     configure_axes();
     start_time_ = now();
@@ -189,11 +168,17 @@ public:
       external_target_topic_, rclcpp::QoS(10), [this](const std_msgs::msg::String::SharedPtr msg) {
         handle_external_target(msg->data);
       });
-    ear_can_pub_ = create_publisher<std_msgs::msg::String>(ear_can_tx_topic_, rclcpp::QoS(50));
     ear_target_sub_ = create_subscription<std_msgs::msg::String>(
       ear_target_topic_, rclcpp::QoS(50), [this](const std_msgs::msg::String::SharedPtr msg) {
         handle_ear_target(msg->data);
       });
+    ear_command_pub_ = create_publisher<std_msgs::msg::String>(
+      ear_command_topic_, rclcpp::QoS(10));
+    motor_command_pub_ = create_publisher<msg::BodyMotorCommand>(motor_command_topic_, rclcpp::QoS(10));
+    motor_control_pub_ = create_publisher<msg::BodyMotorControl>(motor_control_topic_, rclcpp::QoS(10));
+    motor_state_sub_ = create_subscription<msg::BodyMotorState>(
+      motor_state_topic_, rclcpp::SensorDataQoS(),
+      [this](msg::BodyMotorState::ConstSharedPtr message) {handle_motor_state(*message);});
 
     if (open_feedback_terminal_) {
       open_feedback_terminal();
@@ -207,58 +192,38 @@ public:
     print_timer_ = create_wall_timer(
       std::chrono::milliseconds(print_period_ms_),
       [this]() {write_feedback_snapshot();});
-    torque_feedforward_timer_ = create_wall_timer(
-      std::chrono::milliseconds(torque_feedforward_period_ms_),
-      [this]() {update_torque_feedforward();});
-    const auto ear_can_period = std::chrono::duration<double>(
-      1.0 / std::max(1.0, ear_can_publish_rate_hz_));
-    ear_can_timer_ = create_wall_timer(
-      std::chrono::duration_cast<std::chrono::microseconds>(ear_can_period),
-      [this]() {publish_ear_can_target();});
-
+    const auto takeover_period = std::chrono::duration<double>(1.0 / takeover_rate_hz_);
+    takeover_timer_ = create_wall_timer(
+      std::chrono::duration_cast<std::chrono::microseconds>(takeover_period),
+      [this]() {update_agent_takeover();});
     RCLCPP_INFO(
       get_logger(),
       "body control ready. test_topic=%s external_topic=%s offline_timeout=%.1fs "
       "enable_retry=%.1fs recovery_min_hz=%.1f yaw=0x%03X roll=0x%03X "
-      "pitch=0x%03X ear_can_id=0x%03X ear_rate=%.1fHz",
+      "pitch=0x%03X takeover_hold=%.2fs transition=%.2fs max_velocity=%.2frad/s",
       test_control_topic_.c_str(), external_target_topic_.c_str(),
       static_cast<double>(offline_timeout_ms_) / 1000.0,
       static_cast<double>(enable_retry_period_ms_) / 1000.0, recovery_min_hz_,
-      axes_[0].motor_can_id, axes_[1].motor_can_id, axes_[2].motor_can_id, ear_can_id_,
-      ear_can_publish_rate_hz_);
+      axes_[0].motor_can_id, axes_[1].motor_can_id, axes_[2].motor_can_id,
+      takeover_hold_seconds_, takeover_transition_seconds_, max_agent_target_velocity_);
   }
 
 private:
   void init_default_axes()
   {
     axes_[0].name = "yaw";
-    axes_[0].command_topic = "dm_motor/yaw/command";
-    axes_[0].feedback_topic = "dm_motor/yaw/feedback";
-    axes_[0].controller_measurement_topic = "body_control/yaw_ff/measurement";
-    axes_[0].controller_target_topic = "body_control/yaw_ff/target";
-    axes_[0].controller_output_topic = "body_control/yaw_ff/output";
     axes_[0].motor_can_id = 0x03;
     axes_[0].master_id = 0x13;
     axes_[0].mit_position_min = -0.7;
     axes_[0].mit_position_max = 0.7;
 
     axes_[1].name = "roll";
-    axes_[1].command_topic = "dm_motor/roll/command";
-    axes_[1].feedback_topic = "dm_motor/roll/feedback";
-    axes_[1].controller_measurement_topic = "body_control/roll_ff/measurement";
-    axes_[1].controller_target_topic = "body_control/roll_ff/target";
-    axes_[1].controller_output_topic = "body_control/roll_ff/output";
     axes_[1].motor_can_id = 0x02;
     axes_[1].master_id = 0x12;
     axes_[1].mit_position_min = -0.54;
     axes_[1].mit_position_max = 0.54;
 
     axes_[2].name = "pitch";
-    axes_[2].command_topic = "dm_motor/pitch/command";
-    axes_[2].feedback_topic = "dm_motor/pitch/feedback";
-    axes_[2].controller_measurement_topic = "body_control/pitch_ff/measurement";
-    axes_[2].controller_target_topic = "body_control/pitch_ff/target";
-    axes_[2].controller_output_topic = "body_control/pitch_ff/output";
     axes_[2].motor_can_id = 0x01;
     axes_[2].master_id = 0x11;
     axes_[2].mit_position_min = -0.4;
@@ -268,21 +233,14 @@ private:
   void configure_axes()
   {
     for (auto & axis : axes_) {
-      axis.command_topic = declare_parameter<std::string>(axis.name + ".command_topic",
-          axis.command_topic);
-      axis.feedback_topic = declare_parameter<std::string>(axis.name + ".feedback_topic",
-          axis.feedback_topic);
-      axis.controller_measurement_topic = declare_parameter<std::string>(
-        axis.name + ".controller_measurement_topic", axis.controller_measurement_topic);
-      axis.controller_target_topic = declare_parameter<std::string>(
-        axis.name + ".controller_target_topic", axis.controller_target_topic);
-      axis.controller_output_topic = declare_parameter<std::string>(
-        axis.name + ".controller_output_topic", axis.controller_output_topic);
+      axis.active = declare_parameter<bool>(axis.name + ".active", true);
       axis.motor_can_id = static_cast<uint32_t>(declare_parameter<int>(axis.name + ".motor_can_id",
           axis.motor_can_id));
       axis.master_id = static_cast<uint32_t>(declare_parameter<int>(axis.name + ".master_id",
           axis.master_id));
       axis.mit_position = declare_parameter<double>(axis.name + ".mit_position", axis.mit_position);
+      axis.neutral_position = declare_parameter<double>(
+        axis.name + ".neutral_position", axis.neutral_position);
       axis.mit_position_min = declare_parameter<double>(axis.name + ".mit_position_min",
           axis.mit_position_min);
       axis.mit_position_max = declare_parameter<double>(axis.name + ".mit_position_max",
@@ -291,27 +249,9 @@ private:
       axis.mit_kp = declare_parameter<double>(axis.name + ".mit_kp", axis.mit_kp);
       axis.mit_kd = declare_parameter<double>(axis.name + ".mit_kd", axis.mit_kd);
       axis.mit_torque = declare_parameter<double>(axis.name + ".mit_torque", axis.mit_torque);
-      axis.torque_feedforward_limit = declare_parameter<double>(
-        axis.name + ".torque_feedforward_limit", axis.torque_feedforward_limit);
       axis.position_sign = declare_parameter<double>(axis.name + ".position_sign",
           axis.position_sign) < 0.0 ? -1.0 : 1.0;
 
-      axis.command_pub = create_publisher<std_msgs::msg::String>(axis.command_topic,
-          rclcpp::QoS(10));
-      axis.controller_measurement_pub = create_publisher<std_msgs::msg::String>(
-        axis.controller_measurement_topic, rclcpp::QoS(10));
-      axis.controller_target_pub = create_publisher<std_msgs::msg::String>(
-        axis.controller_target_topic, rclcpp::QoS(10));
-      axis.feedback_sub = create_subscription<std_msgs::msg::String>(
-        axis.feedback_topic, rclcpp::QoS(50),
-        [this, axis_name = axis.name](const std_msgs::msg::String::SharedPtr msg) {
-          handle_axis_feedback(axis_name, msg->data);
-        });
-      axis.controller_output_sub = create_subscription<std_msgs::msg::String>(
-        axis.controller_output_topic, rclcpp::QoS(10),
-        [this, axis_name = axis.name](const std_msgs::msg::String::SharedPtr msg) {
-          handle_controller_output(axis_name, msg->data);
-        });
     }
   }
 
@@ -353,69 +293,31 @@ private:
     return nullptr;
   }
 
-  void handle_axis_feedback(const std::string & axis_name, const std::string & text)
+  void handle_motor_state(const msg::BodyMotorState & message)
   {
-    auto * axis = find_axis(axis_name);
-    if (axis == nullptr) {
-      return;
-    }
-
-    int state = -1;
-    int id = -1;
-    double position = 0.0;
-    double velocity = 0.0;
-    double torque = 0.0;
-    if (!read_number_after_key(text, "state=", state) || !read_number_after_key(text, "id=", id) ||
-      !read_number_after_key(text, "position=", position))
-    {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000, "ignore malformed %s feedback: %s", axis_name.c_str(),
-          text.c_str());
-      return;
-    }
-    read_number_after_key(text, "velocity=", velocity);
-    read_number_after_key(text, "torque=", torque);
-
-    const auto now_time = now();
-    if (axis->has_feedback && axis->last_feedback_time.nanoseconds() > 0) {
-      const auto dt = (now_time - axis->last_feedback_time).seconds();
-      if (dt > 1e-6) {
-        const auto instant_hz = 1.0 / dt;
-        axis->feedback_hz = axis->feedback_hz <=
-          0.0 ? instant_hz : axis->feedback_hz * 0.8 + instant_hz * 0.2;
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      auto & axis = axes_[index];
+      const rclcpp::Time stamp(message.feedback_stamp[index]);
+      if (stamp.nanoseconds() > 0 && stamp != axis.last_feedback_time) {
+        if (axis.has_feedback && axis.last_feedback_time.nanoseconds() > 0) {
+          const auto dt = (stamp - axis.last_feedback_time).seconds();
+          if (dt > 1e-6) {
+            const auto instant_hz = 1.0 / dt;
+            axis.feedback_hz = axis.feedback_hz <= 0.0 ? instant_hz :
+              axis.feedback_hz * 0.8 + instant_hz * 0.2;
+          }
+        }
+        axis.previous_feedback_time = axis.last_feedback_time;
+        axis.last_feedback_time = stamp;
+        axis.has_feedback = true;
       }
+      axis.online = message.online[index];
+      axis.state = message.state[index];
+      axis.id = static_cast<int>(axis.motor_can_id & 0x0F);
+      axis.position = message.position[index];
+      axis.velocity = message.velocity[index];
+      axis.torque = message.torque[index];
     }
-
-    axis->previous_feedback_time = axis->last_feedback_time;
-    axis->last_feedback_time = now_time;
-    axis->has_feedback = true;
-    axis->online = true;
-    axis->state = state;
-    axis->id = id;
-    axis->position = position;
-    axis->velocity = velocity;
-    axis->torque = torque;
-  }
-
-  void handle_controller_output(const std::string & axis_name, const std::string & text)
-  {
-    auto * axis = find_axis(axis_name);
-    if (axis == nullptr) {
-      return;
-    }
-
-    double output = 0.0;
-    if (!parse_scalar(text, output)) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000, "ignore malformed %s feedforward output: %s",
-        axis_name.c_str(), text.c_str());
-      return;
-    }
-
-    if (axis->torque_feedforward_limit > 0.0) {
-      output = std::clamp(output, -axis->torque_feedforward_limit, axis->torque_feedforward_limit);
-    }
-    axis->torque_feedforward = output;
   }
 
   bool parse_ear_target_text(const std::string & text, EarTarget & target) const
@@ -441,35 +343,6 @@ private:
     return values.eof();
   }
 
-  int16_t encode_ear_position(double degrees) const
-  {
-    const auto scaled = std::lround(degrees * ear_position_scale_);
-    const auto clamped = std::clamp<int64_t>(scaled, -32768, 32767);
-    return static_cast<int16_t>(clamped);
-  }
-
-  void append_encoded_position(std::ostringstream & oss, double degrees) const
-  {
-    const auto encoded = static_cast<uint16_t>(encode_ear_position(degrees));
-    const auto high = static_cast<uint8_t>((encoded >> 8) & 0xFF);
-    const auto low = static_cast<uint8_t>(encoded & 0xFF);
-    oss << ' ' << std::hex << std::uppercase << std::setw(2) << std::setfill('0') <<
-      static_cast<int>(high)
-        << ' ' << std::hex << std::uppercase << std::setw(2) << std::setfill('0') <<
-      static_cast<int>(low);
-  }
-
-  std::string make_ear_can_frame(const EarTarget & target) const
-  {
-    std::ostringstream oss;
-    oss << "0x" << std::hex << std::uppercase << std::setw(3) << std::setfill('0') << ear_can_id_;
-    append_encoded_position(oss, target.left_roll_deg);
-    append_encoded_position(oss, target.left_pitch_deg);
-    append_encoded_position(oss, target.right_roll_deg);
-    append_encoded_position(oss, target.right_pitch_deg);
-    return oss.str();
-  }
-
   void handle_ear_target(const std::string & text)
   {
     EarTarget target;
@@ -484,28 +357,6 @@ private:
     target.right_pitch_deg *= right_ear_pitch_sign_;
     current_ear_target_ = target;
     has_ear_target_ = true;
-  }
-
-  void publish_ear_can_target()
-  {
-    if (!enable_ear_can_output_ || !has_ear_target_) {
-      return;
-    }
-
-    std_msgs::msg::String msg;
-    msg.data = make_ear_can_frame(current_ear_target_);
-    ear_can_pub_->publish(msg);
-    last_ear_can_frame_ = msg.data;
-  }
-
-  void publish_controller_input(AxisState & axis)
-  {
-    std_msgs::msg::String measurement_msg;
-    std_msgs::msg::String target_msg;
-    measurement_msg.data = std::to_string(axis.position);
-    target_msg.data = "target " + std::to_string(limited_mit_position(axis));
-    axis.controller_measurement_pub->publish(measurement_msg);
-    axis.controller_target_pub->publish(target_msg);
   }
 
   bool axis_is_offline(const AxisState & axis) const
@@ -523,6 +374,10 @@ private:
   {
     bool any_offline = false;
     for (auto & axis : axes_) {
+      if (!axis.active) {
+        axis.online = true;
+        continue;
+      }
       axis.online = !axis_is_offline(axis);
       any_offline = any_offline || !axis.online;
       if (axis.online) {
@@ -550,6 +405,9 @@ private:
   {
     bool all_online = true;
     for (auto & axis : axes_) {
+      if (!axis.active) {
+        continue;
+      }
       axis.online = !axis_is_offline(axis);
       all_online = all_online && axis.online;
     }
@@ -559,6 +417,9 @@ private:
   bool all_axes_enabled() const
   {
     for (const auto & axis : axes_) {
+      if (!axis.active) {
+        continue;
+      }
       if (axis.state != 1) {
         return false;
       }
@@ -569,6 +430,9 @@ private:
   bool all_axes_recovered() const
   {
     for (const auto & axis : axes_) {
+      if (!axis.active) {
+        continue;
+      }
       if (!axis.online || axis.feedback_hz < recovery_min_hz_) {
         return false;
       }
@@ -576,60 +440,79 @@ private:
     return true;
   }
 
-  void publish_axis_command(AxisState & axis, const std::string & command)
+  uint8_t axis_mask(const AxisState & selected) const
   {
-    std_msgs::msg::String msg;
-    msg.data = command;
-    axis.command_pub->publish(msg);
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      if (&axes_[index] == &selected) {
+        return static_cast<uint8_t>(1U << index);
+      }
+    }
+    return 0;
   }
 
-  void publish_all_axes_command(const std::string & command)
+  void publish_motor_control(uint8_t command, uint8_t mask)
   {
-    for (auto & axis : axes_) {
-      publish_axis_command(axis, command);
-    }
+    msg::BodyMotorControl message;
+    message.header.stamp = now();
+    message.sequence = ++motor_command_sequence_;
+    message.command = command;
+    message.axis_mask = mask;
+    motor_control_pub_->publish(message);
   }
 
   double limited_mit_position(const AxisState & axis) const
   {
-    return std::clamp(axis.mit_position, axis.mit_position_min, axis.mit_position_max);
-  }
-
-  std::string make_mit_command(const AxisState & axis) const
-  {
-    const auto position = limited_mit_position(axis);
-    const auto torque = axis.mit_torque + axis.torque_feedforward;
-    std::ostringstream oss;
-    oss << "mit " << position << " " << axis.mit_velocity << " " << axis.mit_kp << " "
-        << axis.mit_kd << " " << torque;
-    return oss.str();
+    // During bumpless takeover the measured physical position can be outside the
+    // Agent soft limits. Preserve it while moving inward; only Agent targets are clamped.
+    if (takeover_in_progress_ && std::isfinite(axis.mit_position)) {
+      return axis.mit_position;
+    }
+    return std::clamp(axis.mit_position,
+      axis.neutral_position + axis.mit_position_min,
+      axis.neutral_position + axis.mit_position_max);
   }
 
   void publish_all_axes_mit_command()
   {
-    for (auto & axis : axes_) {
-      publish_axis_command(axis, make_mit_command(axis));
+    msg::BodyMotorCommand message;
+    message.header.stamp = now();
+    message.sequence = ++motor_command_sequence_;
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      const auto & axis = axes_[index];
+      if (axis.active) {
+        message.axis_mask |= static_cast<uint8_t>(1U << index);
+      }
+      message.position[index] = limited_mit_position(axis);
+      message.velocity[index] = axis.mit_velocity;
+      message.kp[index] = axis.mit_kp;
+      message.kd[index] = axis.mit_kd;
+      message.torque[index] = axis.mit_torque;
     }
+    motor_command_pub_->publish(message);
   }
 
-  void update_torque_feedforward()
+  void publish_zero_mit_command()
   {
-    if (safety_latched_ || !control_started_ || !mit_control_enabled_) {
-      return;
-    }
-
-    for (auto & axis : axes_) {
-      if (axis.online) {
-        publish_controller_input(axis);
+    msg::BodyMotorCommand message;
+    message.header.stamp = now();
+    message.sequence = ++motor_command_sequence_;
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      if (axes_[index].active) {
+        message.axis_mask |= static_cast<uint8_t>(1U << index);
       }
     }
-    publish_all_axes_mit_command();
+    motor_command_pub_->publish(message);
   }
 
   void reset_startup_sequence()
   {
     control_started_ = false;
     mit_control_enabled_ = false;
+    startup_alignment_complete_ = false;
+    has_agent_target_ = false;
+    agent_follow_active_ = false;
+    takeover_in_progress_ = false;
+    ear_startup_home_sent_ = false;
     for (auto & axis : axes_) {
       axis.last_enable_time = rclcpp::Time(0, 0, RCL_ROS_TIME);
       axis.enable_attempts = 0;
@@ -642,6 +525,7 @@ private:
       return;
     }
     safety_latched_ = false;
+    safety_disable_sent_ = false;
     reset_startup_sequence();
     RCLCPP_WARN(get_logger(), "all axes recovered above %.1f Hz; leave offline protection",
         recovery_min_hz_);
@@ -660,10 +544,13 @@ private:
   {
     const auto now_time = now();
     for (auto & axis : axes_) {
-      if (!axis.online || axis.state == 1 || !enable_retry_due(axis, now_time)) {
+      if (!axis.active) {
         continue;
       }
-      publish_axis_command(axis, "enable");
+      if (axis.state == 1 || !enable_retry_due(axis, now_time)) {
+        continue;
+      }
+      publish_motor_control(msg::BodyMotorControl::ENABLE, axis_mask(axis));
       axis.last_enable_time = now_time;
       ++axis.enable_attempts;
       RCLCPP_WARN(
@@ -684,6 +571,12 @@ private:
       return;
     }
     if (!all_axes_online()) {
+      if (activation_requested_) {
+        send_enable_for_disabled_axes();
+      }
+      return;
+    }
+    if (!activation_requested_) {
       return;
     }
     if (!all_axes_enabled()) {
@@ -691,25 +584,140 @@ private:
       return;
     }
 
-    publish_all_axes_command("stop");
     control_started_ = true;
-    if (pending_mit_enable_) {
-      enable_mit_control();
-      pending_mit_enable_ = false;
-      RCLCPP_WARN(get_logger(), "all axes enabled; apply pending MIT body target");
-    } else {
-      RCLCPP_WARN(get_logger(), "all axes enabled; start 800Hz zero MIT communication");
-    }
+    pending_mit_enable_ = false;
+    motion_authorized_ = true;
+    start_agent_takeover();
+    RCLCPP_WARN(get_logger(),
+      "all axes enabled; startup alignment has priority over cached Agent targets");
   }
 
   void set_body_target(double yaw, double roll, double pitch)
   {
-    axes_[0].mit_position = std::clamp(yaw * axes_[0].position_sign, axes_[0].mit_position_min,
-        axes_[0].mit_position_max);
-    axes_[1].mit_position = std::clamp(roll * axes_[1].position_sign, axes_[1].mit_position_min,
-        axes_[1].mit_position_max);
-    axes_[2].mit_position = std::clamp(pitch * axes_[2].position_sign, axes_[2].mit_position_min,
-        axes_[2].mit_position_max);
+    const std::array<double, 3> relative{yaw, roll, pitch};
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      const double limited_relative = std::clamp(
+        relative[index] * axes_[index].position_sign,
+        axes_[index].mit_position_min, axes_[index].mit_position_max);
+      axes_[index].mit_position = axes_[index].neutral_position + limited_relative;
+    }
+  }
+
+  void set_agent_target(double yaw, double roll, double pitch)
+  {
+    const std::array<double, 3> relative{yaw, roll, pitch};
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      const double limited_relative = std::clamp(
+        relative[index] * axes_[index].position_sign,
+        axes_[index].mit_position_min, axes_[index].mit_position_max);
+      agent_target_[index] = axes_[index].neutral_position + limited_relative;
+    }
+    has_agent_target_ = true;
+  }
+
+  void start_agent_takeover()
+  {
+    if (startup_alignment_complete_ && !has_agent_target_) {
+      RCLCPP_WARN(get_logger(), "cannot restart Agent takeover before a valid target is received");
+      return;
+    }
+    double max_distance = 0.0;
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      takeover_start_[index] = axes_[index].position;
+      takeover_target_[index] = startup_alignment_complete_ ?
+        agent_target_[index] : axes_[index].neutral_position;
+      axes_[index].mit_position = takeover_start_[index];
+      max_distance = std::max(max_distance,
+        std::abs(takeover_target_[index] - takeover_start_[index]));
+    }
+    // A minimum-jerk curve peaks at 1.875 * distance / duration. Extend the
+    // transition when necessary so startup cannot exceed the configured slew limit.
+    active_transition_seconds_ = std::max(takeover_transition_seconds_,
+      1.875 * max_distance / max_agent_target_velocity_);
+    takeover_start_time_ = now();
+    takeover_last_update_time_ = takeover_start_time_;
+    takeover_in_progress_ = true;
+    agent_follow_active_ = true;
+    mit_control_enabled_ = true;
+    publish_all_axes_mit_command();
+    if (startup_alignment_complete_) {
+      RCLCPP_WARN(get_logger(),
+        "Agent takeover: hold measured position %.2fs, then minimum-jerk transition %.2fs",
+        takeover_hold_seconds_, active_transition_seconds_);
+    } else {
+      RCLCPP_WARN(get_logger(),
+        "startup alignment: hold measured position %.2fs, then move to neutral over %.2fs",
+        takeover_hold_seconds_, active_transition_seconds_);
+    }
+  }
+
+  void update_agent_takeover()
+  {
+    if (!agent_follow_active_ || !mit_control_enabled_ || !motion_authorized_ ||
+      safety_latched_ || !control_started_ || (!takeover_in_progress_ && !has_agent_target_))
+    {
+      return;
+    }
+    const auto now_time = now();
+    const double elapsed = (now_time - takeover_start_time_).seconds();
+    if (takeover_in_progress_) {
+      if (elapsed <= takeover_hold_seconds_) {
+        for (size_t index = 0; index < axes_.size(); ++index) {
+          axes_[index].mit_position = takeover_start_[index];
+        }
+      } else {
+        if (!startup_alignment_complete_ && !ear_startup_home_sent_) {
+          if (ear_command_pub_->get_subscription_count() == 0) {
+            takeover_start_time_ = now_time -
+              rclcpp::Duration::from_seconds(takeover_hold_seconds_);
+            RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 2000,
+              "hold body startup position while waiting for ear command subscriber");
+            publish_all_axes_mit_command();
+            return;
+          }
+          std_msgs::msg::String command;
+          std::ostringstream stream;
+          stream << std::fixed << std::setprecision(3) << "startup_home " <<
+            active_transition_seconds_;
+          command.data = stream.str();
+          ear_command_pub_->publish(command);
+          ear_startup_home_sent_ = true;
+          RCLCPP_WARN(get_logger(),
+            "startup alignment moving; request synchronized ear home over %.3fs",
+            active_transition_seconds_);
+        }
+        const double u = std::clamp(
+          (elapsed - takeover_hold_seconds_) / active_transition_seconds_, 0.0, 1.0);
+        const double blend = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+        for (size_t index = 0; index < axes_.size(); ++index) {
+          axes_[index].mit_position = takeover_start_[index] +
+            blend * (takeover_target_[index] - takeover_start_[index]);
+        }
+        if (u >= 1.0) {
+          takeover_in_progress_ = false;
+          if (!startup_alignment_complete_) {
+            startup_alignment_complete_ = true;
+            has_agent_target_ = false;
+            RCLCPP_WARN(get_logger(),
+              "startup neutral reached; enable slew-limited Agent standby tracking");
+          } else {
+            RCLCPP_WARN(get_logger(),
+              "Agent takeover transition complete; enable slew-limited tracking");
+          }
+        }
+      }
+    } else {
+      const double dt = std::clamp(
+        (now_time - takeover_last_update_time_).seconds(), 0.0, 0.1);
+      const double max_step = max_agent_target_velocity_ * dt;
+      for (size_t index = 0; index < axes_.size(); ++index) {
+        const double error = agent_target_[index] - axes_[index].mit_position;
+        axes_[index].mit_position += std::clamp(error, -max_step, max_step);
+      }
+    }
+    takeover_last_update_time_ = now_time;
+    publish_all_axes_mit_command();
   }
 
   void enable_mit_control()
@@ -721,7 +729,9 @@ private:
   void disable_mit_control()
   {
     mit_control_enabled_ = false;
-    publish_all_axes_command("stop");
+    agent_follow_active_ = false;
+    takeover_in_progress_ = false;
+    publish_zero_mit_command();
   }
 
   void reset_body_target()
@@ -790,7 +800,11 @@ private:
 
   void apply_external_target_values(const std::vector<double> & values)
   {
-    set_body_target(values[0], values[1], values[2]);
+    // Body targets received before neutral alignment are intentionally discarded.
+    // Once neutral is reached, the next live Agent frame becomes the active target.
+    if (startup_alignment_complete_) {
+      set_agent_target(values[0], values[1], values[2]);
+    }
     if (values.size() >= 7) {
       apply_ear_target(values[3], values[4], values[5], values[6]);
     }
@@ -808,7 +822,12 @@ private:
       return;
     }
 
+    // Agent publishes its idle trajectory continuously from startup. Cache it,
+    // but require an explicit mit_on command before applying it to physical motors.
     apply_external_target_values(values);
+    if (!motion_authorized_) {
+      return;
+    }
     if (!safety_latched_ && !control_started_) {
       pending_mit_enable_ = true;
       RCLCPP_WARN_THROTTLE(
@@ -821,7 +840,9 @@ private:
       return;
     }
 
-    enable_mit_control();
+    if (!agent_follow_active_) {
+      start_agent_takeover();
+    }
   }
 
   void handle_control_command(const std::string & command)
@@ -834,20 +855,45 @@ private:
     }
 
     if (op == "mit_off" || op == "stop") {
+      motion_authorized_ = false;
       pending_mit_enable_ = false;
       disable_mit_control();
       RCLCPP_WARN(get_logger(), "body control mode: STOP zero MIT");
       return;
     }
 
+    if (control_started_ && !startup_alignment_complete_ &&
+      op != "mit_off" && op != "stop" && op != "mit_on")
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+        "ignore %s during mandatory startup alignment", op.c_str());
+      return;
+    }
+
+    if (op == "enable_only") {
+      motion_authorized_ = false;
+      activation_requested_ = true;
+      pending_mit_enable_ = false;
+      if (control_started_) {
+        disable_mit_control();
+      }
+      RCLCPP_WARN(get_logger(),
+          "body control mode: ENABLE ONLY with zero-gain, zero-torque MIT output");
+      return;
+    }
+
     if (op == "mit_on" && !safety_latched_ && !control_started_) {
+      motion_authorized_ = true;
+      activation_requested_ = true;
       pending_mit_enable_ = true;
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
           "body not ready yet; queue MIT enable request");
       return;
     }
     if ((op == "body_target" || op == "target_body") && !safety_latched_ && !control_started_) {
+      motion_authorized_ = true;
       handle_body_target_command(iss, command);
+      activation_requested_ = true;
       pending_mit_enable_ = true;
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
           "body not ready yet; queue body target and MIT enable request");
@@ -861,8 +907,10 @@ private:
 
     if (op == "toggle_mit") {
       if (mit_control_enabled_) {
+        motion_authorized_ = false;
         disable_mit_control();
       } else {
+        motion_authorized_ = true;
         enable_mit_control();
       }
       RCLCPP_WARN(
@@ -871,15 +919,20 @@ private:
       return;
     }
     if (op == "mit_on") {
-      enable_mit_control();
-      RCLCPP_WARN(get_logger(), "body control mode: MIT configured axis params");
+      motion_authorized_ = true;
+      if (!agent_follow_active_) {
+        start_agent_takeover();
+        RCLCPP_WARN(get_logger(), "body control mode: MIT smooth Agent takeover");
+      }
       return;
     }
     if (op == "reset_zero" || op == "reset_body") {
+      motion_authorized_ = true;
       reset_body_target();
       return;
     }
     if (op == "body_target" || op == "target_body") {
+      motion_authorized_ = true;
       handle_body_target_command(iss, command);
       return;
     }
@@ -892,10 +945,11 @@ private:
     if (any_axis_offline()) {
       safety_latched_ = true;
     }
-    if (!safety_latched_) {
+    if (!safety_latched_ || safety_disable_sent_) {
       return;
     }
-    publish_all_axes_command("disable");
+    publish_motor_control(msg::BodyMotorControl::DISABLE, 0x07);
+    safety_disable_sent_ = true;
   }
 
   void write_feedback_snapshot()
@@ -909,17 +963,33 @@ private:
     feedback_log_ << std::fixed << std::setprecision(4);
     if (safety_latched_) {
       feedback_log_ << "ERROR: MOTOR_OFFLINE safety_disable=active ";
+    } else if (!activation_requested_) {
+      feedback_log_ << "WAIT_AGENT ";
     } else if (!all_axes_enabled()) {
       feedback_log_ << "WAIT_ENABLE ";
     } else {
       feedback_log_ << (mit_control_enabled_ ? "MIT " : "STOP ");
     }
 
+    if (!control_started_) {
+      feedback_log_ << "startup_phase=WAIT_READY ";
+    } else if (!startup_alignment_complete_ && takeover_in_progress_) {
+      feedback_log_ << "startup_phase=ALIGNING ";
+    } else if (!startup_alignment_complete_) {
+      feedback_log_ << "startup_phase=WAIT_ALIGN ";
+    } else if (!has_agent_target_) {
+      feedback_log_ << "startup_phase=WAIT_LIVE_AGENT ";
+    } else {
+      feedback_log_ << "startup_phase=AGENT_TRACKING ";
+    }
+
     for (const auto & axis : axes_) {
       feedback_log_ << axis.name << "_pos=" << axis.position
+                    << " " << axis.name << "_cmd=" << limited_mit_position(axis)
+                    << " " << axis.name << "_neutral=" << axis.neutral_position
+                    << " " << axis.name << "_active=" << (axis.active ? "true" : "false")
                     << " " << axis.name << "_state=" << axis.state
                     << " " << axis.name << "_hz=" << axis.feedback_hz
-                    << " " << axis.name << "_torque_ff=" << axis.torque_feedforward
                     << " " << axis.name << "_online=" << (axis.online ? "true" : "false")
                     << " " << axis.name << "_age=" << feedback_age_seconds(axis) << " ";
     }
@@ -933,8 +1003,7 @@ private:
     feedback_log_ << "ear_left_roll=" << current_ear_target_.left_roll_deg
                   << " ear_left_pitch=" << current_ear_target_.left_pitch_deg
                   << " ear_right_roll=" << current_ear_target_.right_roll_deg
-                  << " ear_right_pitch=" << current_ear_target_.right_pitch_deg
-                  << " ear_can=" << last_ear_can_frame_ << " ";
+                  << " ear_right_pitch=" << current_ear_target_.right_pitch_deg << " ";
     feedback_log_ << std::endl;
   }
 
@@ -944,43 +1013,62 @@ private:
   std::string test_control_topic_;
   std::string external_target_topic_;
   std::string ear_target_topic_;
-  std::string ear_can_tx_topic_;
+  std::string ear_command_topic_;
+  std::string motor_command_topic_;
+  std::string motor_control_topic_;
+  std::string motor_state_topic_;
   bool open_feedback_terminal_{true};
   int startup_check_period_ms_{100};
   int enable_retry_period_ms_{200};
   int offline_timeout_ms_{1000};
   rclcpp::Time start_time_{0, 0, RCL_ROS_TIME};
   bool safety_latched_{false};
+  bool safety_disable_sent_{false};
+  bool wait_for_external_target_before_enable_{true};
+  bool activation_requested_{false};
   bool pending_mit_enable_{false};
   bool control_started_{false};
   bool mit_control_enabled_{false};
+  bool motion_authorized_{false};
   int disable_period_ms_{10};
   double recovery_min_hz_{80.0};
   int print_period_ms_{100};
-  int torque_feedforward_period_ms_{20};
-  uint32_t ear_can_id_{0x18};
-  double ear_position_scale_{100.0};
+  double takeover_hold_seconds_{0.5};
+  double takeover_transition_seconds_{3.0};
+  double takeover_rate_hz_{100.0};
+  double max_agent_target_velocity_{0.5};
+  double active_transition_seconds_{3.0};
   double left_ear_roll_sign_{1.0};
   double left_ear_pitch_sign_{1.0};
   double right_ear_roll_sign_{1.0};
   double right_ear_pitch_sign_{1.0};
-  double ear_can_publish_rate_hz_{200.0};
-  bool enable_ear_can_output_{true};
   bool has_ear_target_{false};
+  bool has_agent_target_{false};
+  bool agent_follow_active_{false};
+  bool takeover_in_progress_{false};
+  bool startup_alignment_complete_{false};
+  bool ear_startup_home_sent_{false};
+  std::array<double, 3> agent_target_{};
+  std::array<double, 3> takeover_start_{};
+  std::array<double, 3> takeover_target_{};
+  rclcpp::Time takeover_start_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time takeover_last_update_time_{0, 0, RCL_ROS_TIME};
   EarTarget current_ear_target_;
   std::vector<double> last_external_target_;
-  std::string last_ear_can_frame_;
   std::ofstream feedback_log_;
+  uint64_t motor_command_sequence_{0};
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr test_control_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr legacy_control_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr external_target_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr ear_target_sub_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ear_can_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ear_command_pub_;
+  rclcpp::Publisher<msg::BodyMotorCommand>::SharedPtr motor_command_pub_;
+  rclcpp::Publisher<msg::BodyMotorControl>::SharedPtr motor_control_pub_;
+  rclcpp::Subscription<msg::BodyMotorState>::SharedPtr motor_state_sub_;
   rclcpp::TimerBase::SharedPtr startup_timer_;
   rclcpp::TimerBase::SharedPtr disable_timer_;
   rclcpp::TimerBase::SharedPtr print_timer_;
-  rclcpp::TimerBase::SharedPtr torque_feedforward_timer_;
-  rclcpp::TimerBase::SharedPtr ear_can_timer_;
+  rclcpp::TimerBase::SharedPtr takeover_timer_;
 };
 }  // namespace bangboo_body
 

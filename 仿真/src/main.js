@@ -9,11 +9,11 @@ import './styles.css';
 const JOINTS = ['pitch_link', 'roll_link', 'yaw_link', 'leftear_pitch_link', 'leftear_roll_link', 'rightear_pitch_link', 'rightear_roll_link'];
 const LABELS = ['头俯仰', '头横滚', '头偏航', '左耳俯仰', '左耳横滚', '右耳俯仰', '右耳横滚'];
 const TOUCH_AREA_INFO = {
-  head_front: { label: '显示屏/正脸', link: 'yaw_link', position: [0.096, 0, 0.035], scale: [0.010, 0.043, 0.035] },
   cheek_left: { label: '左侧脸', link: 'yaw_link', position: [0.050, 0.094, 0.030], scale: [0.020, 0.012, 0.029] },
   cheek_right: { label: '右侧脸', link: 'yaw_link', position: [0.050, -0.094, 0.030], scale: [0.020, 0.012, 0.029] },
-  head_top: { label: '头顶', force: true, link: 'yaw_link', position: [0.010, 0, 0.089], scale: [0.034, 0.034, 0.011] },
-  head_back: { label: '后脑勺', force: true, link: 'yaw_link', position: [-0.074, 0, 0.035], scale: [0.011, 0.043, 0.035] },
+  head_top: { label: '头顶', link: 'yaw_link', position: [0.010, 0, 0.089], scale: [0.034, 0.034, 0.011] },
+  head_back_left: { label: '左后脑勺', link: 'yaw_link', position: [-0.074, 0.025, 0.035], scale: [0.011, 0.020, 0.035] },
+  head_back_right: { label: '右后脑勺', link: 'yaw_link', position: [-0.074, -0.025, 0.035], scale: [0.011, 0.020, 0.035] },
   belly: { label: '肚子', force: true, link: 'base_link', position: [0.101, -0.010, -0.005], scale: [0.010, 0.055, 0.044] },
   butt_left: { label: '左屁股', link: 'base_link', position: [-0.101, 0.042, -0.025], scale: [0.010, 0.033, 0.026] },
   butt_right: { label: '右屁股', link: 'base_link', position: [-0.101, -0.042, -0.025], scale: [0.010, 0.033, 0.026] },
@@ -230,6 +230,7 @@ let stopped = false;
 let lastAudio = -1;
 let browserAudioEnabled = false;
 let visionReconnectTimer = null;
+let visionReconnectDelayMs = 500;
 let activeTouchArea = null;
 let activeTouchForce = 0;
 let touchHeartbeatTimer = null;
@@ -555,7 +556,11 @@ function render(state) {
   renderMedia(state);
   const output = agent.output ?? {};
   const targetSource = state.target_source === 'agent_api_fallback' ? 'Agent API兜底' : 'ROS2';
-  $('active-motion').textContent = `动作：${shown(output.active_action)} · ${shown(output.phase)} · 帧 ${shown(output.frame)} · 目标 ${targetSource}`;
+  const environmentMotion = output.environment_motion;
+  const variation = environmentMotion?.active
+    ? ` · 环境变体 ${environmentMotion.mirrored ? '镜像' : '原向'} ×${Number(environmentMotion.yaw_scale ?? 1).toFixed(2)} #${shown(environmentMotion.instance_id)}`
+    : '';
+  $('active-motion').textContent = `动作：${shown(output.active_action)} · ${shown(output.phase)} · 帧 ${shown(output.frame)}${variation} · 目标 ${targetSource}`;
   const essential = ['body', 'ears', 'display', 'speaker'];
   const fresh = essential.some((name) => state.channels?.[name]?.fresh);
   setStatus($('connection-status'), fresh ? 'ROS2 输出实时' : agent.error ? '等待 Agent' : '等待 ROS2 输出', fresh ? 'ok' : 'waiting');
@@ -652,6 +657,7 @@ function connectVisionStream() {
 }
 
 $('vision-image').addEventListener('load', () => {
+  visionReconnectDelayMs = 500;
   $('vision-placeholder').hidden = true;
 });
 
@@ -661,7 +667,8 @@ $('vision-image').addEventListener('error', () => {
   $('vision-placeholder').hidden = false;
   $('vision-placeholder').textContent = 'B 线标注画面尚未就绪，正在重新连接视频流';
   clearTimeout(visionReconnectTimer);
-  visionReconnectTimer = setTimeout(connectVisionStream, 600);
+  visionReconnectTimer = setTimeout(connectVisionStream, visionReconnectDelayMs);
+  visionReconnectDelayMs = Math.min(4000, visionReconnectDelayMs * 2);
 });
 
 $('browser-audio-toggle').addEventListener('click', () => {

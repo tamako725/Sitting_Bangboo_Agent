@@ -38,10 +38,10 @@ TOPICS = {
 }
 TOUCH_INPUT_TOPIC = "/bangboo/simulation/physical_input"
 TOUCH_AREAS = (
-    "head_front", "cheek_left", "cheek_right", "head_top", "head_back",
+    "cheek_left", "cheek_right", "head_top", "head_back_left", "head_back_right",
     "belly", "butt_left", "butt_right", "hand_left", "hand_right",
 )
-FORCE_TOUCH_AREAS = {"head_top", "head_back", "belly"}
+FORCE_TOUCH_AREAS = {"belly"}
 TOUCH_HEARTBEAT_TTL_SECONDS = 0.45
 ROS_CHANNEL_FRESH_SECONDS = 1.5
 ROS_WATCHDOG_STALE_SECONDS = 3.0
@@ -444,7 +444,6 @@ class SimulationState:
             or self.agent_api_updated_at is None
             or now - self.agent_api_updated_at > AGENT_API_FRESH_SECONDS
             or not self.agent_output
-            or not self.agent_output.get("hardware_enabled")
         ):
             return None
         raw = (self.agent_output.get("targets") or {}).get("raw_joints_rad")
@@ -660,7 +659,7 @@ class AgentApiPoller:
     @staticmethod
     def _get(url: str) -> dict:
         request = Request(url, headers={"Accept": "application/json"})
-        with urlopen(request, timeout=0.35) as response:
+        with urlopen(request, timeout=1.0) as response:
             return json.load(response)
 
     def run(self) -> None:
@@ -685,22 +684,28 @@ class AgentVisionPoller:
         self.url = f"{base_url.rstrip('/')}/api/v1/vision-frame"
 
     def run(self) -> None:
-        last_captured_at = None
+        last_frame_id = None
         while not self.context.stopping:
             try:
                 request = Request(self.url, headers={"Accept": "image/jpeg"})
-                with urlopen(request, timeout=0.55) as response:
+                with urlopen(request, timeout=2.0) as response:
                     frame = response.read(2_500_001)
                     if len(frame) > 2_500_000:
                         raise ValueError("vision frame exceeds 2.5 MB")
                     captured_at = response.headers.get("X-Bangboo-Captured-At")
+                    sequence = response.headers.get("X-Bangboo-Frame-Sequence")
+                    stale = response.headers.get("X-Bangboo-Frame-Stale") == "true"
                 captured_at = captured_at or f"{time.time():.6f}"
-                if captured_at != last_captured_at:
-                    self.context.update_vision(frame, captured_at, None)
-                    last_captured_at = captured_at
+                frame_id = sequence or captured_at
+                if frame_id != last_frame_id:
+                    self.context.update_vision(
+                        frame, captured_at, "Agent video is stale" if stale else None,
+                        sequence=sequence, stale=stale,
+                    )
+                    last_frame_id = frame_id
             except Exception as error:
                 self.context.update_vision(None, None, f"{type(error).__name__}: {error}")
-            for _ in range(5):
+            for _ in range(3):
                 if self.context.stopping:
                     return
                 time.sleep(0.02)
@@ -715,19 +720,39 @@ class WebContext:
         self.vision_frame: bytes | None = None
         self.vision_captured_at: str | None = None
         self.vision_error: str | None = "waiting for Agent video"
+        self.vision_sequence: str | None = None
+        self.vision_received_monotonic: float | None = None
+        self.vision_upstream_stale = False
+        self.vision_stale_seconds = 2.0
 
-    def update_vision(self, frame: bytes | None, captured_at: str | None,
-                      error: str | None) -> None:
+    def update_vision(
+        self, frame: bytes | None, captured_at: str | None, error: str | None,
+        *, sequence: str | None = None, stale: bool = False,
+    ) -> None:
         with self.vision_condition:
             if frame is not None:
                 self.vision_frame = frame
                 self.vision_captured_at = captured_at
+                self.vision_sequence = sequence
+                self.vision_received_monotonic = time.monotonic()
+                self.vision_upstream_stale = bool(stale)
             self.vision_error = error
             self.vision_condition.notify_all()
 
     def vision_snapshot(self) -> tuple[bytes | None, str | None, str | None]:
         with self.vision_condition:
             return self.vision_frame, self.vision_captured_at, self.vision_error
+
+    def vision_metadata(self) -> tuple[str | None, float | None, bool]:
+        with self.vision_condition:
+            age = (
+                max(0.0, time.monotonic() - self.vision_received_monotonic)
+                if self.vision_received_monotonic is not None else None
+            )
+            stale = self.vision_upstream_stale or (
+                age is not None and age > self.vision_stale_seconds
+            )
+            return self.vision_sequence, age, stale
 
     def wait_vision(self, after: str | None, timeout: float = 1.0):
         with self.vision_condition:
@@ -793,8 +818,14 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(frame)))
         self.send_header("Cache-Control", "no-store, max-age=0")
+        sequence, age, stale = self.context.vision_metadata()
         if captured_at:
             self.send_header("X-Bangboo-Captured-At", captured_at)
+        if sequence:
+            self.send_header("X-Bangboo-Frame-Sequence", sequence)
+        if age is not None:
+            self.send_header("X-Bangboo-Frame-Age", f"{age:.3f}")
+        self.send_header("X-Bangboo-Frame-Stale", "true" if stale else "false")
         self.end_headers(); self.wfile.write(frame)
 
     def _vision_stream(self) -> None:
@@ -811,10 +842,21 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             if frame is None or captured_at == previous:
                 continue
             stamp = (captured_at or "").encode("ascii", errors="replace")
+            sequence, age, stale = self.context.vision_metadata()
+            sequence_header = (
+                b"X-Bangboo-Frame-Sequence: "
+                + (sequence or "").encode("ascii", errors="replace") + b"\r\n"
+            )
+            age_header = (
+                b"X-Bangboo-Frame-Age: "
+                + (f"{age:.3f}" if age is not None else "").encode("ascii") + b"\r\n"
+            )
+            stale_header = b"X-Bangboo-Frame-Stale: " + (b"true" if stale else b"false") + b"\r\n"
             headers = (boundary.join((b"--", b"\r\n")) +
                        b"Content-Type: image/jpeg\r\n" +
                        f"Content-Length: {len(frame)}\r\n".encode("ascii") +
-                       b"X-Bangboo-Captured-At: " + stamp + b"\r\n\r\n")
+                       b"X-Bangboo-Captured-At: " + stamp + b"\r\n" +
+                       sequence_header + age_header + stale_header + b"\r\n")
             try:
                 self.wfile.write(headers); self.wfile.write(frame); self.wfile.write(b"\r\n")
                 self.wfile.flush()
@@ -911,6 +953,7 @@ def main(argv: list[str] | None = None) -> int:
     vision_thread.start()
     handler = partial(SimulationHandler, directory=str(web_root))
     httpd = ThreadingHTTPServer((args.host, args.port), handler); httpd.timeout = 0.25
+    httpd.daemon_threads = True
     httpd.context = context
 
     def request_stop(*_args) -> None:

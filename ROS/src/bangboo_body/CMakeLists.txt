@@ -12,25 +12,31 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
 find_package(OpenCV REQUIRED)
 
-add_executable(can_bridge_node src/can_bridge_node.cpp)
-ament_target_dependencies(can_bridge_node rclcpp std_msgs)
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/BodyMotorCommand.msg"
+  "msg/BodyMotorControl.msg"
+  "msg/BodyMotorState.msg"
+  DEPENDENCIES builtin_interfaces std_msgs
+)
 
-add_executable(dm_motor_node src/dm_motor_node.cpp)
-ament_target_dependencies(dm_motor_node rclcpp std_msgs)
+add_executable(dm_motors_node src/dm_motors_node.cpp)
+ament_target_dependencies(dm_motors_node rclcpp std_msgs)
+rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
+target_link_libraries(dm_motors_node "${cpp_typesupport_target}")
 
 add_executable(body_control_node src/body_control_node.cpp)
 ament_target_dependencies(body_control_node rclcpp std_msgs)
+target_link_libraries(body_control_node "${cpp_typesupport_target}")
 
 add_executable(ear_servo_control_node src/ear_servo_control_node.cpp)
 ament_target_dependencies(ear_servo_control_node rclcpp std_msgs)
 
 add_executable(body_motion_node src/body_motion_node.cpp)
 ament_target_dependencies(body_motion_node rclcpp std_msgs)
-
-add_executable(controller_node src/controller_node.cpp)
-ament_target_dependencies(controller_node rclcpp std_msgs)
+target_link_libraries(body_motion_node "${cpp_typesupport_target}")
 
 add_executable(esp32_serial_node src/esp32_serial_node.cpp)
 ament_target_dependencies(esp32_serial_node rclcpp std_msgs)
@@ -50,12 +56,10 @@ install(DIRECTORY launch config
 )
 
 install(TARGETS
-  can_bridge_node
-  dm_motor_node
+  dm_motors_node
   body_control_node
   ear_servo_control_node
   body_motion_node
-  controller_node
   esp32_serial_node
   camera_node
   bangboo_upper_computer_node
@@ -65,6 +69,8 @@ install(TARGETS
 install(PROGRAMS
   scripts/body_motion_keyboard_control.py
   scripts/body_motion_runtime.py
+  scripts/yaw_sine_test.py
+  scripts/motor_sine_test.py
   scripts/bangboo_usb_autoconnect.py
   DESTINATION lib/${PROJECT_NAME}
 )

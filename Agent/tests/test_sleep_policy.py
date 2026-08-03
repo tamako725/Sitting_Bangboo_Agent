@@ -180,7 +180,7 @@ def test_sleep_touch_wake_keeps_back_variant_until_m3_starts():
         "touch_state": {
             "touch_detected": True,
             "touch_type": "tap",
-            "touch_area": "head_back",
+            "touch_area": "head_back_right",
             "force": 0.0,
         },
         "physical_state": {},

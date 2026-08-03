@@ -31,6 +31,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
+#include "bangboo_body/msg/body_motor_state.hpp"
 
 namespace bangboo_body
 {
@@ -50,27 +51,6 @@ std::string lower_copy(std::string text)
       return static_cast<char>(std::tolower(c));
       });
   return text;
-}
-
-bool read_number_after_key(const std::string & text, const std::string & key, double & value)
-{
-  const auto pos = text.find(key);
-  if (pos == std::string::npos) {
-    return false;
-  }
-  std::istringstream iss(text.substr(pos + key.size()));
-  iss >> value;
-  return !iss.fail();
-}
-
-bool read_number_after_key(const std::string & text, const std::string & key, int & value)
-{
-  double numeric = 0.0;
-  if (!read_number_after_key(text, key, numeric)) {
-    return false;
-  }
-  value = static_cast<int>(numeric);
-  return true;
 }
 
 std::string shell_quote(const std::string & text)
@@ -134,12 +114,8 @@ public:
     status_topic_ = declare_parameter<std::string>("status_topic", "body_motion/status");
     ear_target_topic_ = declare_parameter<std::string>("ear_target_topic",
         "body_motion/ear_target");
-    yaw_feedback_topic_ = declare_parameter<std::string>("yaw_feedback_topic",
-        "dm_motor/yaw/feedback");
-    roll_feedback_topic_ = declare_parameter<std::string>("roll_feedback_topic",
-        "dm_motor/roll/feedback");
-    pitch_feedback_topic_ = declare_parameter<std::string>("pitch_feedback_topic",
-        "dm_motor/pitch/feedback");
+    motor_state_topic_ = declare_parameter<std::string>(
+      "motor_state_topic", "/body_motors/state");
     open_control_terminal_ = declare_parameter<bool>("open_control_terminal", true);
     bvh_path_ = declare_parameter<std::string>(
       "calibration_bvh_path", "");
@@ -192,18 +168,9 @@ public:
         handle_motion_command(msg->data);
       });
 
-    yaw_feedback_sub_ = create_subscription<std_msgs::msg::String>(
-      yaw_feedback_topic_, rclcpp::QoS(50), [this](const std_msgs::msg::String::SharedPtr msg) {
-        handle_feedback(0, msg->data);
-      });
-    roll_feedback_sub_ = create_subscription<std_msgs::msg::String>(
-      roll_feedback_topic_, rclcpp::QoS(50), [this](const std_msgs::msg::String::SharedPtr msg) {
-        handle_feedback(1, msg->data);
-      });
-    pitch_feedback_sub_ = create_subscription<std_msgs::msg::String>(
-      pitch_feedback_topic_, rclcpp::QoS(50), [this](const std_msgs::msg::String::SharedPtr msg) {
-        handle_feedback(2, msg->data);
-      });
+    motor_state_sub_ = create_subscription<msg::BodyMotorState>(
+      motor_state_topic_, rclcpp::SensorDataQoS(),
+      [this](msg::BodyMotorState::ConstSharedPtr message) {handle_feedback(*message);});
 
     const auto playback_period = std::chrono::duration<double>(
       1.0 / std::max(1.0, playback_rate_hz_));
@@ -256,27 +223,15 @@ private:
         fallback.c_str());
   }
 
-  void handle_feedback(size_t index, const std::string & text)
+  void handle_feedback(const msg::BodyMotorState & message)
   {
-    if (index >= feedback_.size()) {
-      return;
+    for (size_t index = 0; index < feedback_.size(); ++index) {
+      feedback_[index].position = message.position[index];
+      feedback_[index].velocity = message.velocity[index];
+      feedback_[index].torque = message.torque[index];
+      feedback_[index].state = message.state[index];
+      feedback_[index].has_feedback = message.online[index];
     }
-    double position = 0.0;
-    double velocity = 0.0;
-    double torque = 0.0;
-    int state = -1;
-    if (!read_number_after_key(text, "position=", position)) {
-      return;
-    }
-    read_number_after_key(text, "velocity=", velocity);
-    read_number_after_key(text, "torque=", torque);
-    read_number_after_key(text, "state=", state);
-
-    feedback_[index].position = position;
-    feedback_[index].velocity = velocity;
-    feedback_[index].torque = torque;
-    feedback_[index].state = state;
-    feedback_[index].has_feedback = true;
   }
 
   BodyTarget clamp_target(BodyTarget target) const
@@ -909,9 +864,7 @@ private:
   std::string command_topic_;
   std::string status_topic_;
   std::string ear_target_topic_;
-  std::string yaw_feedback_topic_;
-  std::string roll_feedback_topic_;
-  std::string pitch_feedback_topic_;
+  std::string motor_state_topic_;
   std::string bvh_path_;
   std::string motion_root_;
   std::string idle_motion_directory_;
@@ -960,9 +913,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ear_target_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr command_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr yaw_feedback_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr roll_feedback_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr pitch_feedback_sub_;
+  rclcpp::Subscription<msg::BodyMotorState>::SharedPtr motor_state_sub_;
   rclcpp::TimerBase::SharedPtr playback_timer_;
   rclcpp::TimerBase::SharedPtr status_timer_;
 };

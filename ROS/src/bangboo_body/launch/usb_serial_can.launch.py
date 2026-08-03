@@ -27,7 +27,6 @@ from launch_ros.parameter_descriptions import ParameterValue
 def generate_launch_description():
     package_share = get_package_share_directory('bangboo_body')
     esp32_config = os.path.join(package_share, 'config', 'esp32_serial.yaml')
-    can_config = os.path.join(package_share, 'config', 'can_bridge.yaml')
 
     return LaunchDescription(
         [
@@ -54,22 +53,6 @@ def generate_launch_description():
             TimerAction(
                 period=2.0,
                 actions=[
-                    Node(
-                        package='bangboo_body',
-                        executable='can_bridge_node',
-                        name='can_bridge_node',
-                        output='screen',
-                        emulate_tty=True,
-                        parameters=[
-                            can_config,
-                            {
-                                'interface_name': LaunchConfiguration('can_interface'),
-                                'enable_keyboard': ParameterValue(
-                                    LaunchConfiguration('can_keyboard'), value_type=bool
-                                ),
-                            },
-                        ],
-                    ),
                     Node(
                         package='bangboo_body',
                         executable='esp32_serial_node',
