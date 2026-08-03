@@ -13,6 +13,8 @@ FRIENDLINESS_BASELINE = 3.0
 FRIENDLINESS_MIN = 1.0
 FRIENDLINESS_MAX = 5.0
 FRIENDLINESS_STEP_RATIO = 0.35
+# 低于中立值时，每个正面事件先消退这部分历史负面贡献，再照常累积自身贡献。
+FRIENDLINESS_NEGATIVE_RECOVERY_RATIO = 0.60
 
 FRIENDLINESS_EVENT_CEILINGS = {
     "gesture:thumbs_up": 0.30,
@@ -60,6 +62,37 @@ FAMILIARITY_TIER_NAMES = {
 
 def _clamp_friendliness(value: float) -> float:
     return max(FRIENDLINESS_MIN, min(FRIENDLINESS_MAX, float(value)))
+
+
+def _friendliness_score(categories: Mapping[str, Any]) -> float:
+    return _clamp_friendliness(
+        FRIENDLINESS_BASELINE
+        + sum(float(value) for value in categories.values())
+    )
+
+
+def _apply_friendliness_event(
+    categories: dict[str, Any],
+    event_key: str,
+    ceiling: float,
+) -> float:
+    """Apply one known event and return the recomputed, clamped score.
+
+    Event order is intentionally observable: each positive event checks the score
+    produced by all preceding events, including events from the same profile tick.
+    """
+    if ceiling > 0.0 and _friendliness_score(categories) < FRIENDLINESS_BASELINE:
+        retained_ratio = 1.0 - FRIENDLINESS_NEGATIVE_RECOVERY_RATIO
+        for category_key, value in categories.items():
+            contribution = float(value)
+            if contribution < 0.0:
+                categories[category_key] = contribution * retained_ratio
+
+    current = float(categories.get(event_key, 0.0))
+    categories[event_key] = current + (
+        ceiling - current
+    ) * FRIENDLINESS_STEP_RATIO
+    return _friendliness_score(categories)
 
 
 def familiarity_coefficient_from_seconds(cumulative_seconds: float) -> float:
@@ -379,10 +412,8 @@ class UserLibrary:
             return False
         record = self.users[user_id]
         categories = record.setdefault("friendliness_categories", {})
-        current = float(categories.get(event_key, 0.0))
-        categories[event_key] = current + (ceiling - current) * FRIENDLINESS_STEP_RATIO
-        record["friendliness_score"] = _clamp_friendliness(
-            FRIENDLINESS_BASELINE + sum(float(value) for value in categories.values())
+        record["friendliness_score"] = _apply_friendliness_event(
+            categories, event_key, ceiling
         )
         self._commit()
         return True
@@ -413,16 +444,10 @@ class UserLibrary:
                 ceiling = FRIENDLINESS_EVENT_CEILINGS.get(event_key)
                 if ceiling is None:
                     continue
-                current = float(categories.get(event_key, 0.0))
-                categories[event_key] = current + (
-                    ceiling - current
-                ) * FRIENDLINESS_STEP_RATIO
-                changed = True
-            if changed:
-                record["friendliness_score"] = _clamp_friendliness(
-                    FRIENDLINESS_BASELINE
-                    + sum(float(value) for value in categories.values())
+                record["friendliness_score"] = _apply_friendliness_event(
+                    categories, event_key, ceiling
                 )
+                changed = True
         if interaction_dt > 0.0:
             record["cumulative_interaction_seconds"] = float(
                 record.get("cumulative_interaction_seconds", 0.0)

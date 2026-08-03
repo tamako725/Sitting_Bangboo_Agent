@@ -14,6 +14,7 @@ from bangboo_agent.profile_service import (
 )
 from bangboo_agent.user_library import (
     FRIENDLINESS_BASELINE,
+    FRIENDLINESS_EVENT_CEILINGS,
     UserLibrary,
 )
 
@@ -184,6 +185,112 @@ def test_friendliness_familiarity_sequence_dedup_and_sanitized_output(tmp_path):
     serialized = json.dumps(familiar, ensure_ascii=False)
     for private_key in ("embedding", "photo", "user_id", "photo_name"):
         assert private_key not in serialized
+
+
+def _seed_low_friendliness(library: UserLibrary, user_id: str) -> dict:
+    record = library.users[user_id]
+    record["friendliness_categories"] = {
+        "intent:teasing": -1.5,
+        "gesture:thumbs_down": -0.5,
+    }
+    record["friendliness_score"] = 1.0
+    return record
+
+
+def test_each_positive_event_rapidly_recovers_low_friendliness(tmp_path):
+    library = UserLibrary(tmp_path / "profiles", enabled=True)
+    user_id = library.enroll([1.0, 0.0], None, 1.0)
+    assert user_id is not None
+    record = _seed_low_friendliness(library, user_id)
+
+    scores = []
+    for _ in range(3):
+        assert library.apply_friendliness_event(user_id, "gesture:thumbs_up")
+        scores.append(round(record["friendliness_score"], 6))
+
+    assert scores == [2.305, 2.85325, 3.089612]
+    assert round(record["friendliness_categories"]["intent:teasing"], 6) == -0.096
+    assert (
+        round(record["friendliness_categories"]["gesture:thumbs_down"], 6)
+        == -0.032
+    )
+
+    negative_categories = {
+        key: value
+        for key, value in record["friendliness_categories"].items()
+        if value < 0.0
+    }
+    assert library.apply_friendliness_event(user_id, "gesture:thumbs_up")
+    assert {
+        key: value
+        for key, value in record["friendliness_categories"].items()
+        if value < 0.0
+    } == negative_categories
+    assert round(record["friendliness_score"], 6) == 3.118448
+
+
+def test_every_positive_ceiling_recovers_sixty_percent_of_negative_history(
+    tmp_path,
+):
+    library = UserLibrary(tmp_path / "profiles", enabled=True)
+    user_id = library.enroll([1.0, 0.0], None, 1.0)
+    assert user_id is not None
+    record = library.users[user_id]
+
+    positive_events = {
+        key: ceiling
+        for key, ceiling in FRIENDLINESS_EVENT_CEILINGS.items()
+        if ceiling > 0.0
+    }
+    assert positive_events
+    for event_key, ceiling in positive_events.items():
+        _seed_low_friendliness(library, user_id)
+        assert library.apply_friendliness_event(user_id, event_key)
+        categories = record["friendliness_categories"]
+        assert round(categories["intent:teasing"], 6) == -0.6
+        assert round(categories["gesture:thumbs_down"], 6) == -0.2
+        assert round(categories[event_key], 6) == round(ceiling * 0.35, 6)
+
+
+def test_relationship_tick_applies_recovery_once_per_positive_event(tmp_path):
+    library = UserLibrary(tmp_path / "profiles", enabled=True)
+    user_id = library.enroll([1.0, 0.0], None, 1.0)
+    assert user_id is not None
+    record = _seed_low_friendliness(library, user_id)
+
+    assert library.apply_relationship(
+        user_id,
+        event_keys=["gesture:thumbs_up", "intent:greeting"],
+        interaction_dt=0.0,
+        interacted_at=2.0,
+    )
+
+    categories = record["friendliness_categories"]
+    assert round(categories["intent:teasing"], 6) == -0.24
+    assert round(categories["gesture:thumbs_down"], 6) == -0.08
+    assert round(record["friendliness_score"], 6) == 2.8375
+
+
+def test_relationship_tick_stops_recovery_as_soon_as_score_crosses_baseline(
+    tmp_path,
+):
+    library = UserLibrary(tmp_path / "profiles", enabled=True)
+    user_id = library.enroll([1.0, 0.0], None, 1.0)
+    assert user_id is not None
+    record = library.users[user_id]
+    record["friendliness_categories"] = {"gesture:thumbs_down": -0.2}
+    record["friendliness_score"] = 2.8
+
+    assert library.apply_relationship(
+        user_id,
+        event_keys=["intent:praise", "gesture:love_you"],
+        interaction_dt=0.0,
+        interacted_at=2.0,
+    )
+
+    categories = record["friendliness_categories"]
+    assert round(categories["gesture:thumbs_down"], 6) == -0.08
+    assert round(record["friendliness_score"], 6) == 3.27
 
 
 def test_profile_worker_disabled_is_zero_io_and_emits_only_public_fields(tmp_path):

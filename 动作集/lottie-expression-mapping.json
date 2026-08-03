@@ -131,6 +131,14 @@
         ]
       }
     },
+    "M1U1I1E0": {
+      "label": "害羞偷看",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
     "M2U0I0E0": {
       "label": "低强度接收",
       "phases": {

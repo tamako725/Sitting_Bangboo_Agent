@@ -32,6 +32,18 @@ JOINT_LIMITS = np.array([
     (-0.3490658504, 1.3089969390), (-0.8726646260, 0.6108652382),
     (-1.3089969390, 0.3490658504),
 ], dtype=np.float64)
+YAW_INDEX = JOINT_NAMES.index("yaw_link")
+ENVIRONMENT_YAW_NEUTRAL_RADIANS = math.radians(0.25)
+ENVIRONMENT_MOTION_VARIATION_CODES = frozenset(
+    {
+        "M1U0I0E0",
+        "M1U0I0E1",
+        "M1U1I0E0",
+        "M1U1I0E1",
+        "M2U1I0E0",
+        "M2U1I0E1",
+    }
+)
 
 
 def _range_start(path: Path) -> int:
@@ -62,6 +74,25 @@ class ActionAssets:
         if len(self.motions) >= 3:
             return ("entry",) + ("loop",) * (len(self.motions) - 2) + ("exit",)
         return ()
+
+
+@dataclass(frozen=True)
+class EnvironmentMotionVariation:
+    active: bool = False
+    instance_id: int = 0
+    direction_multiplier: int = 1
+    yaw_scale: float = 1.0
+    yaw_limit_degrees: float = 30.0
+
+    def as_dict(self) -> dict:
+        return {
+            "active": self.active,
+            "instance_id": self.instance_id,
+            "direction_multiplier": self.direction_multiplier,
+            "mirrored": self.active and self.direction_multiplier < 0,
+            "yaw_scale": round(self.yaw_scale, 6),
+            "yaw_limit_degrees": round(self.yaw_limit_degrees, 6),
+        }
 
 
 class ActionLibrary:
@@ -571,6 +602,11 @@ class MotionPlayer:
         stationary_min_seconds: float = 0.5,
         stationary_blend_seconds: float = 0.2,
         idle_loop_seam_seconds: float = 0.2,
+        environment_motion_variation_enabled: bool = False,
+        environment_yaw_scale_min: float = 0.85,
+        environment_yaw_scale_max: float = 1.15,
+        environment_yaw_limit_degrees: float = 30.0,
+        random_seed: int | None = None,
     ):
         self.library = library
         self.blend_seconds = blend_seconds
@@ -578,6 +614,30 @@ class MotionPlayer:
             library, idle_overlay_enabled, idle_mix_ratio,
             stationary_speed_threshold_degrees, stationary_exit_speed_threshold_degrees,
             stationary_min_seconds, stationary_blend_seconds, idle_loop_seam_seconds)
+        self.environment_motion_variation_enabled = bool(
+            environment_motion_variation_enabled
+        )
+        scale_min = float(environment_yaw_scale_min)
+        scale_max = float(environment_yaw_scale_max)
+        if not math.isfinite(scale_min) or not math.isfinite(scale_max):
+            raise ValueError("environment yaw scale bounds must be finite")
+        self.environment_yaw_scale_min = max(0.0, min(scale_min, scale_max))
+        self.environment_yaw_scale_max = max(
+            self.environment_yaw_scale_min, max(scale_min, scale_max)
+        )
+        yaw_limit = abs(float(environment_yaw_limit_degrees))
+        if not math.isfinite(yaw_limit):
+            raise ValueError("environment yaw limit must be finite")
+        joint_yaw_limit = math.degrees(
+            min(abs(JOINT_LIMITS[YAW_INDEX, 0]), abs(JOINT_LIMITS[YAW_INDEX, 1]))
+        )
+        self.environment_yaw_limit_degrees = min(yaw_limit, joint_yaw_limit)
+        self._rng = np.random.default_rng(random_seed)
+        self._environment_instance_id = 0
+        self._last_environment_direction: dict[str, int] = {}
+        self._environment_motion = EnvironmentMotionVariation(
+            yaw_limit_degrees=self.environment_yaw_limit_degrees
+        )
         self.code: str | None = None
         self.variant: str | None = None
         self.audio_override_code: str | None = None
@@ -588,7 +648,54 @@ class MotionPlayer:
         self.blend_from = np.zeros(7)
         self.blend_at = 0.0
 
+    def _begin_motion_instance(self, code: str) -> None:
+        self._environment_instance_id += 1
+        active = (
+            self.environment_motion_variation_enabled
+            and code in ENVIRONMENT_MOTION_VARIATION_CODES
+        )
+        if not active:
+            self._environment_motion = EnvironmentMotionVariation(
+                instance_id=self._environment_instance_id,
+                yaw_limit_degrees=self.environment_yaw_limit_degrees,
+            )
+            return
+        previous = self._last_environment_direction.get(code)
+        if previous is None:
+            direction = -1 if self._rng.random() < 0.5 else 1
+        else:
+            direction = -previous
+        self._last_environment_direction[code] = direction
+        yaw_scale = float(
+            self._rng.uniform(
+                self.environment_yaw_scale_min,
+                self.environment_yaw_scale_max,
+            )
+        )
+        self._environment_motion = EnvironmentMotionVariation(
+            active=True,
+            instance_id=self._environment_instance_id,
+            direction_multiplier=direction,
+            yaw_scale=yaw_scale,
+            yaw_limit_degrees=self.environment_yaw_limit_degrees,
+        )
+
+    def _apply_environment_motion_variation(self, pose: np.ndarray) -> np.ndarray:
+        if not self._environment_motion.active:
+            return np.asarray(pose, dtype=np.float64)
+        result = np.asarray(pose, dtype=np.float64).copy()
+        yaw_delta = result[YAW_INDEX] - ENVIRONMENT_YAW_NEUTRAL_RADIANS
+        varied_yaw = ENVIRONMENT_YAW_NEUTRAL_RADIANS + (
+            self._environment_motion.direction_multiplier
+            * self._environment_motion.yaw_scale
+            * yaw_delta
+        )
+        yaw_limit = math.radians(self.environment_yaw_limit_degrees)
+        result[YAW_INDEX] = float(np.clip(varied_yaw, -yaw_limit, yaw_limit))
+        return result
+
     def _activate(self, code: str, now: float, variant: str | None = None) -> None:
+        self._begin_motion_instance(code)
         self.code = code
         _, self.variant = self.library.variant_motion(code, variant)
         self.audio_override_code = None
@@ -623,6 +730,7 @@ class MotionPlayer:
         else:
             matched_frame = 0
 
+        self._begin_motion_instance(SLEEP_MOTION_CODE)
         self.code = SLEEP_MOTION_CODE
         self.variant = None
         self.audio_override_code = None
@@ -646,6 +754,7 @@ class MotionPlayer:
             self._activate(HALF_AWAKE_MOTION_CODE, now)
             return
 
+        self._begin_motion_instance(HALF_AWAKE_MOTION_CODE)
         self.code = HALF_AWAKE_MOTION_CODE
         self.variant = None
         self.audio_override_code = SLEEP_MOTION_CODE
@@ -737,6 +846,7 @@ class MotionPlayer:
                         break
                     pose = motion["targets"][frame]
                     phase, fps = assets.phases[self.segment_index], motion["fps"]
+        pose = self._apply_environment_motion_variation(pose)
         pose, overlay = self.idle_overlay.apply(
             self.code, path, frame_position, pose, now, terminal_hold_seconds)
         if now - self.blend_at < self.blend_seconds and self.blend_seconds > 0:
@@ -750,6 +860,7 @@ class MotionPlayer:
                 "frame": int(frame), "frame_count": int(frame_count), "fps": float(fps),
                 "motion_path": str(path) if path else None, "joints": self.last_pose.copy(),
                 "motion_blend_weight": motion_blend_weight,
+                "environment_motion": self._environment_motion.as_dict(),
                 **overlay}
 
     def commit_output_pose(self, pose: np.ndarray) -> None:

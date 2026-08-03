@@ -276,6 +276,18 @@ def output_worker(config: dict, stop_event) -> None:
         stationary_min_seconds=float(output_config.get("stationary_min_seconds", 0.5)),
         stationary_blend_seconds=float(output_config.get("stationary_blend_seconds", 0.2)),
         idle_loop_seam_seconds=float(output_config.get("idle_loop_seam_seconds", 0.2)),
+        environment_motion_variation_enabled=bool(
+            output_config.get("environment_motion_variation_enabled", False)
+        ),
+        environment_yaw_scale_min=float(
+            output_config.get("environment_yaw_scale_min", 0.85)
+        ),
+        environment_yaw_scale_max=float(
+            output_config.get("environment_yaw_scale_max", 1.15)
+        ),
+        environment_yaw_limit_degrees=float(
+            output_config.get("environment_yaw_limit_degrees", 30.0)
+        ),
     )
     face_attention = FaceAttentionController(face_tracking_config)
     eye_gaze = EyeGazeController(face_tracking_config)
@@ -389,6 +401,7 @@ def output_worker(config: dict, stop_event) -> None:
                 "display": display_value,
                 "audio_path": str(audio) if audio else None,
                 "audio_timing": audio_timing,
+                "environment_motion": sample["environment_motion"],
                 "idle_overlay": {
                     "active": sample["idle_overlay_active"],
                     "mix_weight": round(float(sample["idle_mix_weight"]), 6),

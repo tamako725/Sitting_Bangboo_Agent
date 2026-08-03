@@ -134,6 +134,13 @@ gaze_publish_fps = 30.0
 ear_filter_seconds = 0.10
 ear_transition_seconds = 0.08
 motion_blend_seconds = 0.35
+# Each activation of a confirmed environment/source-observation action gets
+# one yaw profile. Consecutive instances of the same action swap sides; the
+# profile remains fixed across once or entry/loop/exit playback.
+environment_motion_variation_enabled = true
+environment_yaw_scale_min = 0.85
+environment_yaw_scale_max = 1.15
+environment_yaw_limit_degrees = 30.0
 # Runtime-only: detect low-speed spans on native BVH frames, then mix the
 # original pose with the continuous M4U0I0E1 idle loop. Source BVHs stay unchanged.
 idle_overlay_enabled = true

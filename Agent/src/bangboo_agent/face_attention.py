@@ -40,6 +40,16 @@ class FaceTrackingPolicy:
 
 
 @dataclass(frozen=True)
+class AttentionWindow:
+    phase: str
+    enter_start: float
+    enter_end: float
+    exit_start: float | None
+    exit_end: float | None
+    strength: float
+
+
+@dataclass(frozen=True)
 class EyeGazeOffset:
     """Independent per-eye offsets in the 640x262 face-canvas coordinate system."""
 
@@ -123,10 +133,11 @@ class EyeGazeController:
             }
             and float(state.get("weight", 0.0)) > 0.0
         )
+        gaze_active = bool(state.get("gaze_active", tracking_active))
         face_eligible = (
             self.enabled
             and not safety_center
-            and tracking_active
+            and gaze_active
             and mode != "search-away"
             and bool(state.get("enabled", True))
         )
@@ -136,10 +147,17 @@ class EyeGazeController:
         authored_yaw = 0.0
         authored_x = 0.0
         authored_y = 0.0
+        weight = 0.0
         environment_action = code in ENVIRONMENT_GAZE_ACTION_CODES
 
         if face_eligible:
-            weight = float(np.clip(state.get("weight", 0.0), 0.0, 1.0))
+            weight = float(
+                np.clip(
+                    state.get("gaze_weight", state.get("weight", 0.0)),
+                    0.0,
+                    1.0,
+                )
+            )
             target_gain = float(np.clip(state.get("target_gain", 1.0), 0.0, 1.0))
             yaw = float(state.get("target_yaw_degrees", 0.0))
             pitch = float(state.get("target_pitch_degrees", 0.0))
@@ -254,6 +272,7 @@ class EyeGazeController:
             "smoothing_active": smoothing_active,
             "source_weight": round(face_gain if source == "face" else 0.0, 6),
             "face_gain": round(face_gain if source == "face" else 0.0, 6),
+            "gaze_weight": round(weight if source == "face" else 0.0, 6),
             "environment_action": environment_action,
             "environment_x_gain": self.environment_x_gain,
             "environment_y_gain": self.environment_y_gain,
@@ -278,15 +297,15 @@ def _off() -> FaceTrackingPolicy:
 # Every logical action is deliberately present. "off" is a semantic decision,
 # not a fallback for a forgotten action.
 ACTION_POLICIES: dict[str, FaceTrackingPolicy] = {
-    # M1: all actions settle toward the user at low weight in their final 20%.
-    # Search/invitation motions retain their stronger authored tracking windows.
+    # M1: older generic actions retain a low-weight tail. Search/invitation and
+    # newly authored scans use clip-specific face/head windows below.
     "M1U0I0E0": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
-    "M1U0I0E1": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    "M1U0I0E1": FaceTrackingPolicy("discovery_lock", 1.0, 0.25),
     "M1U0I1E0": FaceTrackingPolicy("gentle_search", 1.0, -10.0),
     "M1U0I1E1": FaceTrackingPolicy("window", 1.0, -10.0),
-    "M1U1I0E0": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
-    "M1U1I0E1": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
-    "M1U1I1E0": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    "M1U1I0E0": FaceTrackingPolicy("cautious_lock", 1.0, 0.25),
+    "M1U1I0E1": FaceTrackingPolicy("nervous_release", 1.0, 0.25),
+    "M1U1I1E0": FaceTrackingPolicy("shy_peek", 1.0, 0.25),
     "M1U1I1E1": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
     # M2: direct responses. Low-intensity actions use short windows; shy
     # actions preserve authored look-away beats instead of staring continuously.
@@ -330,6 +349,51 @@ if set(ACTION_POLICIES) != set(ALL_ACTION_CODES):
 
 SOURCE_NEUTRAL_YAW_DEGREES = 0.25
 GUARDED_PEEK_AWAY_YAW_DEGREES = 5.25
+NEW_M1_WINDOW_MODES = frozenset(
+    {"discovery_lock", "cautious_lock", "nervous_release", "shy_peek"}
+)
+NEW_M1_HEAD_WINDOWS = {
+    "M1U0I0E1": (
+        AttentionWindow("once", 62.0, 68.0, 72.0, 78.0, 0.35),
+        AttentionWindow("once", 148.0, 164.0, None, None, 0.55),
+    ),
+    "M1U1I0E0": (
+        AttentionWindow("once", 56.0, 83.0, None, None, 0.75),
+    ),
+    "M1U1I0E1": (
+        AttentionWindow("exit", 0.0, 12.0, None, None, 0.55),
+    ),
+    "M1U1I1E0": (
+        AttentionWindow("once", 13.0, 16.0, 20.0, 23.0, 0.12),
+        AttentionWindow("once", 33.0, 36.0, 40.0, 43.0, 0.12),
+        AttentionWindow("once", 55.0, 58.0, 62.0, 65.0, 0.12),
+        AttentionWindow("once", 80.0, 83.0, 88.0, 91.0, 0.12),
+        AttentionWindow("once", 101.0, 104.0, 109.0, 112.0, 0.12),
+        AttentionWindow("once", 119.0, 122.0, 127.0, 130.0, 0.12),
+        AttentionWindow("once", 140.0, 158.0, None, None, 0.35),
+    ),
+}
+NEW_M1_GAZE_WINDOWS = {
+    "M1U0I0E1": (
+        AttentionWindow("once", 58.0, 64.0, 74.0, 80.0, 0.40),
+        AttentionWindow("once", 144.0, 154.0, None, None, 0.40),
+    ),
+    "M1U1I0E0": (
+        AttentionWindow("once", 50.0, 64.0, None, None, 0.40),
+    ),
+    "M1U1I0E1": (
+        AttentionWindow("exit", 0.0, 5.0, None, None, 0.40),
+    ),
+    "M1U1I1E0": (
+        AttentionWindow("once", 12.0, 14.0, 21.0, 23.0, 0.28),
+        AttentionWindow("once", 32.0, 34.0, 41.0, 43.0, 0.28),
+        AttentionWindow("once", 54.0, 56.0, 63.0, 65.0, 0.28),
+        AttentionWindow("once", 79.0, 81.0, 89.0, 91.0, 0.28),
+        AttentionWindow("once", 100.0, 102.0, 110.0, 112.0, 0.28),
+        AttentionWindow("once", 118.0, 120.0, 128.0, 130.0, 0.28),
+        AttentionWindow("once", 136.0, 150.0, None, None, 0.40),
+    ),
+}
 SOURCE_TURN_RANGES = {
     ("M1U0I1E1", "once"): (
         (10.0, 27.0),
@@ -369,6 +433,40 @@ def _window_weight(
     if frame < exit_start:
         return 1.0
     return 1.0 - _ramp(frame, exit_start, exit_end)
+
+
+def _attention_window_strength(
+    windows: tuple[AttentionWindow, ...],
+    sample: dict,
+) -> float:
+    phase = str(sample.get("phase") or "")
+    frame = float(sample.get("frame") or 0.0)
+    strengths = []
+    for window in windows:
+        if phase != window.phase:
+            continue
+        if window.exit_start is None or window.exit_end is None:
+            weight = _ramp(frame, window.enter_start, window.enter_end)
+        else:
+            weight = _window_weight(
+                frame,
+                window.enter_start,
+                window.enter_end,
+                window.exit_start,
+                window.exit_end,
+            )
+        strengths.append(window.strength * weight)
+    return max(strengths, default=0.0)
+
+
+def _new_m1_head_weight(sample: dict) -> float:
+    code = str(sample.get("code") or "")
+    return _attention_window_strength(NEW_M1_HEAD_WINDOWS.get(code, ()), sample)
+
+
+def _new_m1_gaze_weight(sample: dict) -> float:
+    code = str(sample.get("code") or "")
+    return _attention_window_strength(NEW_M1_GAZE_WINDOWS.get(code, ()), sample)
 
 
 def _segment_fade_out(frame: float, frame_count: int) -> float:
@@ -437,6 +535,8 @@ def _base_policy_weight(policy: FaceTrackingPolicy, sample: dict) -> float:
     if phase in {"safe", "unavailable"} or policy.mode == "off":
         return 0.0
 
+    if policy.mode in NEW_M1_WINDOW_MODES:
+        return _new_m1_head_weight(sample)
     if code == "M1U0I1E1":
         return max(
             _m1_invitation_weight(sample),
@@ -870,14 +970,23 @@ class FaceAttentionController:
                 if touch_allowed
                 else 0.0
             )
-            desired_weight = policy.strength * policy_weight * target_gain
+            windowed_new_m1 = policy.mode in NEW_M1_WINDOW_MODES
+            desired_weight = (
+                policy_weight
+                if windowed_new_m1
+                else policy.strength * policy_weight
+            ) * target_gain
             weight = self._smoothed_weight(desired_weight, float(now))
             blend_gain = float(
                 np.clip(sample.get("motion_blend_weight", 1.0), 0.0, 1.0)
             )
             effective_weight = weight * blend_gain
             offset = np.zeros(2, dtype=np.float64)
-            mode = "track" if desired_weight > 0.0 else "off"
+            mode = (
+                policy.mode
+                if windowed_new_m1 and desired_weight > 0.0
+                else "track" if desired_weight > 0.0 else "off"
+            )
             if policy.mode in {
                 "quiet_companion",
                 "hesitant_companion",
@@ -889,7 +998,9 @@ class FaceAttentionController:
             desired_pitch = self._filtered_pitch + float(offset[0])
             desired_yaw = self._filtered_yaw + float(offset[1])
             m1_tail_weight = (
-                _m1_tail_weight(sample) if code.startswith("M1") else 0.0
+                _m1_tail_weight(sample)
+                if code.startswith("M1") and not windowed_new_m1
+                else 0.0
             )
             invitation_weight = (
                 _m1_invitation_weight(sample)
@@ -910,8 +1021,18 @@ class FaceAttentionController:
                 else math.radians(policy.authored_yaw_degrees)
             )
             result = source.copy()
-            result[PITCH_INDEX] += effective_weight * desired_pitch
-            result[YAW_INDEX] += effective_weight * (desired_yaw - authored_yaw)
+            if windowed_new_m1:
+                result[PITCH_INDEX] += effective_weight * (
+                    desired_pitch - float(source[PITCH_INDEX])
+                )
+                result[YAW_INDEX] += effective_weight * (
+                    desired_yaw - float(source[YAW_INDEX])
+                )
+            else:
+                result[PITCH_INDEX] += effective_weight * desired_pitch
+                result[YAW_INDEX] += effective_weight * (
+                    desired_yaw - authored_yaw
+                )
 
         result[PITCH_INDEX] = float(
             np.clip(
@@ -932,6 +1053,19 @@ class FaceAttentionController:
         )
         if not active and mode not in {"search-away", "search-turn-to-face"}:
             mode = "off"
+        if policy.mode in NEW_M1_WINDOW_MODES:
+            gaze_weight = _new_m1_gaze_weight(sample) * target_gain
+            gaze_active = gaze_weight > 1e-4
+        else:
+            gaze_weight = effective_weight
+            gaze_active = active or (
+                mode in {
+                    "search-turn-to-face",
+                    "search-face-lock",
+                    "search-release",
+                }
+                and effective_weight > 0.0
+            )
         return result, self._state(
             code,
             policy,
@@ -941,6 +1075,8 @@ class FaceAttentionController:
             weight=effective_weight,
             target_gain=target_gain,
             touch_allowed=touch_allowed,
+            gaze_active=gaze_active,
+            gaze_weight=gaze_weight,
         )
 
     def _state(
@@ -954,7 +1090,11 @@ class FaceAttentionController:
         weight: float,
         target_gain: float,
         touch_allowed: bool,
+        gaze_active: bool | None = None,
+        gaze_weight: float | None = None,
     ) -> dict:
+        resolved_gaze_active = active if gaze_active is None else gaze_active
+        resolved_gaze_weight = weight if gaze_weight is None else gaze_weight
         return {
             "enabled": self.enabled,
             "active": bool(active),
@@ -962,6 +1102,8 @@ class FaceAttentionController:
             "policy_mode": policy.mode,
             "mode": mode,
             "weight": round(float(weight), 6),
+            "gaze_active": bool(resolved_gaze_active),
+            "gaze_weight": round(float(resolved_gaze_weight), 6),
             "target_gain": round(float(target_gain), 6),
             "target_status": target_status,
             "target_track_id": self._track_id,

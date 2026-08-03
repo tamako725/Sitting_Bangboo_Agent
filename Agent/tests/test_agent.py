@@ -59,7 +59,7 @@ def test_all_bvh_and_expression_assets_are_valid():
     # One of the 32 logical labels has no assets, so Git does not materialize
     # its directory in a clean checkout.
     assert len(library.actions) == 31
-    assert sum(len(item.motions) for item in library.actions.values()) == 60
+    assert sum(len(item.motions) for item in library.actions.values()) == 61
     assert library.catalog_errors == []
     assert library.catalog_source_ids() == (
         "aggrieved", "dizzy", "excited", "happy", "normal", "serious", "sleepy",
@@ -78,7 +78,12 @@ def test_all_bvh_and_expression_assets_are_valid():
             assert np.isfinite(motion["targets"]).all()
             assert np.all(motion["targets"] >= JOINT_LIMITS[:, 0])
             assert np.all(motion["targets"] <= JOINT_LIMITS[:, 1])
-            if assets.code in {"M1U0I0E1", "M1U1I0E0", "M1U1I0E1"}:
+            if assets.code in {
+                "M1U0I0E1",
+                "M1U1I0E0",
+                "M1U1I0E1",
+                "M1U1I1E0",
+            }:
                 assert motion["clipped_frames"] == 0
         if assets.emote_mapping:
             assert validate_expression_mapping(assets, library.mapping(assets.emote_mapping)) == []
@@ -333,7 +338,8 @@ def test_new_m1_motion_assets_are_scanned_in_playback_order():
         "M1U1I0E1": (
             ("entry", "loop", "exit"), (63, 33, 26),
             ("渐入0~62", "循环62~94", "渐出94~119"),
-        )
+        ),
+        "M1U1I1E0": (("once",), (251,), ("害羞偷看",)),
     }
 
     for code, (phases, frame_counts, name_parts) in expected.items():
@@ -344,7 +350,7 @@ def test_new_m1_motion_assets_are_scanned_in_playback_order():
         motions = tuple(library.motion(path) for path in assets.motions)
         assert tuple(len(motion["targets"]) for motion in motions) == frame_counts
         assert all(motion["clipped_frames"] == 0 for motion in motions)
-        if code in {"M1U0I0E1", "M1U1I0E0"}:
+        if code in {"M1U0I0E1", "M1U1I0E0", "M1U1I1E0"}:
             assert round(motions[0]["duration"], 2) == 10.46
 
 
@@ -356,6 +362,7 @@ def test_new_m1_motion_assets_resolve_their_shared_lottie_profiles():
         ("M1U1I0E1", 0, "entry", 0, "entry", "excited", "enter", "fit", 17),
         ("M1U1I0E1", 1, "loop", 0, "loop", "serious", "active", "source_time", 28),
         ("M1U1I0E1", 2, "exit", 0, "exit", "serious", "exit", "fit", 62),
+        ("M1U1I1E0", 0, "once", 24, "single", "normal", "cycle", "source_time", 25),
     )
 
     for code, motion_index, phase, frame, resolved_phase, source, clip, playback, \
@@ -657,10 +664,10 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert timing["frame_count"] == 141
     assert timing["end_behavior"] == "hold_last"
     assert checks["action_count"] == 31
-    assert checks["bvh_count"] == 60
-    assert checks["emote_count"] == 30
+    assert checks["bvh_count"] == 61
+    assert checks["emote_count"] == 31
     assert checks["music_count"] == 27
-    assert checks["lottie_catalog"]["action_count"] == 20
+    assert checks["lottie_catalog"]["action_count"] == 21
     assert checks["lottie_catalog"]["source_count"] == 7
     assert checks["lottie_timing"]["M3U1I1E0"]["frame_count"] == 193
     assert checks["lottie_timing"]["M3U1I1E1"]["frame_count"] == 271

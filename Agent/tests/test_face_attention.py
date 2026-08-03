@@ -120,6 +120,10 @@ def test_every_logical_action_has_an_explicit_face_tracking_policy():
         for code in expected
         if code.startswith("M1")
     )
+    assert ACTION_POLICIES["M1U0I0E1"].mode == "discovery_lock"
+    assert ACTION_POLICIES["M1U1I0E0"].mode == "cautious_lock"
+    assert ACTION_POLICIES["M1U1I0E1"].mode == "nervous_release"
+    assert ACTION_POLICIES["M1U1I1E0"].mode == "shy_peek"
     assert ACTION_POLICIES["M2U0I1E0"].mode == "window"
     assert ACTION_POLICIES["M4U0I1E1"].mode == "quiet_companion"
     assert ACTION_POLICIES["M4U0I0E0"].mode == "off"
@@ -128,12 +132,12 @@ def test_every_logical_action_has_an_explicit_face_tracking_policy():
 def test_every_enabled_policy_has_a_reachable_tracking_part():
     tracking_samples = {
         "M1U0I0E0": _sample("M1U0I0E0", "once", 240),
-        "M1U0I0E1": _sample("M1U0I0E1", "once", 240),
+        "M1U0I0E1": _sample("M1U0I0E1", "once", 180),
         "M1U0I1E0": _sample("M1U0I1E0", "once", 60),
         "M1U0I1E1": _sample("M1U0I1E1", "once", 50),
-        "M1U1I0E0": _sample("M1U1I0E0", "once", 240),
-        "M1U1I0E1": _sample("M1U1I0E1", "once", 240),
-        "M1U1I1E0": _sample("M1U1I1E0", "once", 240),
+        "M1U1I0E0": _sample("M1U1I0E0", "once", 80),
+        "M1U1I0E1": _sample("M1U1I0E1", "exit", 20, 26),
+        "M1U1I1E0": _sample("M1U1I1E0", "once", 160),
         "M1U1I1E1": _sample("M1U1I1E1", "once", 240),
         "M2U0I0E0": _sample("M2U0I0E0", "once", 110),
         "M2U0I0E1": _sample("M2U0I0E1", "once", 110, 301),
@@ -257,11 +261,11 @@ def test_gentle_search_scans_away_then_locks_the_detected_face():
     assert face_state["mode"] == "search-face-lock"
 
 
-def test_all_m1_actions_add_only_small_tracking_in_the_final_twenty_percent():
+def test_generic_m1_actions_add_only_small_tracking_in_the_final_twenty_percent():
     source = np.zeros(7)
     source[2] = math.radians(0.25)
 
-    for code in (item for item in ALL_ACTION_CODES if item.startswith("M1")):
+    for code in {"M1U0I0E0", "M1U1I1E1"}:
         before_tail, before_state = _controller(
             azimuth=20.0, elevation=8.0
         ).apply(
@@ -270,9 +274,8 @@ def test_all_m1_actions_add_only_small_tracking_in_the_final_twenty_percent():
             1.0,
             touch_area="none",
         )
-        if code != "M1U0I1E1":
-            np.testing.assert_allclose(before_tail, source, err_msg=code)
-            assert before_state["active"] is False, code
+        np.testing.assert_allclose(before_tail, source, err_msg=code)
+        assert before_state["active"] is False, code
 
         tail, tail_state = _controller(azimuth=20.0, elevation=8.0).apply(
             source,
@@ -285,6 +288,65 @@ def test_all_m1_actions_add_only_small_tracking_in_the_final_twenty_percent():
         assert math.isclose(tail_state["weight"], 0.40, abs_tol=1e-9), code
         assert source[2] < tail[2] < math.radians(20.0), code
         assert source[0] < tail[0] < math.radians(8.0), code
+
+
+def test_new_m1_head_windows_preserve_scans_and_lock_during_returns():
+    cases = (
+        (
+            "M1U0I0E1",
+            _sample("M1U0I0E1", "once", 45),
+            _sample("M1U0I0E1", "once", 70),
+            0.35,
+            _sample("M1U0I0E1", "once", 180),
+            0.55,
+        ),
+        (
+            "M1U1I0E0",
+            _sample("M1U1I0E0", "once", 30),
+            _sample("M1U1I0E0", "once", 83),
+            0.75,
+            _sample("M1U1I0E0", "once", 180),
+            0.75,
+        ),
+        (
+            "M1U1I0E1",
+            _sample("M1U1I0E1", "loop", 16, 33),
+            _sample("M1U1I0E1", "exit", 20, 26),
+            0.55,
+            _sample("M1U1I0E1", "exit", 25, 26),
+            0.55,
+        ),
+        (
+            "M1U1I1E0",
+            _sample("M1U1I1E0", "once", 75),
+            _sample("M1U1I1E0", "once", 160),
+            0.35,
+            _sample("M1U1I1E0", "once", 240),
+            0.35,
+        ),
+    )
+    source = np.zeros(7)
+    source[2] = math.radians(0.25)
+
+    for code, scanning, returning, return_weight, held, held_weight in cases:
+        untouched, scan_state = _controller(
+            azimuth=20.0, elevation=8.0
+        ).apply(source, scanning, 1.0, touch_area="none")
+        np.testing.assert_allclose(untouched, source, err_msg=code)
+        assert scan_state["active"] is False, code
+
+        for sample, expected_weight in (
+            (returning, return_weight),
+            (held, held_weight),
+        ):
+            locked, state = _controller(
+                azimuth=20.0, elevation=8.0
+            ).apply(source, sample, 1.0, touch_area="none")
+            assert state["active"] is True, code
+            assert math.isclose(
+                state["weight"], expected_weight, abs_tol=1e-6
+            ), code
+            assert source[2] < locked[2] < math.radians(20.0), code
 
 
 def test_m1_tail_tracking_does_not_create_motion_without_a_motion_phase():
@@ -555,6 +617,71 @@ def test_eye_gaze_gentle_search_looks_with_authored_pose_until_turn_to_face():
     )
     assert turn["source"] == "face"
     assert turn["left_x"] == turn["right_x"] == 48.0
+
+
+def test_new_m1_gaze_windows_lead_head_tracking_and_preserve_authored_scans():
+    cases = (
+        ("M1U0I0E1", "once", 45, "authored", 0.0),
+        ("M1U0I0E1", "once", 70, "face", 0.40),
+        ("M1U0I0E1", "once", 100, "authored", 0.0),
+        ("M1U0I0E1", "once", 180, "face", 0.40),
+        ("M1U1I0E0", "once", 30, "authored", 0.0),
+        ("M1U1I0E0", "once", 80, "face", 0.40),
+        ("M1U1I0E1", "entry", 62, "authored", 0.0),
+        ("M1U1I0E1", "loop", 16, "authored", 0.0),
+        ("M1U1I0E1", "exit", 5, "face", 0.40),
+        ("M1U1I0E1", "exit", 20, "face", 0.40),
+    )
+    source = np.zeros(7)
+    source[2] = math.radians(-10.0)
+
+    for code, phase, frame, gaze_source, gaze_weight in cases:
+        sample = _gaze_sample(
+            code, pitch_degrees=4.0, yaw_degrees=-10.0, phase=phase
+        )
+        sample.update(frame=frame, frame_count=251)
+        attention = _controller(azimuth=-20.0, elevation=8.0)
+        _, state = attention.apply(source, sample, 1.0, touch_area="none")
+        gaze = EyeGazeController(_config()).update(state, sample)
+        assert gaze["source"] == gaze_source, (code, phase, frame)
+        assert math.isclose(
+            state["gaze_weight"], gaze_weight, abs_tol=1e-6
+        ), (code, phase, frame)
+
+
+def test_shy_peek_eyes_glance_at_face_more_than_the_head_turns():
+    attention = _controller(azimuth=20.0, elevation=8.0)
+    gaze_controller = EyeGazeController(_config())
+    source = np.zeros(7)
+    source[2] = math.radians(-19.95)
+
+    peek_sample = _gaze_sample(
+        "M1U1I1E0", pitch_degrees=3.2, yaw_degrees=-19.95
+    )
+    peek_sample.update(frame=18, frame_count=251)
+    peek_head, peek_state = attention.apply(
+        source, peek_sample, 1.0, touch_area="none"
+    )
+    peek_gaze = gaze_controller.update(peek_state, peek_sample)
+    assert peek_state["active"] is True
+    assert math.isclose(peek_state["weight"], 0.12, abs_tol=1e-6)
+    assert math.isclose(peek_state["gaze_weight"], 0.28, abs_tol=1e-6)
+    assert peek_state["gaze_weight"] > peek_state["weight"]
+    assert peek_gaze["source"] == "face"
+    assert 0.0 < peek_gaze["face_gain"] < 1.0
+    assert source[2] < peek_head[2] < math.radians(-15.0)
+
+    away_sample = _gaze_sample(
+        "M1U1I1E0", pitch_degrees=-2.0, yaw_degrees=-11.0
+    )
+    away_sample.update(frame=27, frame_count=251)
+    away_head, away_state = attention.apply(
+        source, away_sample, 1.1, touch_area="none"
+    )
+    np.testing.assert_allclose(away_head, source)
+    away_gaze = gaze_controller.update(away_state, away_sample)
+    assert away_state["gaze_weight"] == 0.0
+    assert away_gaze["source"] == "authored"
 
 
 def test_eye_gaze_face_weight_reaches_full_range_at_m1_tail_strength():
