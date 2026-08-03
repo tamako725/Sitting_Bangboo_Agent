@@ -110,10 +110,14 @@ export function lottieSourceFrameForRule(rule, source, {
   bvhFrame,
   bvhFps,
   bvhFrameCount,
+  sourceTimeFrame = bvhFrame,
 } = {}) {
   if (!rule || typeof rule !== 'object') throw new Error('Lottie rule 无效');
   if (!Number.isInteger(bvhFrame) || bvhFrame < 0) {
     throw new Error(`BVH 帧必须是非负整数，收到 ${bvhFrame}`);
+  }
+  if (!Number.isInteger(sourceTimeFrame) || sourceTimeFrame < 0) {
+    throw new Error(`Lottie 累计帧必须是非负整数，收到 ${sourceTimeFrame}`);
   }
   if (!(finiteNumber(bvhFps) && bvhFps > 0)) {
     throw new Error(`BVH 帧率无效：${bvhFps}`);
@@ -132,7 +136,8 @@ export function lottieSourceFrameForRule(rule, source, {
 
   if (rule.playback === 'hold') return sourceStart;
   if (rule.playback === 'source_time') {
-    const sourceOffset = Math.floor(elapsedFrames * source.metadata.sourceFps / bvhFps);
+    const sourceTimeOffset = Math.max(0, sourceTimeFrame - localStart);
+    const sourceOffset = Math.floor(sourceTimeOffset * source.metadata.sourceFps / bvhFps);
     return sourceStart + (sourceOffset % sourceLength);
   }
   if (rule.playback === 'fit') {
@@ -172,6 +177,7 @@ export function resolveLottieProfileFrame(profile, sources, active) {
       bvhFrame: active.bvhFrame,
       bvhFps: active.bvhFps,
       bvhFrameCount: active.bvhFrameCount,
+      sourceTimeFrame: active.sourceTimeFrame ?? active.bvhFrame,
     }),
   };
 }

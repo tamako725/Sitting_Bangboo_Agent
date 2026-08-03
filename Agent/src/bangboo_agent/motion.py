@@ -793,6 +793,7 @@ class MotionPlayer:
         terminal_hold_seconds = 0.0
         frame_count = 0
         motion_blend_weight = 1.0
+        phase_frame = 0
         if self.code in {None, "SAFETY_OVERRIDE", "COMMAND_STOP"}:
             pose, phase, frame, fps, path = np.zeros(7), "safe", 0, 100.0, None
             frame_position = 0.0
@@ -813,6 +814,7 @@ class MotionPlayer:
                     terminal_hold_seconds = max(
                         0.0, elapsed - (len(motion["targets"]) - 1) / motion["fps"])
                     frame = int(frame_position)
+                    phase_frame = frame
                     pose = motion["targets"][frame]
                     phase, fps = selected_variant, motion["fps"]
                 else:
@@ -823,6 +825,7 @@ class MotionPlayer:
                         elapsed = max(0.0, now - self.started_at)
                         frame_position = elapsed * motion["fps"]
                         frame = int(frame_position)
+                        phase_frame = frame
                         if frame < len(motion["targets"]):
                             break
                         phase_now = assets.phases[self.segment_index]
@@ -831,9 +834,9 @@ class MotionPlayer:
                             self.started_at += motion["duration"]
                             continue
                         if phase_now == "loop":
+                            phase_frame = frame
                             frame_position %= len(motion["targets"])
                             frame = int(frame_position)
-                            self.started_at = now - frame_position / motion["fps"]
                             break
                         if phase_now == "exit" and self.pending:
                             target, target_variant = self.pending
@@ -858,6 +861,7 @@ class MotionPlayer:
         return {"code": self.code, "variant": self.variant,
                 "audio_code": self.audio_override_code or self.code, "phase": phase,
                 "frame": int(frame), "frame_count": int(frame_count), "fps": float(fps),
+                "phase_frame": int(phase_frame),
                 "motion_path": str(path) if path else None, "joints": self.last_pose.copy(),
                 "motion_blend_weight": motion_blend_weight,
                 "environment_motion": self._environment_motion.as_dict(),
@@ -963,6 +967,7 @@ def _catalog_lottie_frame(
     local_range: list,
     source_range: list,
     playback: str,
+    source_time_frame: int | None = None,
 ) -> int:
     """Map one local BVH frame to an absolute Lottie frame deterministically."""
     local_start, local_end = int(local_range[0]), local_range[1]
@@ -977,8 +982,13 @@ def _catalog_lottie_frame(
         if motion_fps <= 0 or source_fps <= 0:
             source_offset = 0
         else:
+            source_time_offset = max(
+                0,
+                int(source_time_frame) - local_start
+                if source_time_frame is not None else offset,
+            )
             source_offset = math.floor(
-                offset * source_fps / motion_fps
+                source_time_offset * source_fps / motion_fps
             ) % source_count
     elif playback == "fit":
         effective_end = (
@@ -1016,6 +1026,10 @@ def _catalog_display_frame(
     motion_frame_count = _sample_frame_count(library, assets, sample)
     motion_fps = float(sample.get("fps", 0.0))
     playback = str(rule["playback"])
+    phase_frame = max(0, int(sample.get("phase_frame", motion_frame)))
+    source_time_frame = (
+        phase_frame if str(sample.get("phase") or "") == "loop" else motion_frame
+    )
     lottie_frame = _catalog_lottie_frame(
         motion_frame=motion_frame,
         motion_frame_count=motion_frame_count,
@@ -1024,6 +1038,7 @@ def _catalog_display_frame(
         local_range=rule["local_bvh_frames"],
         source_range=source_range,
         playback=playback,
+        source_time_frame=source_time_frame,
     )
     return {
         "type": "lottie",
@@ -1045,6 +1060,7 @@ def _catalog_display_frame(
         "sync_mode": "bvh_frame",
         "end_behavior": playback,
         "motion_frame": motion_frame,
+        "phase_frame": phase_frame,
         "motion_frame_count": motion_frame_count,
         "width": source["width"],
         "height": source["height"],
@@ -1386,6 +1402,30 @@ def validate_lottie_catalog(library: ActionLibrary) -> list[str]:
                         )
             if rules and rules[-1].get("local_bvh_frames", [None, False])[1] is not None:
                 errors.append(f"{phase_label} must end with an open range")
+            is_repeating_loop = code != "M3U0I0E0" and any(
+                path in motion_paths
+                for path, motion_phase in zip(assets.motions, assets.phases)
+                if motion_phase == "loop"
+            )
+            if is_repeating_loop:
+                if len(rules) != 1 or not isinstance(rules[0], dict):
+                    errors.append(
+                        f"{phase_label} must use one stable rule for a repeating loop"
+                    )
+                else:
+                    loop_rule = rules[0]
+                    if loop_rule.get("local_bvh_frames") != [0, None]:
+                        errors.append(
+                            f"{phase_label} repeating loop must cover [0, null]"
+                        )
+                    if loop_rule.get("playback") != "source_time":
+                        errors.append(
+                            f"{phase_label} repeating loop must use source_time"
+                        )
+                    if loop_rule.get("clip") in {"enter", "exit", "end"}:
+                        errors.append(
+                            f"{phase_label} repeating loop must not play a boundary clip"
+                        )
     return errors
 
 

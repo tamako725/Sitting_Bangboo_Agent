@@ -163,8 +163,7 @@
           {"local_bvh_frames": [9, null], "source": "happy", "clip": "active", "playback": "source_time"}
         ],
         "loop": [
-          {"local_bvh_frames": [0, 50], "source": "happy", "clip": "active", "playback": "source_time"},
-          {"local_bvh_frames": [51, null], "source": "excited", "clip": "active", "playback": "source_time"}
+          {"local_bvh_frames": [0, null], "source": "happy", "clip": "active", "playback": "source_time"}
         ],
         "exit": [
           {"local_bvh_frames": [0, 8], "source": "excited", "clip": "active", "playback": "source_time"},
@@ -246,8 +245,7 @@
           {"local_bvh_frames": [61, null], "source": "sleepy", "clip": "active", "playback": "source_time"}
         ],
         "part_250_326": [
-          {"local_bvh_frames": [0, 49], "source": "sleepy", "clip": "active", "playback": "source_time"},
-          {"local_bvh_frames": [50, null], "source": "sleepy", "clip": "exit", "playback": "fit"}
+          {"local_bvh_frames": [0, null], "source": "sleepy", "clip": "active", "playback": "source_time"}
         ]
       }
     },

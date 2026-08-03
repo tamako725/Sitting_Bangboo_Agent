@@ -61,6 +61,32 @@ test('profile playback supports hold, source_time and fit', () => {
   }, source, { ...active, bvhFrame: 20 }), 20);
 });
 
+test('source_time can continue while a looped BVH frame wraps to zero', () => {
+  const serious = {
+    ...source,
+    id: 'serious',
+    clips: { active: [28, 62] },
+  };
+  const rule = {
+    local_bvh_frames: [0, null],
+    clip: 'active',
+    playback: 'source_time',
+  };
+
+  assert.equal(lottieSourceFrameForRule(rule, serious, {
+    bvhFrame: 32,
+    sourceTimeFrame: 32,
+    bvhFps: 24,
+    bvhFrameCount: 33,
+  }), 61);
+  assert.equal(lottieSourceFrameForRule(rule, serious, {
+    bvhFrame: 0,
+    sourceTimeFrame: 33,
+    bvhFps: 24,
+    bvhFrameCount: 33,
+  }), 62);
+});
+
 test('phase resolution supports once/single aliases and explicit clip phases', () => {
   assert.equal(lottiePhaseForClip({
     clip_phases: { 'once.bvh': 'once' },
