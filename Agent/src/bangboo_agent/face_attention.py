@@ -25,7 +25,6 @@ M1_TAIL_FULL_FRACTION = 0.90
 ENVIRONMENT_GAZE_ACTION_CODES = frozenset(
     {
         *(f"M1U{u}I{i}E{e}" for u in range(2) for i in range(2) for e in range(2)),
-        "M2U1I0E0",
         "M2U1I0E1",
     }
 )
@@ -313,7 +312,7 @@ ACTION_POLICIES: dict[str, FaceTrackingPolicy] = {
     "M2U0I0E1": FaceTrackingPolicy("window", 0.70, -10.0),
     "M2U0I1E0": FaceTrackingPolicy("window", 1.0, -10.0),
     "M2U0I1E1": FaceTrackingPolicy("response_loop", 0.90, 0.0),
-    "M2U1I0E0": _off(),
+    "M2U1I0E0": FaceTrackingPolicy("angry_response", 0.90, 0.0),
     "M2U1I0E1": _off(),
     "M2U1I1E0": FaceTrackingPolicy("cautious_response", 0.75, -10.0),
     "M2U1I1E1": FaceTrackingPolicy("shy_window", 0.50, -10.0),
@@ -352,6 +351,7 @@ GUARDED_PEEK_AWAY_YAW_DEGREES = 5.25
 NEW_M1_WINDOW_MODES = frozenset(
     {"discovery_lock", "cautious_lock", "nervous_release", "shy_peek"}
 )
+ABSOLUTE_FACE_TARGET_MODES = NEW_M1_WINDOW_MODES | {"angry_response"}
 NEW_M1_HEAD_WINDOWS = {
     "M1U0I0E1": (
         AttentionWindow("once", 62.0, 68.0, 72.0, 78.0, 0.35),
@@ -537,6 +537,8 @@ def _base_policy_weight(policy: FaceTrackingPolicy, sample: dict) -> float:
 
     if policy.mode in NEW_M1_WINDOW_MODES:
         return _new_m1_head_weight(sample)
+    if policy.mode == "angry_response":
+        return 1.0
     if code == "M1U0I1E1":
         return max(
             _m1_invitation_weight(sample),
@@ -970,12 +972,8 @@ class FaceAttentionController:
                 if touch_allowed
                 else 0.0
             )
-            windowed_new_m1 = policy.mode in NEW_M1_WINDOW_MODES
-            desired_weight = (
-                policy_weight
-                if windowed_new_m1
-                else policy.strength * policy_weight
-            ) * target_gain
+            absolute_face_target = policy.mode in ABSOLUTE_FACE_TARGET_MODES
+            desired_weight = policy.strength * policy_weight * target_gain
             weight = self._smoothed_weight(desired_weight, float(now))
             blend_gain = float(
                 np.clip(sample.get("motion_blend_weight", 1.0), 0.0, 1.0)
@@ -984,7 +982,7 @@ class FaceAttentionController:
             offset = np.zeros(2, dtype=np.float64)
             mode = (
                 policy.mode
-                if windowed_new_m1 and desired_weight > 0.0
+                if absolute_face_target and desired_weight > 0.0
                 else "track" if desired_weight > 0.0 else "off"
             )
             if policy.mode in {
@@ -999,7 +997,7 @@ class FaceAttentionController:
             desired_yaw = self._filtered_yaw + float(offset[1])
             m1_tail_weight = (
                 _m1_tail_weight(sample)
-                if code.startswith("M1") and not windowed_new_m1
+                if code.startswith("M1") and not absolute_face_target
                 else 0.0
             )
             invitation_weight = (
@@ -1021,7 +1019,7 @@ class FaceAttentionController:
                 else math.radians(policy.authored_yaw_degrees)
             )
             result = source.copy()
-            if windowed_new_m1:
+            if absolute_face_target:
                 result[PITCH_INDEX] += effective_weight * (
                     desired_pitch - float(source[PITCH_INDEX])
                 )

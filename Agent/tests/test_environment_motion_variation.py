@@ -87,13 +87,12 @@ def _player(
     )
 
 
-def test_environment_motion_scope_contains_only_the_six_confirmed_actions():
+def test_environment_motion_scope_contains_only_the_five_confirmed_actions():
     assert ENVIRONMENT_MOTION_VARIATION_CODES == {
         "M1U0I0E0",
         "M1U0I0E1",
         "M1U1I0E0",
         "M1U1I0E1",
-        "M2U1I0E0",
         "M2U1I0E1",
     }
 
@@ -187,7 +186,7 @@ def test_fixed_seed_reproduces_the_first_instance_profile():
     )
 
 
-def test_all_six_real_actions_vary_the_parsed_yaw_without_changing_other_joints():
+def test_all_five_real_actions_vary_the_parsed_yaw_without_changing_other_joints():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
     neutral_yaw = math.radians(0.25)
 
@@ -223,6 +222,29 @@ def test_all_six_real_actions_vary_the_parsed_yaw_without_changing_other_joints(
         assert math.isclose(sample["joints"][2], expected_yaw), code
         np.testing.assert_allclose(sample["joints"][:2], canonical[:2], err_msg=code)
         np.testing.assert_allclose(sample["joints"][3:], canonical[3:], err_msg=code)
+
+
+def test_angry_response_keeps_its_canonical_yaw():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    motion = library.motion(library.actions["M2U1I0E0"].motions[0])
+    canonical_targets = motion["targets"]
+    frame = int(np.argmax(np.abs(canonical_targets[:, 2])))
+    player = MotionPlayer(
+        library,
+        blend_seconds=0.0,
+        environment_motion_variation_enabled=True,
+        environment_yaw_scale_min=1.15,
+        environment_yaw_scale_max=1.15,
+        environment_yaw_limit_degrees=30.0,
+        random_seed=19,
+    )
+    player.request("M2U1I0E0", 0.0)
+    sample = player.sample(frame / motion["fps"])
+
+    assert sample["environment_motion"]["active"] is False
+    np.testing.assert_allclose(
+        sample["joints"], canonical_targets[sample["frame"]]
+    )
 
 
 def test_cautious_face_and_eye_tracking_override_the_random_environment_pose():

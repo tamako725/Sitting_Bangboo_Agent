@@ -125,6 +125,7 @@ def test_every_logical_action_has_an_explicit_face_tracking_policy():
     assert ACTION_POLICIES["M1U1I0E1"].mode == "nervous_release"
     assert ACTION_POLICIES["M1U1I1E0"].mode == "shy_peek"
     assert ACTION_POLICIES["M2U0I1E0"].mode == "window"
+    assert ACTION_POLICIES["M2U1I0E0"].mode == "angry_response"
     assert ACTION_POLICIES["M4U0I1E1"].mode == "quiet_companion"
     assert ACTION_POLICIES["M4U0I0E0"].mode == "off"
 
@@ -138,11 +139,12 @@ def test_every_enabled_policy_has_a_reachable_tracking_part():
         "M1U1I0E0": _sample("M1U1I0E0", "once", 80),
         "M1U1I0E1": _sample("M1U1I0E1", "exit", 20, 26),
         "M1U1I1E0": _sample("M1U1I1E0", "once", 160),
-        "M1U1I1E1": _sample("M1U1I1E1", "once", 240),
+        "M1U1I1E1": _sample("M1U1I1E1", "once", 380, 401),
         "M2U0I0E0": _sample("M2U0I0E0", "once", 110),
         "M2U0I0E1": _sample("M2U0I0E1", "once", 110, 301),
         "M2U0I1E0": _sample("M2U0I1E0", "once", 100),
         "M2U0I1E1": _sample("M2U0I1E1", "loop", 20, 53),
+        "M2U1I0E0": _sample("M2U1I0E0", "once", 125),
         "M2U1I1E0": _sample("M2U1I1E0", "loop", 20, 61),
         "M2U1I1E1": _sample("M2U1I1E1", "once", 30),
         "M3U0I1E1": _sample("M3U0I1E1", "loop", 20, 48),
@@ -199,6 +201,37 @@ def test_gentle_response_retargets_authored_yaw_and_preserves_other_joints():
     assert state["active"] is True
     assert state["mode"] == "track"
     assert state["action_code"] == "M2U0I1E0"
+
+
+def test_angry_response_tracks_face_and_locks_gaze_for_the_full_clip():
+    source = np.array(
+        [math.radians(-4.0), 0.2, math.radians(-12.0), 0.1, 0.2, 0.3, 0.4]
+    )
+
+    for frame in (0, 125, 250):
+        sample = _sample("M2U1I0E0", "once", frame, 251)
+        sample["joints"] = source.copy()
+        controller = _controller(azimuth=20.0, elevation=8.0)
+        adjusted, state = controller.apply(
+            source, sample, 1.0, touch_area="none"
+        )
+        gaze = EyeGazeController(_config()).update(state, sample)
+
+        assert state["policy_mode"] == "angry_response"
+        assert state["mode"] == "angry_response"
+        assert state["active"] is True
+        assert math.isclose(state["weight"], 0.9, abs_tol=1e-9)
+        assert math.isclose(
+            adjusted[0], source[0] + 0.9 * (math.radians(8.0) - source[0])
+        )
+        assert math.isclose(
+            adjusted[2], source[2] + 0.9 * (math.radians(20.0) - source[2])
+        )
+        np.testing.assert_allclose(
+            adjusted[[1, 3, 4, 5, 6]], source[[1, 3, 4, 5, 6]]
+        )
+        assert gaze["source"] == "face"
+        assert gaze["face_gain"] == 1.0
 
 
 def test_tracking_window_leaves_authored_pose_untouched_outside_its_frames():
@@ -265,12 +298,16 @@ def test_generic_m1_actions_add_only_small_tracking_in_the_final_twenty_percent(
     source = np.zeros(7)
     source[2] = math.radians(0.25)
 
-    for code in {"M1U0I0E0", "M1U1I1E1"}:
+    cases = {
+        "M1U0I0E0": (190, 240, 251),
+        "M1U1I1E1": (300, 380, 401),
+    }
+    for code, (before_frame, tail_frame, frame_count) in cases.items():
         before_tail, before_state = _controller(
             azimuth=20.0, elevation=8.0
         ).apply(
             source,
-            _sample(code, "once", 190),
+            _sample(code, "once", before_frame, frame_count),
             1.0,
             touch_area="none",
         )
@@ -279,7 +316,7 @@ def test_generic_m1_actions_add_only_small_tracking_in_the_final_twenty_percent(
 
         tail, tail_state = _controller(azimuth=20.0, elevation=8.0).apply(
             source,
-            _sample(code, "once", 240),
+            _sample(code, "once", tail_frame, frame_count),
             1.0,
             touch_area="none",
         )
@@ -539,7 +576,6 @@ def test_eye_gaze_follows_face_attention_loss_fade_then_reaches_zero():
 def test_eye_gaze_environment_action_set_is_explicit_and_complete():
     assert ENVIRONMENT_GAZE_ACTION_CODES == {
         *(f"M1U{u}I{i}E{e}" for u in range(2) for i in range(2) for e in range(2)),
-        "M2U1I0E0",
         "M2U1I0E1",
     }
 
@@ -710,7 +746,7 @@ def test_eye_gaze_authored_axis_signs_and_limits():
 
     positive = controller.update(
         {"active": False},
-        _gaze_sample("M2U1I0E0", pitch_degrees=30.0, yaw_degrees=30.0),
+        _gaze_sample("M1U0I0E0", pitch_degrees=30.0, yaw_degrees=30.0),
     )
     assert positive["left_x"] == positive["right_x"] == -18.0
     assert positive["left_y"] == positive["right_y"] == -10.0

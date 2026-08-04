@@ -40,7 +40,6 @@ ENVIRONMENT_MOTION_VARIATION_CODES = frozenset(
         "M1U0I0E1",
         "M1U1I0E0",
         "M1U1I0E1",
-        "M2U1I0E0",
         "M2U1I0E1",
     }
 )

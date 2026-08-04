@@ -139,6 +139,14 @@
         ]
       }
     },
+    "M1U1I1E1": {
+      "label": "害羞主动发起",
+      "phases": {
+        "single": [
+          {"local_bvh_frames": [0, null], "source": "normal", "clip": "cycle", "playback": "source_time"}
+        ]
+      }
+    },
     "M2U0I0E0": {
       "label": "低强度接收",
       "phases": {
@@ -173,7 +181,7 @@
       }
     },
     "M2U1I0E0": {
-      "label": "谨慎环境确认",
+      "label": "生气回应",
       "phases": {
         "single": [
           {"local_bvh_frames": [0, 10], "source": "normal", "clip": "cycle", "playback": "source_time"},

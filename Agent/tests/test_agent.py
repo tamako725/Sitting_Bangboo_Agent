@@ -56,10 +56,8 @@ def test_paths_resolve_outside_agent_but_action_library_is_not_copied():
 def test_all_bvh_and_expression_assets_are_valid():
     config = load_config(CONFIG)
     library = ActionLibrary(config["paths"]["action_library"])
-    # One of the 32 logical labels has no assets, so Git does not materialize
-    # its directory in a clean checkout.
-    assert len(library.actions) == 31
-    assert sum(len(item.motions) for item in library.actions.values()) == 61
+    assert len(library.actions) == 32
+    assert sum(len(item.motions) for item in library.actions.values()) == 62
     assert library.catalog_errors == []
     assert library.catalog_source_ids() == (
         "aggrieved", "dizzy", "excited", "happy", "normal", "serious", "sleepy",
@@ -83,6 +81,7 @@ def test_all_bvh_and_expression_assets_are_valid():
                 "M1U1I0E0",
                 "M1U1I0E1",
                 "M1U1I1E0",
+                "M1U1I1E1",
             }:
                 assert motion["clipped_frames"] == 0
         if assets.emote_mapping:
@@ -103,7 +102,7 @@ def test_decision_audio_ids_match_action_music_assets():
 def test_agent_loads_the_web_reviewers_audio_timing_as_its_single_source():
     action_root = load_config(CONFIG)["paths"]["action_library"]
     rules = load_audio_timing(action_root)
-    assert len(rules) == 25
+    assert len(rules) == 26
     assert rules["M2U0I1E1"] == {
         "enabled": True, "start_frame": 20, "timing_specified": True,
     }
@@ -116,6 +115,10 @@ def test_agent_loads_the_web_reviewers_audio_timing_as_its_single_source():
     }
     assert rules["M4U0I1E0"]["start_frame"] == 287
     assert rules["M2U1I1E0"]["enabled"] is False
+    assert rules["M2U1I0E0"]["enabled"] is False
+    assert rules["M1U1I1E1"] == {
+        "enabled": False, "start_frame": 0, "timing_specified": False,
+    }
     assert "M3U1I1E1" not in rules
 
 
@@ -340,6 +343,7 @@ def test_new_m1_motion_assets_are_scanned_in_playback_order():
             ("渐入0~62", "循环62~94", "渐出94~119"),
         ),
         "M1U1I1E0": (("once",), (251,), ("害羞偷看",)),
+        "M1U1I1E1": (("once",), (401,), ("害羞主动发起",)),
     }
 
     for code, (phases, frame_counts, name_parts) in expected.items():
@@ -352,6 +356,11 @@ def test_new_m1_motion_assets_are_scanned_in_playback_order():
         assert all(motion["clipped_frames"] == 0 for motion in motions)
         if code in {"M1U0I0E1", "M1U1I0E0", "M1U1I1E0"}:
             assert round(motions[0]["duration"], 2) == 10.46
+        if code == "M1U1I1E1":
+            assert math.isclose(
+                motions[0]["duration"], 16.708467,
+                rel_tol=0.0, abs_tol=1e-12,
+            )
 
 
 def test_new_m1_motion_assets_resolve_their_shared_lottie_profiles():
@@ -363,6 +372,7 @@ def test_new_m1_motion_assets_resolve_their_shared_lottie_profiles():
         ("M1U1I0E1", 1, "loop", 0, "loop", "serious", "active", "source_time", 28),
         ("M1U1I0E1", 2, "exit", 0, "exit", "serious", "exit", "fit", 62),
         ("M1U1I1E0", 0, "once", 24, "single", "normal", "cycle", "source_time", 25),
+        ("M1U1I1E1", 0, "once", 24, "single", "normal", "cycle", "source_time", 25),
     )
 
     for code, motion_index, phase, frame, resolved_phase, source, clip, playback, \
@@ -823,11 +833,11 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert timing["sync_mode"] == "bvh_frame"
     assert timing["frame_count"] == 141
     assert timing["end_behavior"] == "hold_last"
-    assert checks["action_count"] == 31
-    assert checks["bvh_count"] == 61
-    assert checks["emote_count"] == 31
+    assert checks["action_count"] == 32
+    assert checks["bvh_count"] == 62
+    assert checks["emote_count"] == 32
     assert checks["music_count"] == 27
-    assert checks["lottie_catalog"]["action_count"] == 21
+    assert checks["lottie_catalog"]["action_count"] == 22
     assert checks["lottie_catalog"]["source_count"] == 7
     assert checks["lottie_timing"]["M3U1I1E0"]["frame_count"] == 193
     assert checks["lottie_timing"]["M3U1I1E1"]["frame_count"] == 271
