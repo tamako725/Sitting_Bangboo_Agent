@@ -200,6 +200,28 @@ function catalogEmote(catalog, code) {
   };
 }
 
+function assertRepeatingLoopProfiles(code, emote, clipFiles) {
+  if (emote?.kind !== 'lottie-profile' || code === 'M3U0I0E0') return;
+  const loopIndexes = clipFiles.length === 2
+    ? [1]
+    : clipFiles.slice(1, -1).map((_, index) => index + 1);
+  for (const index of loopIndexes) {
+    const clipFile = clipFiles[index];
+    const phase = emote.profile.clip_phases?.[clipFile] ?? 'loop';
+    const rules = emote.profile.phases[phase];
+    const rule = rules?.[0];
+    if (rules?.length !== 1
+        || rule?.local_bvh_frames?.[0] !== 0
+        || rule?.local_bvh_frames?.[1] !== null
+        || rule?.playback !== 'source_time'
+        || ['enter', 'exit', 'end'].includes(rule?.clip)) {
+      throw new Error(
+        `${code}/${phase} 必须用单一 source_time 规则覆盖整个循环，且不得播放边界 clip`,
+      );
+    }
+  }
+}
+
 export async function findEmote(actionRoot, code) {
   const emoteDirectory = resolve(actionRoot, code, 'EMOTE');
   let entries;
@@ -313,6 +335,7 @@ export async function readActionLibrary(actionRoot = ACTION_ROOT) {
     const audioRule = audioTiming.rules?.[entry.name] ?? null;
     const emote = catalogEmote(lottieCatalog, entry.name)
       ?? await findEmote(actionRoot, entry.name);
+    assertRepeatingLoopProfiles(entry.name, emote, fileNames);
     actions.push({
       code: entry.name,
       label: lottieCatalog.actions[entry.name]?.label ?? emote?.label ?? null,

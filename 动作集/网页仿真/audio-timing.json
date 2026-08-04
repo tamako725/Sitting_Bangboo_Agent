@@ -3,6 +3,7 @@
   "rules": {
     "M1U0I1E0": { "start_frame": 63 },
     "M1U0I1E1": { "start_frame": 23 },
+    "M1U1I1E1": { "enabled": false },
     "M2U0I0E0": { "enabled": false },
     "M2U0I0E1": { "start_frame": 87 },
     "M2U0I1E0": { "start_frame": 69 },

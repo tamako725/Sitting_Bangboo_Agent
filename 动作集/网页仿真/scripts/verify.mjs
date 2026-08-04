@@ -70,6 +70,15 @@ assert.equal(library.summary.audioActionCount, library.actions.filter((action) =
 assert.equal(library.summary.timedAudioActionCount, library.actions.filter((action) => action.audio?.timingSpecified).length, '已定时音频统计不一致');
 assert.equal(library.summary.documentedAudioRuleCount, Object.keys(audioTiming.rules).length, '文档声音规定统计不一致');
 assert.equal(library.summary.lottieProfileActionCount, Object.keys(lottieCatalog.actions).length, 'Lottie profile 统计不一致');
+assert.deepEqual(library.summary, {
+  actionCount: 32,
+  clipCount: 62,
+  emoteActionCount: 32,
+  audioActionCount: 27,
+  timedAudioActionCount: 22,
+  documentedAudioRuleCount: 26,
+  lottieProfileActionCount: 22,
+}, '动作库存基线不一致');
 assert.equal(library.audioTimingSource, audioTiming.source, '声音规定来源不一致');
 assert.deepEqual(library.lottieCatalog.timing, {
   authority: 'bvh_frame',

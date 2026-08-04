@@ -61,6 +61,32 @@ test('profile playback supports hold, source_time and fit', () => {
   }, source, { ...active, bvhFrame: 20 }), 20);
 });
 
+test('source_time can continue while a looped BVH frame wraps to zero', () => {
+  const serious = {
+    ...source,
+    id: 'serious',
+    clips: { active: [28, 62] },
+  };
+  const rule = {
+    local_bvh_frames: [0, null],
+    clip: 'active',
+    playback: 'source_time',
+  };
+
+  assert.equal(lottieSourceFrameForRule(rule, serious, {
+    bvhFrame: 32,
+    sourceTimeFrame: 32,
+    bvhFps: 24,
+    bvhFrameCount: 33,
+  }), 61);
+  assert.equal(lottieSourceFrameForRule(rule, serious, {
+    bvhFrame: 0,
+    sourceTimeFrame: 33,
+    bvhFps: 24,
+    bvhFrameCount: 33,
+  }), 62);
+});
+
 test('phase resolution supports once/single aliases and explicit clip phases', () => {
   assert.equal(lottiePhaseForClip({
     clip_phases: { 'once.bvh': 'once' },
@@ -164,6 +190,20 @@ test('action API returns catalog profiles with only their required shared source
   assert.equal(action.emote.timing.authority, 'bvh_frame');
   assert.equal(action.emote.timing.autoplay, false);
   assert.equal(action.emote.timing.frame_ranges, 'inclusive');
+});
+
+test('M1U1I1E1 is a silent single motion with the shared normal profile', async () => {
+  const library = await readActionLibrary();
+  const action = library.actions.find(({ code }) => code === 'M1U1I1E1');
+  assert.equal(action.label, '害羞主动发起');
+  assert.deepEqual(
+    action.clips.map(({ file }) => file),
+    ['邦布M1-U1-I1-E1(害羞主动发起)动画.bvh'],
+  );
+  assert.equal(action.emote.kind, 'lottie-profile');
+  assert.deepEqual(action.emote.sources.map(({ id }) => id), ['normal']);
+  assert.equal(action.audio, null);
+  assert.deepEqual(action.audioRule, { enabled: false });
 });
 
 test('action API exposes the ten replacement animations as direct Lottie', async () => {
