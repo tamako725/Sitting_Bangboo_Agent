@@ -151,8 +151,10 @@ def face_target_screen(
     """Convert a face-box centre into normalized screen offsets and ray angles.
 
     The image has already passed through the configured rotation and mirror.
-    Positive X/azimuth therefore means screen-right; positive Y/elevation
-    means screen-up. Square pixels are assumed when deriving vertical FOV.
+    Horizontal output is intentionally reversed for robot face-following:
+    screen-right produces negative X/azimuth and screen-left produces positive
+    X/azimuth. Positive Y/elevation still means screen-up. Square pixels are
+    assumed when deriving vertical FOV.
     """
     width = float(frame_width)
     height = float(frame_height)
@@ -171,10 +173,10 @@ def face_target_screen(
     center_y = (y1 + y2) * 0.5
     focal_pixels = width * 0.5 / math.tan(math.radians(horizontal_fov) * 0.5)
     vertical_fov = math.degrees(2.0 * math.atan(height * 0.5 / focal_pixels))
-    azimuth = math.degrees(math.atan((center_x - width * 0.5) / focal_pixels))
+    azimuth = -math.degrees(math.atan((center_x - width * 0.5) / focal_pixels))
     elevation = math.degrees(math.atan((height * 0.5 - center_y) / focal_pixels))
     return {
-        "x_normalized": round((center_x / width - 0.5) * 2.0, 4),
+        "x_normalized": round((0.5 - center_x / width) * 2.0, 4),
         "y_normalized": round((0.5 - center_y / height) * 2.0, 4),
         "azimuth_degrees": round(azimuth, 4),
         "elevation_degrees": round(elevation, 4),
@@ -195,6 +197,54 @@ def _device_candidates(value) -> list[int | str]:
         if suffix.isdigit():
             indices.append(int(suffix))
     return indices or [0, 1, 2, 3]
+
+
+class FaceRecognitionTrigger:
+    """Gate SFace work on meaningful primary-face appearance events."""
+
+    def __init__(self, face_loss_seconds: float = 0.5, retry_seconds: float = 1.0):
+        self.face_loss_seconds = max(0.0, float(face_loss_seconds))
+        self.retry_seconds = max(0.1, float(retry_seconds))
+        self.identity_version: int | None = None
+        self.last_face_seen_at: float | None = None
+        self.last_attempt_at = float("-inf")
+        self.armed = True
+
+    def should_attempt(
+        self,
+        *,
+        face_visible: bool,
+        identity_version: int,
+        monotonic_at: float,
+    ) -> bool:
+        if identity_version != self.identity_version:
+            self.identity_version = identity_version
+            self.last_face_seen_at = None
+            self.last_attempt_at = float("-inf")
+            self.armed = True
+
+        if not face_visible:
+            if (
+                self.last_face_seen_at is not None
+                and monotonic_at - self.last_face_seen_at >= self.face_loss_seconds
+            ):
+                self.last_face_seen_at = None
+                self.last_attempt_at = float("-inf")
+                self.armed = True
+            return False
+
+        self.last_face_seen_at = monotonic_at
+        if (
+            not self.armed
+            or monotonic_at - self.last_attempt_at < self.retry_seconds
+        ):
+            return False
+        self.last_attempt_at = monotonic_at
+        return True
+
+    def record_result(self, succeeded: bool) -> None:
+        if succeeded:
+            self.armed = False
 
 
 class YoloInferenceWorker:
@@ -446,9 +496,16 @@ class OpenCVCameraAdapter:
         self.identity_heartbeat_seconds = 0.5
         self.latest_profile_result: dict | None = None
         self.profile_received_at = 0.0
-        self.last_embedding_at = float("-inf")
-        self.recognition_interval = max(
-            0.1, float(profile_config.get("recognition_interval_seconds", 1.0))
+        self.face_recognition_trigger = FaceRecognitionTrigger(
+            face_loss_seconds=float(
+                profile_config.get("recognition_face_loss_seconds", 0.5)
+            ),
+            retry_seconds=float(
+                profile_config.get(
+                    "recognition_retry_seconds",
+                    profile_config.get("recognition_interval_seconds", 1.0),
+                )
+            ),
         )
         self.profile_result_ttl = max(
             0.1, float(profile_config.get("result_ttl_seconds", 2.0))
@@ -971,8 +1028,11 @@ class OpenCVCameraAdapter:
                 if (
                     self.face_embedding is not None
                     and face_only_crop.size > 0
-                    and monotonic_now - self.last_embedding_at
-                    >= self.recognition_interval
+                    and self.face_recognition_trigger.should_attempt(
+                        face_visible=True,
+                        identity_version=self.tracker.identity_version,
+                        monotonic_at=monotonic_now,
+                    )
                 ):
                     eye_points = legacy.estimate_eye_centers_from_landmarks(
                         landmarks, crop_w, crop_h, offset_x=x1, offset_y=y1
@@ -980,7 +1040,9 @@ class OpenCVCameraAdapter:
                     face_embedding = self.face_embedding.extract(
                         face_only_crop, eye_points=eye_points
                     )
-                    self.last_embedding_at = monotonic_now
+                    self.face_recognition_trigger.record_result(
+                        face_embedding is not None
+                    )
                     if (
                         face_embedding is not None
                         and bool(self.profile_config.get("store_photos", False))
@@ -1008,6 +1070,13 @@ class OpenCVCameraAdapter:
                 None, now, timestamp_ms
             )
 
+        if face_bbox is None and self.face_embedding is not None:
+            self.face_recognition_trigger.should_attempt(
+                face_visible=False,
+                identity_version=self.tracker.identity_version,
+                monotonic_at=monotonic_now,
+            )
+
         state = legacy.build_vision_state(
             person_present, primary, self.tracker, distance_trend, distance_level,
             face_detected, face_emotion, eye_contact, gesture,
@@ -1023,6 +1092,7 @@ class OpenCVCameraAdapter:
             if face_bbox is not None else None
         )
         state.update({
+            "frame_monotonic_at": monotonic_now,
             "target_horizontal": (
                 round(face_target["x_normalized"], 3)
                 if face_target is not None else None

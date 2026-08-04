@@ -242,6 +242,9 @@ STIMULUS_CEILINGS = {
     # 部位/哪种模式，统一算一次"被摸了")，就触发这个刺激类型。见EUIEngine.update()
     # 里touch_state的处理。
     "touch": (20.0, -10.0, 5.0),
+    # 连续触摸超过5秒时，如果当前U仍处于高位，再追加一次明显的安抚效果。
+    # 事件层第一次朝-30 ceiling迈进60%，因此中立好感度下会立即产生约U-18。
+    "touch:long_soothing": (0.0, -30.0, 0.0),
 }
 
 # ---------- B.13(可选)：好感度对事件层刺激响应的调制 ----------
@@ -335,6 +338,11 @@ U_HYSTERESIS_DOWN = 30.0
 I_HYSTERESIS_UP = 55.0
 I_HYSTERESIS_DOWN = 45.0
 
+# 长触摸安抚：只在当前U达到高位阈值、连续触摸严格超过5秒时触发。同一次连续触摸
+# 最多触发一次；松手后才重新允许下一次长触摸触发。
+LONG_TOUCH_SOOTHING_MIN_DURATION_MS = 5000
+LONG_TOUCH_SOOTHING_HIGH_U_THRESHOLD = U_HYSTERESIS_UP
+
 # ---------- 剧烈晃动比例检测：2026-07归并进事件层(原来独立的U_shake_bonus机制) ----------
 # 以前这是U维度独有的第三个分量，跟氛围层/事件层并行独立(U = U_ambient + U_impulse +
 # U_shake_bonus)；现在改成检测到"剧烈晃动"就反复触发事件层的shaking_intense刺激
@@ -360,12 +368,12 @@ ACTION_DURATIONS = {
     "M1U1I0E0": 10.46,  # 谨慎环境确认：251帧 / 约24fps
     "M1U1I0E1": 3.0,  # 紧张确认来源
     "M1U1I1E0": 10.46,  # 害羞偷看：251帧 / 约24fps
-    "M1U1I1E1": 3.0,  # 害羞主动发起
+    "M1U1I1E1": 16.71,  # 害羞主动发起：401帧 / 约24fps
     "M2U0I0E0": 3.0,  # 低强度接收
     "M2U0I0E1": 3.0,  # 短促确认
     "M2U0I1E0": 3.0,  # 温柔回应
     "M2U0I1E1": 3.0,  # 积极回应
-    "M2U1I0E0": 3.0,  # 谨慎环境确认
+    "M2U1I0E0": 3.0,  # 生气回应
     "M2U1I0E1": 3.0,  # 紧张确认来源
     "M2U1I1E0": 3.0,  # 谨慎但想回应
     "M2U1I1E1": 3.0,  # 被cue到的慌张害羞
@@ -451,7 +459,7 @@ ACTION_NAMES = {
     "M2U0I0E1": "短促确认",
     "M2U0I1E0": "温柔回应",
     "M2U0I1E1": "积极回应",
-    "M2U1I0E0": "谨慎环境确认",
+    "M2U1I0E0": "生气回应",
     "M2U1I0E1": "紧张确认来源",
     "M2U1I1E0": "谨慎但想回应",
     "M2U1I1E1": "被cue到的慌张害羞",
@@ -662,6 +670,7 @@ class EUIEngine:
         self._prev_face_emotion = None
         self._prev_physical_label = None
         self._prev_touch_detected = False  # 2026-07新增，见update()里touch_state的处理
+        self._long_touch_soothing_applied = False
 
         # 2026-07新增："主用户在场但一直不看机器人"计时起点，None表示当前没有在计时
         # (要么没有主用户，要么刚有过眼神接触)，见_update_no_eye_contact_timer()。
@@ -886,7 +895,9 @@ class EUIEngine:
             duration_ms)，不传则等同于没有触摸数据，不产生任何EUI贡献。2026-07新增：
             不区分具体是head/hand/belly哪个部位、也不区分tap/pat/hold哪种模式，
             只要touch_detected刚变成True(边沿触发，见_prev_touch_detected)，
-            就统一触发"touch"这一个刺激类型，见STIMULUS_CEILINGS["touch"]。
+            就统一触发"touch"这一个刺激类型，见STIMULUS_CEILINGS["touch"]。若一次
+            连续触摸严格超过5秒且当前U>=35，还会额外触发一次
+            "touch:long_soothing"；同一次触摸不会重复，松手后重置。
         friendliness_score: B.13(可选)——当前这个人(user_library.py里的
             friendliness_score，1.0~5.0)，用来调制事件层刺激的响应幅度/回落速度，
             见模块顶部"B.13(可选)：好感度对事件层刺激响应的调制"小节和
@@ -919,6 +930,8 @@ class EUIEngine:
         touch_detected = bool(touch_state.get("touch_detected")) if touch_state else False
         if touch_detected and not self._prev_touch_detected:
             self._fire_stimulus("touch", friendliness_score)
+        if not touch_detected:
+            self._long_touch_soothing_applied = False
         self._prev_touch_detected = touch_detected
 
         # keyword是ASR识别出来的关键词，属于"语音相关"信号，用户没面对机器人时不算数
@@ -982,6 +995,22 @@ class EUIEngine:
         is_shaking_intensely = self._check_shaking_ratio(shake_intensity_active, now)
         if is_shaking_intensely:
             self._fire_stimulus("shaking_intense", friendliness_score)
+
+        # 长触摸安抚放在本帧其他刺激之后判断，让“当前U>=35”反映这一帧所有已经生效
+        # 的信息。低U时不会消耗本次机会；如果保持触摸期间U后来升到高位，仍可触发。
+        try:
+            touch_duration_ms = int(touch_state.get("duration_ms", 0)) if touch_state else 0
+        except (TypeError, ValueError):
+            touch_duration_ms = 0
+        current_u = self._combined()[1]
+        if (
+            touch_detected
+            and touch_duration_ms > LONG_TOUCH_SOOTHING_MIN_DURATION_MS
+            and current_u >= LONG_TOUCH_SOOTHING_HIGH_U_THRESHOLD
+            and not self._long_touch_soothing_applied
+        ):
+            self._fire_stimulus("touch:long_soothing", friendliness_score)
+            self._long_touch_soothing_applied = True
 
         E, U, I = self._combined()
 

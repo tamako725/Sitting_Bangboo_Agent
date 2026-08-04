@@ -7,9 +7,11 @@ import time
 
 import numpy as np
 
+from .face_attention import EyeGazeController, FaceAttentionController
 from .motion import (ACTION_PATTERN, RANGE_PATTERN, ActionLibrary, JOINT_NAMES,
                      MotionPlayer, display_frame)
 from .state_io import ChangeAwareWriter, read_json
+from .touch_interaction import TouchInteractionController
 
 
 BODY_LIMITS = {"yaw": (-0.70, 0.70), "roll": (-0.54, 0.54), "pitch": (-0.40, 0.50)}
@@ -24,6 +26,7 @@ EAR_LIMITS = {
     "right_roll": (-20.26, 11.22), "right_pitch": (-44.91, 29.22),
 }
 AUDIO_TIMING_RELATIVE_PATH = Path("网页仿真") / "audio-timing.json"
+AUDIO_RETRIGGER_COOLDOWN_SECONDS = 5.0
 
 
 def load_audio_timing(action_root: str | Path) -> dict[str, dict]:
@@ -79,15 +82,30 @@ def action_frame(sample: dict) -> int:
 
 
 class ActionAudioTrigger:
-    """Issue one speaker command when an action reaches its documented start frame."""
+    """Issue speaker commands while preventing rapid replays of the same audio."""
 
-    def __init__(self, rules: dict[str, dict]):
+    def __init__(
+        self,
+        rules: dict[str, dict],
+        retrigger_cooldown_seconds: float = AUDIO_RETRIGGER_COOLDOWN_SECONDS,
+    ):
         self.rules = rules
+        self.retrigger_cooldown_seconds = max(0.0, float(retrigger_cooldown_seconds))
         self._initialized = False
         self._action_key = None
+        self._handled = False
         self._triggered = False
+        self._suppressed = False
+        self._last_triggered_by_audio: dict[str, float] = {}
 
-    def update(self, sample: dict, audio: Path | None) -> tuple[str | None, dict]:
+    def update(
+        self,
+        sample: dict,
+        audio: Path | None,
+        *,
+        now: float | None = None,
+    ) -> tuple[str | None, dict]:
+        now = time.monotonic() if now is None else float(now)
         code = sample.get("code")
         audio_code = sample.get("audio_code") or code
         action_key = (code, sample.get("variant"), audio_code)
@@ -95,7 +113,9 @@ class ActionAudioTrigger:
         if changed:
             self._initialized = True
             self._action_key = action_key
+            self._handled = False
             self._triggered = False
+            self._suppressed = False
 
         rule = self.rules.get(audio_code, {})
         trigger_action = rule.get("trigger_action", audio_code)
@@ -105,9 +125,17 @@ class ActionAudioTrigger:
         current_frame = action_frame(sample)
         command = None
         if (audio is not None and document_enabled and trigger_action_active
-                and not self._triggered and current_frame >= start_frame):
-            command = f"play {audio}"
-            self._triggered = True
+                and not self._handled and current_frame >= start_frame):
+            self._handled = True
+            audio_key = str(audio.resolve())
+            last_triggered_at = self._last_triggered_by_audio.get(audio_key)
+            if (last_triggered_at is None
+                    or now - last_triggered_at >= self.retrigger_cooldown_seconds):
+                command = f"play {audio}"
+                self._triggered = True
+                self._last_triggered_by_audio[audio_key] = now
+            else:
+                self._suppressed = True
         elif changed:
             command = "stop"
 
@@ -115,6 +143,8 @@ class ActionAudioTrigger:
             status = "silent"
         elif self._triggered:
             status = "triggered"
+        elif self._suppressed:
+            status = "cooldown"
         else:
             status = "waiting"
         return command, {
@@ -174,6 +204,23 @@ def display_snapshot(display: dict | None) -> dict | None:
     return value
 
 
+def gaze_command(gaze: dict | None) -> str:
+    """Encode independent per-eye offsets as face-canvas pixel coordinates."""
+    gaze = gaze or {}
+
+    def fixed(name: str) -> str:
+        value = float(gaze.get(name, 0.0))
+        if not math.isfinite(value):
+            value = 0.0
+        if abs(value) < 0.0005:
+            value = 0.0
+        return f"{value:.3f}"
+
+    return "gaze " + " ".join(
+        fixed(name) for name in ("left_x", "left_y", "right_x", "right_y")
+    )
+
+
 class Ros2Publisher:
     def __init__(self, config: dict):
         import rclpy
@@ -193,6 +240,7 @@ class Ros2Publisher:
                 String, config.get("body_control_topic", "/body_control/test_command"), 10),
             "ears": self.node.create_publisher(String, config["ear_topic"], 10),
             "display": self.node.create_publisher(String, config["display_topic"], 2),
+            "gaze": self.node.create_publisher(String, config["gaze_topic"], 2),
             "speaker": self.node.create_publisher(String, config["speaker_topic"], 2),
         }
 
@@ -214,9 +262,8 @@ class Ros2Publisher:
 
 def output_worker(config: dict, stop_event) -> None:
     output_config = config["output"]
-    # Create ROS publishers before synchronous asset preloading so DDS discovery
-    # progresses while the motion library is being parsed.
-    publisher = Ros2Publisher(output_config) if output_config["enabled"] else None
+    face_tracking_config = config.get("face_tracking", {})
+    touch_interaction_config = config.get("touch_interaction", {})
     library = ActionLibrary(config["paths"]["action_library"])
     audio_trigger = ActionAudioTrigger(load_audio_timing(library.root))
     # Pay parsing cost once before the real-time loop; action switches then only
@@ -242,27 +289,39 @@ def output_worker(config: dict, stop_event) -> None:
         stationary_blend_seconds=float(output_config.get("stationary_blend_seconds", 0.2)),
         idle_loop_seam_seconds=float(output_config.get("idle_loop_seam_seconds", 0.2)),
         environment_motion_variation_enabled=bool(
-            output_config.get("environment_motion_variation_enabled", False)),
+            output_config.get("environment_motion_variation_enabled", False)
+        ),
         environment_yaw_scale_min=float(
-            output_config.get("environment_yaw_scale_min", 0.85)),
+            output_config.get("environment_yaw_scale_min", 0.85)
+        ),
         environment_yaw_scale_max=float(
-            output_config.get("environment_yaw_scale_max", 1.15)),
+            output_config.get("environment_yaw_scale_max", 1.15)
+        ),
         environment_yaw_limit_degrees=float(
-            output_config.get("environment_yaw_limit_degrees", 30.0)),
+            output_config.get("environment_yaw_limit_degrees", 30.0)
+        ),
     )
+    face_attention = FaceAttentionController(face_tracking_config)
+    eye_gaze = EyeGazeController(face_tracking_config)
+    touch_interaction = TouchInteractionController(touch_interaction_config)
+    publisher = Ros2Publisher(output_config) if output_config["enabled"] else None
     runtime = Path(config["paths"]["runtime"])
     decision_path = runtime / "decision_snapshot.json"
+    perception_path = runtime / "perception_snapshot.json"
     writer = ChangeAwareWriter(runtime / "output_snapshot.json", 0.5)
     period = 1.0 / float(output_config["update_fps"])
     ear_period = 1.0 / float(output_config["ear_publish_fps"])
     display_period = 1.0 / float(output_config["display_publish_fps"])
-    next_ear = next_display = 0.0
+    gaze_period = 1.0 / float(output_config.get("gaze_publish_fps", 30.0))
+    next_ear = next_display = next_gaze = 0.0
     filtered_ears = None
     filtered_at = time.monotonic()
     last_action = last_display = None
     next_body_arm_retry = 0.0
     decision = {}
+    perception = {}
     next_decision_read = 0.0
+    next_perception_read = 0.0
     next_snapshot = 0.0
     try:
         while not stop_event.is_set():
@@ -270,6 +329,12 @@ def output_worker(config: dict, stop_event) -> None:
             if started >= next_decision_read:
                 decision = read_json(decision_path, {}) or {}
                 next_decision_read = started + 0.05
+            if started >= next_perception_read:
+                perception = read_json(perception_path, {}) or {}
+                face_attention.update_from_perception(perception, started)
+                next_perception_read = started + float(
+                    face_tracking_config.get("perception_poll_seconds", 0.05)
+                )
             decision_age = started - float(decision.get("monotonic_at", started))
             requested = decision.get("action_code", "M4U0I0E1")
             requested_variant = decision.get("motion_variant")
@@ -278,7 +343,25 @@ def output_worker(config: dict, stop_event) -> None:
                 requested_variant = None
             player.request(requested, started, requested_variant)
             sample = player.sample(started)
-            targets = physical_targets(sample["joints"], float(output_config["ear_transition_seconds"]))
+            attended_joints, face_tracking_state = face_attention.apply(
+                sample["joints"],
+                sample,
+                started,
+                touch_area=str(decision.get("touch_area", "none")),
+            )
+            gaze = eye_gaze.update(face_tracking_state, sample, now=started)
+            gaze_payload = gaze_command(gaze)
+            interaction_joints, touch_interaction_state = touch_interaction.apply(
+                attended_joints,
+                sample,
+                started,
+                touch_area=str(decision.get("touch_area", "none")),
+            )
+            face_attention.commit_output_pose(interaction_joints, started)
+            player.commit_output_pose(interaction_joints)
+            targets = physical_targets(
+                interaction_joints, float(output_config["ear_transition_seconds"])
+            )
             dt = max(0.001, min(started - filtered_at, 0.1)); filtered_at = started
             alpha = 1.0 - math.exp(-dt / max(0.001, float(output_config["ear_filter_seconds"])))
             filtered_ears = dict(targets["ears"]) if filtered_ears is None else {
@@ -294,7 +377,7 @@ def output_worker(config: dict, stop_event) -> None:
             audio_code = sample.get("audio_code") or sample.get("code")
             assets = library.actions.get(audio_code)
             audio = assets.music[0] if assets and assets.music else None
-            audio_command, audio_timing = audio_trigger.update(sample, audio)
+            audio_command, audio_timing = audio_trigger.update(sample, audio, now=started)
 
             if publisher:
                 publisher.send("body", targets["body_payload"])
@@ -312,6 +395,11 @@ def output_worker(config: dict, stop_event) -> None:
                     publisher.send("display", command)
                     last_display = command
                     next_display = started + display_period
+                if started >= next_gaze:
+                    # The gaze stream intentionally includes repeated zeroes so
+                    # a restarted ESP32 cannot retain a stale pupil offset.
+                    publisher.send("gaze", gaze_payload)
+                    next_gaze = started + gaze_period
                 if audio_command:
                     publisher.send("speaker", audio_command)
                 if sample.get("code") != last_action:
@@ -325,7 +413,9 @@ def output_worker(config: dict, stop_event) -> None:
             legacy_expression = (
                 str(display["path"]) if display and display["type"] == "image" else None)
             snapshot = {
-                "schema_version": 1, "hardware_enabled": bool(publisher),
+                "schema_version": 1,
+                "instance_id": config.get("_instance", {}).get("instance_id"),
+                "hardware_enabled": bool(publisher),
                 "requested_action": requested, "active_action": sample.get("code"),
                 "requested_variant": requested_variant, "active_variant": sample.get("variant"),
                 "phase": sample["phase"], "frame": sample["frame"], "fps": sample["fps"],
@@ -344,8 +434,13 @@ def output_worker(config: dict, stop_event) -> None:
                     "terminal_hold_seconds": round(
                         float(sample["terminal_hold_seconds"]), 3),
                 },
+                "face_tracking": face_tracking_state,
+                "gaze": gaze,
+                "touch_interaction": touch_interaction_state,
                 "topics": {"body": output_config["body_topic"], "ears": output_config["ear_topic"],
-                           "display": output_config["display_topic"], "speaker": output_config["speaker_topic"]},
+                           "display": output_config["display_topic"],
+                           "gaze": output_config["gaze_topic"],
+                           "speaker": output_config["speaker_topic"]},
                 "targets": targets, "decision_age_seconds": round(decision_age, 3),
                 "updated_at": time.time(), "monotonic_at": started,
             }
@@ -357,5 +452,6 @@ def output_worker(config: dict, stop_event) -> None:
         if publisher:
             try:
                 publisher.send("speaker", "stop")
+                publisher.send("gaze", gaze_command(None))
             finally:
                 publisher.close()

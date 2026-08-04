@@ -25,7 +25,8 @@ from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS, MotionPlayer,
                                   validate_lottie_animation, validate_lottie_catalog)
 from bangboo_agent.output_service import (ActionAudioTrigger, action_frame,
                                           display_command, display_snapshot,
-                                          load_audio_timing, physical_targets)
+                                          gaze_command, load_audio_timing,
+                                          physical_targets)
 
 
 CONFIG = Path(__file__).parents[1] / "config" / "agent.toml"
@@ -55,10 +56,8 @@ def test_paths_resolve_outside_agent_but_action_library_is_not_copied():
 def test_all_bvh_and_expression_assets_are_valid():
     config = load_config(CONFIG)
     library = ActionLibrary(config["paths"]["action_library"])
-    # One of the 32 logical labels has no assets, so Git does not materialize
-    # its directory in a clean checkout.
-    assert len(library.actions) == 31
-    assert sum(len(item.motions) for item in library.actions.values()) == 61
+    assert len(library.actions) == 32
+    assert sum(len(item.motions) for item in library.actions.values()) == 62
     assert library.catalog_errors == []
     assert library.catalog_source_ids() == (
         "aggrieved", "dizzy", "excited", "happy", "normal", "serious", "sleepy",
@@ -77,7 +76,13 @@ def test_all_bvh_and_expression_assets_are_valid():
             assert np.isfinite(motion["targets"]).all()
             assert np.all(motion["targets"] >= JOINT_LIMITS[:, 0])
             assert np.all(motion["targets"] <= JOINT_LIMITS[:, 1])
-            if assets.code in {"M1U0I0E1", "M1U1I0E0", "M1U1I0E1", "M1U1I1E0"}:
+            if assets.code in {
+                "M1U0I0E1",
+                "M1U1I0E0",
+                "M1U1I0E1",
+                "M1U1I1E0",
+                "M1U1I1E1",
+            }:
                 assert motion["clipped_frames"] == 0
         if assets.emote_mapping:
             assert validate_expression_mapping(assets, library.mapping(assets.emote_mapping)) == []
@@ -97,7 +102,7 @@ def test_decision_audio_ids_match_action_music_assets():
 def test_agent_loads_the_web_reviewers_audio_timing_as_its_single_source():
     action_root = load_config(CONFIG)["paths"]["action_library"]
     rules = load_audio_timing(action_root)
-    assert len(rules) == 25
+    assert len(rules) == 26
     assert rules["M2U0I1E1"] == {
         "enabled": True, "start_frame": 20, "timing_specified": True,
     }
@@ -110,6 +115,10 @@ def test_agent_loads_the_web_reviewers_audio_timing_as_its_single_source():
     }
     assert rules["M4U0I1E0"]["start_frame"] == 287
     assert rules["M2U1I1E0"]["enabled"] is False
+    assert rules["M2U1I0E0"]["enabled"] is False
+    assert rules["M1U1I1E1"] == {
+        "enabled": False, "start_frame": 0, "timing_specified": False,
+    }
     assert "M3U1I1E1" not in rules
 
 
@@ -158,6 +167,40 @@ def test_agent_audio_trigger_keeps_undocumented_audio_immediate_and_disabled_rul
     assert command == "stop"
     assert state["status"] == "silent"
     assert state["document_enabled"] is False
+
+
+def test_agent_audio_trigger_cools_down_each_audio_for_five_seconds_without_delayed_replay():
+    trigger = ActionAudioTrigger({})
+    first_audio = Path("voice-a.mp3")
+    second_audio = Path("voice-b.mp3")
+
+    first = {"code": "M1U0I0E0", "variant": None, "frame": 0, "motion_path": None}
+    command, state = trigger.update(first, first_audio, now=100.0)
+    assert command == f"play {first_audio}"
+    assert state["status"] == "triggered"
+
+    repeated = {**first, "code": "M1U0I0E1"}
+    command, state = trigger.update(repeated, first_audio, now=101.0)
+    assert command is None
+    assert state["status"] == "cooldown"
+    assert state["triggered"] is False
+
+    different = {**first, "code": "M1U0I1E0"}
+    command, state = trigger.update(different, second_audio, now=102.0)
+    assert command == f"play {second_audio}"
+    assert state["status"] == "triggered"
+
+    after_cooldown = {**first, "code": "M1U0I1E1"}
+    command, state = trigger.update(after_cooldown, first_audio, now=105.0)
+    assert command == f"play {first_audio}"
+    assert state["status"] == "triggered"
+
+    # A suppressed trigger is dropped, rather than replayed late when its
+    # cooldown expires while the same action remains active.
+    drop_trigger = ActionAudioTrigger({})
+    assert drop_trigger.update(first, first_audio, now=200.0)[0] == f"play {first_audio}"
+    assert drop_trigger.update(repeated, first_audio, now=201.0)[0] is None
+    assert drop_trigger.update(repeated, first_audio, now=206.0)[0] is None
 
 
 def test_bvh_ear_roll_is_reversed_from_bone_local_x(tmp_path):
@@ -290,6 +333,69 @@ def test_shared_lottie_catalog_maps_single_alias_and_source_time():
     assert library._mapping_cache == {}
 
 
+def test_new_m1_motion_assets_are_scanned_in_playback_order():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    expected = {
+        "M1U0I0E1": (("once",), (251,), ("主动发现感",)),
+        "M1U1I0E0": (("once",), (251,), ("谨慎环境确认",)),
+        "M1U1I0E1": (
+            ("entry", "loop", "exit"), (63, 33, 26),
+            ("渐入0~62", "循环62~94", "渐出94~119"),
+        ),
+        "M1U1I1E0": (("once",), (251,), ("害羞偷看",)),
+        "M1U1I1E1": (("once",), (401,), ("害羞主动发起",)),
+    }
+
+    for code, (phases, frame_counts, name_parts) in expected.items():
+        assets = library.actions[code]
+        assert assets.phases == phases
+        assert assets.emote_catalog is True
+        assert all(part in path.name for part, path in zip(name_parts, assets.motions))
+        motions = tuple(library.motion(path) for path in assets.motions)
+        assert tuple(len(motion["targets"]) for motion in motions) == frame_counts
+        assert all(motion["clipped_frames"] == 0 for motion in motions)
+        if code in {"M1U0I0E1", "M1U1I0E0", "M1U1I1E0"}:
+            assert round(motions[0]["duration"], 2) == 10.46
+        if code == "M1U1I1E1":
+            assert math.isclose(
+                motions[0]["duration"], 16.708467,
+                rel_tol=0.0, abs_tol=1e-12,
+            )
+
+
+def test_new_m1_motion_assets_resolve_their_shared_lottie_profiles():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    samples = (
+        ("M1U0I0E1", 0, "once", 24, "single", "normal", "cycle", "source_time", 25),
+        ("M1U1I0E0", 0, "once", 11, "single", "serious", "enter", "fit", 18),
+        ("M1U1I0E1", 0, "entry", 0, "entry", "excited", "enter", "fit", 17),
+        ("M1U1I0E1", 1, "loop", 0, "loop", "serious", "active", "source_time", 28),
+        ("M1U1I0E1", 2, "exit", 0, "exit", "serious", "exit", "fit", 62),
+        ("M1U1I1E0", 0, "once", 24, "single", "normal", "cycle", "source_time", 25),
+        ("M1U1I1E1", 0, "once", 24, "single", "normal", "cycle", "source_time", 25),
+    )
+
+    for code, motion_index, phase, frame, resolved_phase, source, clip, playback, \
+            lottie_frame in samples:
+        assets = library.actions[code]
+        motion_path = assets.motions[motion_index]
+        motion = library.motion(motion_path)
+        display = display_frame(library, {
+            "code": code,
+            "phase": phase,
+            "frame": frame,
+            "frame_count": len(motion["targets"]),
+            "fps": motion["fps"],
+            "motion_path": str(motion_path),
+        })
+        assert display is not None
+        assert display["phase"] == resolved_phase
+        assert display["source"] == source
+        assert display["clip"] == clip
+        assert display["playback"] == playback
+        assert display["frame"] == lottie_frame
+
+
 def test_direct_lottie_uses_global_bvh_frames_across_motion_clips():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
     assets = library.actions["M2U1I1E0"]
@@ -336,28 +442,53 @@ def test_direct_lottie_clamps_exclusive_out_point_to_the_final_frame():
     assert last["end_behavior"] == "hold_last"
 
 
-def test_new_m1_motion_assets_are_scanned_in_playback_order():
+def test_sleep_loop_holds_last_complete_sleep_eye_frame_until_exit():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
-    expected = {
-        "M1U0I0E1": (("once",), (251,), ("主动发现感",)),
-        "M1U1I0E0": (("once",), (251,), ("谨慎环境确认",)),
-        "M1U1I0E1": (
-            ("entry", "loop", "exit"), (63, 33, 26),
-            ("渐入0~62", "循环62~94", "渐出94~119"),
-        ),
-        "M1U1I1E0": (("once",), (251,), ("害羞偷看",)),
-    }
+    assets = library.actions["M4U0I0E0"]
+    loop_path = next(
+        path for path, phase in zip(assets.motions, assets.phases)
+        if phase == "loop"
+    )
+    loop_motion = library.motion(loop_path)
+    penultimate_loop = display_frame(library, {
+        "code": assets.code,
+        "phase": "loop",
+        "frame": len(loop_motion["targets"]) - 2,
+        "frame_count": len(loop_motion["targets"]),
+        "fps": loop_motion["fps"],
+        "motion_path": str(loop_path),
+    })
+    last_loop = display_frame(library, {
+        "code": assets.code,
+        "phase": "loop",
+        "frame": len(loop_motion["targets"]) - 1,
+        "frame_count": len(loop_motion["targets"]),
+        "fps": loop_motion["fps"],
+        "motion_path": str(loop_path),
+    })
 
-    for code, (phases, frame_counts, name_parts) in expected.items():
-        assets = library.actions[code]
-        assert assets.phases == phases
-        assert assets.emote_catalog is True
-        assert all(part in path.name for part, path in zip(name_parts, assets.motions))
-        motions = tuple(library.motion(path) for path in assets.motions)
-        assert tuple(len(motion["targets"]) for motion in motions) == frame_counts
-        assert all(motion["clipped_frames"] == 0 for motion in motions)
-        if code in {"M1U0I0E1", "M1U1I0E0", "M1U1I1E0"}:
-            assert round(motions[0]["duration"], 2) == 10.46
+    exit_path = next(
+        path for path, phase in zip(assets.motions, assets.phases)
+        if phase == "exit"
+    )
+    exit_motion = library.motion(exit_path)
+    first_exit = display_frame(library, {
+        "code": assets.code,
+        "phase": "exit",
+        "frame": 0,
+        "frame_count": len(exit_motion["targets"]),
+        "fps": exit_motion["fps"],
+        "motion_path": str(exit_path),
+    })
+
+    assert penultimate_loop["action_frame"] == 207
+    assert penultimate_loop["frame"] == 206
+    assert penultimate_loop["loop_boundary_hold"] is True
+    assert last_loop["action_frame"] == 208
+    assert last_loop["frame"] == 206
+    assert last_loop["loop_boundary_hold"] is True
+    assert first_exit["action_frame"] == first_exit["frame"] == 208
+    assert first_exit["loop_boundary_hold"] is False
 
 
 def test_direct_lottie_loop_clip_keeps_its_global_frame_offset():
@@ -376,23 +507,183 @@ def test_direct_lottie_loop_clip_keeps_its_global_frame_offset():
     assert later["frame"] == 117
 
 
-def test_catalog_clip_phase_uses_the_active_bvh_path():
+def _lottie_keyframe_sample(value, frame: int):
+    if isinstance(value, (int, float)):
+        return value
+    keyframe = next((
+        item for item in reversed(value)
+        if float(item.get("t", 0)) <= frame
+    ), value[0])
+    sample = keyframe.get("s", [0])
+    return sample
+
+
+def _lottie_layer_opacity(animation: dict, layer_name: str, frame: int) -> int:
+    layer = next(item for item in animation["layers"] if item.get("nm") == layer_name)
+    sample = _lottie_keyframe_sample(layer["ks"]["o"]["k"], frame)
+    return int(sample[0] if isinstance(sample, list) else sample)
+
+
+def test_m2_guarded_loop_keeps_serious_eyes_without_expression_blending():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
-    assets = library.actions["M3U0I1E0"]
-    motion = library.motion(assets.motions[1])
+    animation = json.loads(
+        library.actions["M2U1I1E0"].emote_lottie.read_text(encoding="utf-8")
+    )
 
-    display = display_frame(library, {
-        "code": assets.code,
-        "phase": "loop",
-        "frame": 50,
-        "frame_count": len(motion["targets"]),
-        "fps": motion["fps"],
-        "motion_path": str(assets.motions[1]),
-    })
+    blink_frames = []
+    for frame in range(113, 174):
+        serious = _lottie_layer_opacity(animation, "认真左眼", frame)
+        closed = _lottie_layer_opacity(animation, "闭眼左眼", frame)
+        normal = _lottie_layer_opacity(animation, "常态左眼", frame)
+        assert serious in {0, 100}
+        assert closed in {0, 100}
+        assert serious + closed == 100
+        assert normal == 0
+        if closed > 0:
+            blink_frames.append(frame)
 
-    assert display["phase"] == "part_250_326"
-    assert display["clip"] == "exit"
-    assert display["frame"] == 175
+    assert blink_frames == [144, 145, 146]
+    assert [
+        _lottie_layer_opacity(animation, name, 113)
+        for name in ("认真左眼", "闭眼左眼", "常态左眼")
+    ] == [
+        _lottie_layer_opacity(animation, name, 173)
+        for name in ("认真左眼", "闭眼左眼", "常态左眼")
+    ] == [100, 0, 0]
+    for side in ("左眼", "右眼"):
+        serious_layer = next(
+            item for item in animation["layers"] if item.get("nm") == f"认真{side}"
+        )
+        assert (
+            _lottie_keyframe_sample(serious_layer["ks"]["p"]["k"], 113)
+            == _lottie_keyframe_sample(serious_layer["ks"]["p"]["k"], 173)
+        )
+        for family in ("认真", "闭眼", "常态"):
+            layer = next(
+                item for item in animation["layers"]
+                if item.get("nm") == f"{family}{side}"
+            )
+            assert all(
+                keyframe.get("h") == 1
+                for keyframe in layer["ks"]["o"]["k"]
+                if 113 <= keyframe.get("t", -1) <= 173
+            )
+
+
+def test_other_direct_lottie_loops_have_no_blank_or_eye_family_seam():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    cases = (
+        ("M3U1I1E0", 108, 168, "开心左眼", None, "常态左眼"),
+        ("M4U0I0E1", 5, 117, "常态左眼", "闭眼左眼", None),
+    )
+
+    for code, start, end, main_name, blink_name, hidden_name in cases:
+        animation = json.loads(
+            library.actions[code].emote_lottie.read_text(encoding="utf-8")
+        )
+        for frame in range(start, end + 1):
+            main = _lottie_layer_opacity(animation, main_name, frame)
+            blink = (
+                _lottie_layer_opacity(animation, blink_name, frame)
+                if blink_name else 0
+            )
+            hidden = (
+                _lottie_layer_opacity(animation, hidden_name, frame)
+                if hidden_name else 0
+            )
+            assert main in {0, 100}
+            assert blink in {0, 100}
+            assert main + blink == 100
+            assert hidden == 0
+        assert _lottie_layer_opacity(animation, main_name, start) == 100
+        assert _lottie_layer_opacity(animation, main_name, end) == 100
+        for layer_name in filter(None, (main_name, blink_name, hidden_name)):
+            layer = next(
+                item for item in animation["layers"] if item.get("nm") == layer_name
+            )
+            assert all(
+                keyframe.get("h") == 1
+                for keyframe in layer["ks"]["o"]["k"]
+                if start <= keyframe.get("t", -1) <= end
+            )
+
+
+def _loop_wrap_samples(library: ActionLibrary, code: str):
+    assets = library.actions[code]
+    loop_index = assets.phases.index("loop")
+    loop_path = assets.motions[loop_index]
+    loop_motion = library.motion(loop_path)
+    loop_started_at = sum(
+        library.motion(path)["duration"]
+        for path in assets.motions[:loop_index]
+    )
+    player = MotionPlayer(library, blend_seconds=0.0)
+    player.request(code, 0.0)
+    before = player.sample(
+        loop_started_at
+        + (len(loop_motion["targets"]) - 0.5) / loop_motion["fps"]
+    )
+    after = player.sample(
+        loop_started_at
+        + (len(loop_motion["targets"]) + 0.5) / loop_motion["fps"]
+    )
+    return before, display_frame(library, before), after, display_frame(library, after)
+
+
+def test_loop_wrap_keeps_the_active_expression_and_its_continuous_clock():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    before, before_face, after, after_face = _loop_wrap_samples(
+        library, "M3U0I1E0"
+    )
+
+    assert (before["phase"], before["frame"]) == ("loop", 76)
+    assert (after["phase"], after["frame"]) == ("loop", 0)
+    assert before_face["source"] == after_face["source"] == "sleepy"
+    assert before_face["clip"] == after_face["clip"] == "active"
+    assert before["phase_frame"] == 76
+    assert after["phase_frame"] == 77
+    assert after_face["frame"] != library.catalog_source("sleepy")["clips"]["active"][0]
+
+
+def test_all_shared_loop_profiles_are_single_source_and_continue_across_wrap():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    loop_codes = (
+        "M1U1I0E1", "M2U0I1E1", "M2U1I0E1", "M3U0I1E0",
+        "M3U0I1E1", "M3U1I0E0", "M4U0I1E1", "M4U1I0E0",
+        "M4U1I1E1",
+    )
+
+    for code in loop_codes:
+        assets = library.actions[code]
+        loop_index = assets.phases.index("loop")
+        loop_path = assets.motions[loop_index]
+        loop_motion = library.motion(loop_path)
+        action = library.catalog_action(code)
+        mapped_phase = action.get("clip_phases", {}).get(loop_path.name, "loop")
+        rules = action["phases"][mapped_phase]
+        assert len(rules) == 1
+        assert rules[0]["local_bvh_frames"] == [0, None]
+        assert rules[0]["playback"] == "source_time"
+        assert rules[0]["clip"] not in {"enter", "exit", "end"}
+
+        before, before_face, after, after_face = _loop_wrap_samples(library, code)
+        final_local_frame = len(loop_motion["targets"]) - 1
+        assert before["frame"] == before["phase_frame"] == final_local_frame
+        assert after["frame"] == 0
+        assert after["phase_frame"] == len(loop_motion["targets"])
+        assert before_face["path"] == after_face["path"]
+        assert before_face["source"] == after_face["source"] == rules[0]["source"]
+        assert before_face["clip"] == after_face["clip"] == rules[0]["clip"]
+
+        source = library.catalog_source(after_face["source"])
+        source_start, source_end = source["clips"][after_face["clip"]]
+        expected_frame = source_start + math.floor(
+            after["phase_frame"] * source["source_fps"] / loop_motion["fps"]
+        ) % (source_end - source_start + 1)
+        assert after_face["frame"] == expected_frame
+
+    _, _, _, m1_after_face = _loop_wrap_samples(library, "M1U1I0E1")
+    assert m1_after_face["frame"] == 62
 
 
 def test_lottie_timeline_is_frame_locked_to_the_active_bvh_span():
@@ -467,6 +758,45 @@ def test_display_commands_keep_png_compatibility_and_seek_lottie_by_frame():
     assert "started >= next_body_arm_retry" in source
 
 
+def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
+    assert gaze_command({
+        "left_x": -12.5,
+        "left_y": 3,
+        "right_x": -11.25,
+        "right_y": -0.0,
+    }) == "gaze -12.500 3.000 -11.250 0.000"
+    assert gaze_command(None) == "gaze 0.000 0.000 0.000 0.000"
+
+    config = load_config(CONFIG)
+    assert config["output"]["gaze_topic"] == "/esp32/gaze_command"
+    assert config["output"]["gaze_publish_fps"] == 30.0
+    assert config["face_tracking"]["gaze_max_x_pixels"] == 48.0
+    assert config["face_tracking"]["gaze_max_y_pixels"] == 22.0
+    assert config["face_tracking"]["gaze_face_full_weight"] == 0.4
+    assert config["face_tracking"]["gaze_smoothing_seconds"] == 0.18
+    assert config["face_tracking"]["gaze_environment_x_gain"] == 1.4
+    assert config["face_tracking"]["gaze_environment_y_gain"] == 0.7
+    assert config["face_tracking"]["gaze_environment_max_x_pixels"] == 18.0
+    assert config["face_tracking"]["gaze_environment_max_y_pixels"] == 10.0
+    assert config["face_tracking"]["angle_smoothing_seconds"] == 0.45
+    assert config["face_tracking"]["angle_deadband_degrees"] == 0.8
+    assert config["face_tracking"]["max_yaw_speed_degrees_per_second"] == 45.0
+    assert config["face_tracking"]["max_pitch_speed_degrees_per_second"] == 30.0
+
+
+def test_gaze_ros_stream_republishes_current_and_zero_offsets():
+    import bangboo_agent.output_service as output_service
+
+    publisher_source = inspect.getsource(output_service.Ros2Publisher)
+    worker_source = inspect.getsource(output_service.output_worker)
+    assert '"gaze": self.node.create_publisher(String, config["gaze_topic"], 2)' \
+        in publisher_source
+    assert 'if started >= next_gaze:' in worker_source
+    assert 'eye_gaze.update(face_tracking_state, sample, now=started)' in worker_source
+    assert 'publisher.send("gaze", gaze_payload)' in worker_source
+    assert 'publisher.send("gaze", gaze_command(None))' in worker_source
+
+
 def test_lottie_validator_rejects_timing_and_shape_errors():
     valid = {"fr": 25, "ip": 0, "op": 141, "w": 2200, "h": 900, "layers": [{}]}
     assert validate_lottie_animation(valid) == []
@@ -510,11 +840,11 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert timing["sync_mode"] == "bvh_frame"
     assert timing["frame_count"] == 141
     assert timing["end_behavior"] == "hold_last"
-    assert checks["action_count"] == 31
-    assert checks["bvh_count"] == 61
-    assert checks["emote_count"] == 31
+    assert checks["action_count"] == 32
+    assert checks["bvh_count"] == 62
+    assert checks["emote_count"] == 32
     assert checks["music_count"] == 27
-    assert checks["lottie_catalog"]["action_count"] == 21
+    assert checks["lottie_catalog"]["action_count"] == 22
     assert checks["lottie_catalog"]["source_count"] == 7
     assert checks["lottie_timing"]["M3U1I1E0"]["frame_count"] == 193
     assert checks["lottie_timing"]["M3U1I1E1"]["frame_count"] == 271

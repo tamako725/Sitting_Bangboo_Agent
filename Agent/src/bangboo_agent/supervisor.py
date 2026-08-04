@@ -89,7 +89,7 @@ class Supervisor:
         spec.process.start()
         print(f"[supervisor] started {spec.name} pid={spec.process.pid}", flush=True)
 
-    def run(self, duration: float | None = None) -> int:
+    def run(self, duration: float | None = None, instance_heartbeat=None) -> int:
         shutdown_requested = False
 
         def request_stop(*_args) -> None:
@@ -101,14 +101,18 @@ class Supervisor:
 
         signal.signal(signal.SIGINT, request_stop)
         signal.signal(signal.SIGTERM, request_stop)
-        for spec in self.specs:
-            self._start(spec)
-        began = time.monotonic()
         minimum = float(self.config["supervisor"]["restart_min_seconds"])
         maximum = float(self.config["supervisor"]["restart_max_seconds"])
         try:
+            for spec in self.specs:
+                self._start(spec)
+            began = time.monotonic()
+            if instance_heartbeat is not None:
+                instance_heartbeat("running", force=True)
             while not shutdown_requested and not self.stop_event.wait(0.2):
                 now = time.monotonic()
+                if instance_heartbeat is not None:
+                    instance_heartbeat("running")
                 if duration is not None and now - began >= duration:
                     shutdown_requested = True
                     break
@@ -129,6 +133,8 @@ class Supervisor:
             # condition and process joins are active.
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if instance_heartbeat is not None:
+                instance_heartbeat("stopping", force=True)
             self.stop_event.set()
             timeout = float(self.config["supervisor"]["shutdown_timeout_seconds"])
             deadline = time.monotonic() + timeout

@@ -16,6 +16,12 @@ SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 LOTTIE_CATALOG_NAME = "lottie-expression-mapping.json"
 SLEEP_MOTION_CODE = "M4U0I0E0"
 HALF_AWAKE_MOTION_CODE = "M4U0I1E0"
+# The inclusive sleep-loop BVH contains action frames 207 and 208, which are
+# already the authored eye transition into the exit clip. Keep the expression
+# on the final complete sleep-eye frame until the exit phase actually starts.
+DIRECT_LOTTIE_PHASE_END_FRAMES = {
+    (SLEEP_MOTION_CODE, "loop"): 206,
+}
 JOINT_NAMES = (
     "pitch_link", "roll_link", "yaw_link", "leftear_pitch_link",
     "leftear_roll_link", "rightear_pitch_link", "rightear_roll_link",
@@ -28,10 +34,15 @@ JOINT_LIMITS = np.array([
 ], dtype=np.float64)
 YAW_INDEX = JOINT_NAMES.index("yaw_link")
 ENVIRONMENT_YAW_NEUTRAL_RADIANS = math.radians(0.25)
-ENVIRONMENT_MOTION_VARIATION_CODES = frozenset({
-    "M1U0I0E0", "M1U0I0E1", "M1U1I0E0", "M1U1I0E1",
-    "M2U1I0E0", "M2U1I0E1",
-})
+ENVIRONMENT_MOTION_VARIATION_CODES = frozenset(
+    {
+        "M1U0I0E0",
+        "M1U0I0E1",
+        "M1U1I0E0",
+        "M1U1I0E1",
+        "M2U1I0E1",
+    }
+)
 
 
 def _range_start(path: Path) -> int:
@@ -603,25 +614,29 @@ class MotionPlayer:
             stationary_speed_threshold_degrees, stationary_exit_speed_threshold_degrees,
             stationary_min_seconds, stationary_blend_seconds, idle_loop_seam_seconds)
         self.environment_motion_variation_enabled = bool(
-            environment_motion_variation_enabled)
+            environment_motion_variation_enabled
+        )
         scale_min = float(environment_yaw_scale_min)
         scale_max = float(environment_yaw_scale_max)
         if not math.isfinite(scale_min) or not math.isfinite(scale_max):
             raise ValueError("environment yaw scale bounds must be finite")
         self.environment_yaw_scale_min = max(0.0, min(scale_min, scale_max))
         self.environment_yaw_scale_max = max(
-            self.environment_yaw_scale_min, max(scale_min, scale_max))
+            self.environment_yaw_scale_min, max(scale_min, scale_max)
+        )
         yaw_limit = abs(float(environment_yaw_limit_degrees))
         if not math.isfinite(yaw_limit):
             raise ValueError("environment yaw limit must be finite")
         joint_yaw_limit = math.degrees(
-            min(abs(JOINT_LIMITS[YAW_INDEX, 0]), abs(JOINT_LIMITS[YAW_INDEX, 1])))
+            min(abs(JOINT_LIMITS[YAW_INDEX, 0]), abs(JOINT_LIMITS[YAW_INDEX, 1]))
+        )
         self.environment_yaw_limit_degrees = min(yaw_limit, joint_yaw_limit)
         self._rng = np.random.default_rng(random_seed)
         self._environment_instance_id = 0
         self._last_environment_direction: dict[str, int] = {}
         self._environment_motion = EnvironmentMotionVariation(
-            yaw_limit_degrees=self.environment_yaw_limit_degrees)
+            yaw_limit_degrees=self.environment_yaw_limit_degrees
+        )
         self.code: str | None = None
         self.variant: str | None = None
         self.audio_override_code: str | None = None
@@ -641,35 +656,41 @@ class MotionPlayer:
         if not active:
             self._environment_motion = EnvironmentMotionVariation(
                 instance_id=self._environment_instance_id,
-                yaw_limit_degrees=self.environment_yaw_limit_degrees)
+                yaw_limit_degrees=self.environment_yaw_limit_degrees,
+            )
             return
         previous = self._last_environment_direction.get(code)
-        direction = (
-            (-1 if self._rng.random() < 0.5 else 1)
-            if previous is None else -previous
-        )
+        if previous is None:
+            direction = -1 if self._rng.random() < 0.5 else 1
+        else:
+            direction = -previous
         self._last_environment_direction[code] = direction
-        yaw_scale = float(self._rng.uniform(
-            self.environment_yaw_scale_min, self.environment_yaw_scale_max))
+        yaw_scale = float(
+            self._rng.uniform(
+                self.environment_yaw_scale_min,
+                self.environment_yaw_scale_max,
+            )
+        )
         self._environment_motion = EnvironmentMotionVariation(
             active=True,
             instance_id=self._environment_instance_id,
             direction_multiplier=direction,
             yaw_scale=yaw_scale,
-            yaw_limit_degrees=self.environment_yaw_limit_degrees)
+            yaw_limit_degrees=self.environment_yaw_limit_degrees,
+        )
 
     def _apply_environment_motion_variation(self, pose: np.ndarray) -> np.ndarray:
         if not self._environment_motion.active:
             return np.asarray(pose, dtype=np.float64)
         result = np.asarray(pose, dtype=np.float64).copy()
         yaw_delta = result[YAW_INDEX] - ENVIRONMENT_YAW_NEUTRAL_RADIANS
-        result[YAW_INDEX] = float(np.clip(
-            ENVIRONMENT_YAW_NEUTRAL_RADIANS
-            + self._environment_motion.direction_multiplier
-            * self._environment_motion.yaw_scale * yaw_delta,
-            -math.radians(self.environment_yaw_limit_degrees),
-            math.radians(self.environment_yaw_limit_degrees),
-        ))
+        varied_yaw = ENVIRONMENT_YAW_NEUTRAL_RADIANS + (
+            self._environment_motion.direction_multiplier
+            * self._environment_motion.yaw_scale
+            * yaw_delta
+        )
+        yaw_limit = math.radians(self.environment_yaw_limit_degrees)
+        result[YAW_INDEX] = float(np.clip(varied_yaw, -yaw_limit, yaw_limit))
         return result
 
     def _activate(self, code: str, now: float, variant: str | None = None) -> None:
@@ -770,6 +791,8 @@ class MotionPlayer:
     def sample(self, now: float) -> dict:
         terminal_hold_seconds = 0.0
         frame_count = 0
+        motion_blend_weight = 1.0
+        phase_frame = 0
         if self.code in {None, "SAFETY_OVERRIDE", "COMMAND_STOP"}:
             pose, phase, frame, fps, path = np.zeros(7), "safe", 0, 100.0, None
             frame_position = 0.0
@@ -790,6 +813,7 @@ class MotionPlayer:
                     terminal_hold_seconds = max(
                         0.0, elapsed - (len(motion["targets"]) - 1) / motion["fps"])
                     frame = int(frame_position)
+                    phase_frame = frame
                     pose = motion["targets"][frame]
                     phase, fps = selected_variant, motion["fps"]
                 else:
@@ -800,6 +824,7 @@ class MotionPlayer:
                         elapsed = max(0.0, now - self.started_at)
                         frame_position = elapsed * motion["fps"]
                         frame = int(frame_position)
+                        phase_frame = frame
                         if frame < len(motion["targets"]):
                             break
                         phase_now = assets.phases[self.segment_index]
@@ -808,9 +833,9 @@ class MotionPlayer:
                             self.started_at += motion["duration"]
                             continue
                         if phase_now == "loop":
+                            phase_frame = frame
                             frame_position %= len(motion["targets"])
                             frame = int(frame_position)
-                            self.started_at = now - frame_position / motion["fps"]
                             break
                         if phase_now == "exit" and self.pending:
                             target, target_variant = self.pending
@@ -830,13 +855,28 @@ class MotionPlayer:
             ratio = np.clip((now - self.blend_at) / self.blend_seconds, 0.0, 1.0)
             smooth = ratio * ratio * (3.0 - 2.0 * ratio)
             pose = self.blend_from + smooth * (pose - self.blend_from)
+            motion_blend_weight = float(smooth)
         self.last_pose = np.asarray(pose, dtype=np.float64)
         return {"code": self.code, "variant": self.variant,
                 "audio_code": self.audio_override_code or self.code, "phase": phase,
                 "frame": int(frame), "frame_count": int(frame_count), "fps": float(fps),
+                "phase_frame": int(phase_frame),
                 "motion_path": str(path) if path else None, "joints": self.last_pose.copy(),
+                "motion_blend_weight": motion_blend_weight,
                 "environment_motion": self._environment_motion.as_dict(),
                 **overlay}
+
+    def commit_output_pose(self, pose: np.ndarray) -> None:
+        """Remember the actual displayed pose after caller-side overlays.
+
+        Action activation uses ``last_pose`` as its blend origin. Committing
+        spatial attention here keeps the next action continuous with what the
+        robot was physically displaying, rather than with the unmodified BVH.
+        """
+        value = np.asarray(pose, dtype=np.float64)
+        if value.shape != (len(JOINT_NAMES),) or not np.isfinite(value).all():
+            raise ValueError("output pose must contain seven finite joint values")
+        self.last_pose = np.clip(value, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1])
 
 
 def _png_expression_frame(library: ActionLibrary, sample: dict) -> Path | None:
@@ -926,6 +966,7 @@ def _catalog_lottie_frame(
     local_range: list,
     source_range: list,
     playback: str,
+    source_time_frame: int | None = None,
 ) -> int:
     """Map one local BVH frame to an absolute Lottie frame deterministically."""
     local_start, local_end = int(local_range[0]), local_range[1]
@@ -940,8 +981,13 @@ def _catalog_lottie_frame(
         if motion_fps <= 0 or source_fps <= 0:
             source_offset = 0
         else:
+            source_time_offset = max(
+                0,
+                int(source_time_frame) - local_start
+                if source_time_frame is not None else offset,
+            )
             source_offset = math.floor(
-                offset * source_fps / motion_fps
+                source_time_offset * source_fps / motion_fps
             ) % source_count
     elif playback == "fit":
         effective_end = (
@@ -979,6 +1025,10 @@ def _catalog_display_frame(
     motion_frame_count = _sample_frame_count(library, assets, sample)
     motion_fps = float(sample.get("fps", 0.0))
     playback = str(rule["playback"])
+    phase_frame = max(0, int(sample.get("phase_frame", motion_frame)))
+    source_time_frame = (
+        phase_frame if str(sample.get("phase") or "") == "loop" else motion_frame
+    )
     lottie_frame = _catalog_lottie_frame(
         motion_frame=motion_frame,
         motion_frame_count=motion_frame_count,
@@ -987,6 +1037,7 @@ def _catalog_display_frame(
         local_range=rule["local_bvh_frames"],
         source_range=source_range,
         playback=playback,
+        source_time_frame=source_time_frame,
     )
     return {
         "type": "lottie",
@@ -1008,6 +1059,7 @@ def _catalog_display_frame(
         "sync_mode": "bvh_frame",
         "end_behavior": playback,
         "motion_frame": motion_frame,
+        "phase_frame": phase_frame,
         "motion_frame_count": motion_frame_count,
         "width": source["width"],
         "height": source["height"],
@@ -1034,7 +1086,14 @@ def _direct_lottie_display_frame(
         if known_path is not None:
             motion_start_frame = _range_start(known_path)
     action_frame = motion_start_frame + motion_frame
-    local_frame = min(action_frame, animation["frame_count"] - 1)
+    phase_end_frame = DIRECT_LOTTIE_PHASE_END_FRAMES.get(
+        (assets.code, str(sample.get("phase") or ""))
+    )
+    display_action_frame = (
+        min(action_frame, phase_end_frame)
+        if phase_end_frame is not None else action_frame
+    )
+    local_frame = min(display_action_frame, animation["frame_count"] - 1)
     lottie_frame = animation["in_frame"] + local_frame
     motion_fps = float(sample.get("fps", 0.0))
     return {
@@ -1055,6 +1114,7 @@ def _direct_lottie_display_frame(
         "motion_frame": motion_frame,
         "motion_start_frame": motion_start_frame,
         "action_frame": action_frame,
+        "loop_boundary_hold": display_action_frame != action_frame,
         "width": animation["width"],
         "height": animation["height"],
     }
@@ -1341,6 +1401,30 @@ def validate_lottie_catalog(library: ActionLibrary) -> list[str]:
                         )
             if rules and rules[-1].get("local_bvh_frames", [None, False])[1] is not None:
                 errors.append(f"{phase_label} must end with an open range")
+            is_repeating_loop = code != "M3U0I0E0" and any(
+                path in motion_paths
+                for path, motion_phase in zip(assets.motions, assets.phases)
+                if motion_phase == "loop"
+            )
+            if is_repeating_loop:
+                if len(rules) != 1 or not isinstance(rules[0], dict):
+                    errors.append(
+                        f"{phase_label} must use one stable rule for a repeating loop"
+                    )
+                else:
+                    loop_rule = rules[0]
+                    if loop_rule.get("local_bvh_frames") != [0, None]:
+                        errors.append(
+                            f"{phase_label} repeating loop must cover [0, null]"
+                        )
+                    if loop_rule.get("playback") != "source_time":
+                        errors.append(
+                            f"{phase_label} repeating loop must use source_time"
+                        )
+                    if loop_rule.get("clip") in {"enter", "exit", "end"}:
+                        errors.append(
+                            f"{phase_label} repeating loop must not play a boundary clip"
+                        )
     return errors
 
 

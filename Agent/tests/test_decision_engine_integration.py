@@ -5,7 +5,10 @@ from queue import Queue
 import threading
 import time
 
+import pytest
+
 from bangboo_agent.decision import RuleEngine
+from bangboo_agent.decision_engine import EUIEngine
 from bangboo_agent.decision_service import decision_worker
 
 
@@ -49,6 +52,62 @@ def test_updated_engine_fields_keep_audio_id_compatibility():
     assert isinstance(decision["eui_reasons"], list)
     assert set(decision["eui_reasons_by_dimension"]) == {"E", "U", "I"}
     assert "touch" in decision["fired_stimuli"]
+
+
+def test_long_touch_significantly_reduces_high_u_once_after_five_seconds():
+    engine = EUIEngine()
+    teasing = {"semantic_intent": "teasing"}
+
+    high = engine.update({}, teasing, {}, now=0.0, touch_state={})
+    assert high["U"] >= 35.0
+
+    at_boundary = engine.update(
+        {},
+        teasing,
+        {},
+        now=5.0,
+        touch_state={"touch_detected": True, "duration_ms": 5000},
+    )
+    assert at_boundary["U"] >= 35.0
+    assert "touch:long_soothing" not in at_boundary["fired_stimuli"]
+
+    soothed = engine.update(
+        {},
+        teasing,
+        {},
+        now=5.001,
+        touch_state={"touch_detected": True, "duration_ms": 5001},
+    )
+    assert "touch:long_soothing" in soothed["fired_stimuli"]
+    assert at_boundary["U"] - soothed["U"] == pytest.approx(18.0, abs=0.2)
+
+    held = engine.update(
+        {},
+        teasing,
+        {},
+        now=10.0,
+        touch_state={"touch_detected": True, "duration_ms": 10000},
+    )
+    assert "touch:long_soothing" not in held["fired_stimuli"]
+
+
+def test_long_touch_waits_for_high_u_and_can_fire_later_during_the_same_touch():
+    engine = EUIEngine()
+    long_touch = {"touch_detected": True, "duration_ms": 5001}
+
+    low = engine.update({}, {}, {}, now=0.0, touch_state=long_touch)
+    assert low["U"] < 35.0
+    assert "touch:long_soothing" not in low["fired_stimuli"]
+
+    raised_while_held = engine.update(
+        {},
+        {"semantic_intent": "teasing"},
+        {},
+        now=1.0,
+        touch_state={**long_touch, "duration_ms": 6001},
+    )
+    assert "intent:teasing" in raised_while_held["fired_stimuli"]
+    assert "touch:long_soothing" in raised_while_held["fired_stimuli"]
 
 
 def test_legacy_wave_gesture_reaches_updated_hand_gesture_path():

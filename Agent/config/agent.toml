@@ -75,7 +75,10 @@ match_threshold = 0.593
 embeddings_per_user = 5
 enrollment_min_primary_seconds = 30.0
 min_face_area_ratio = 0.02
-recognition_interval_seconds = 1.0
+# SFace runs on first appearance, primary-user switch, or face reappearance
+# after this continuous face-box loss. Failed extraction retries stay throttled.
+recognition_face_loss_seconds = 0.5
+recognition_retry_seconds = 1.0
 max_interaction_gap_seconds = 2.0
 result_ttl_seconds = 2.0
 recognition_model = "SFace"
@@ -103,6 +106,45 @@ candidate_hold_seconds = 0.6
 weak_interaction_hold_seconds = 0.5
 state_time_constant_seconds = 0.8
 
+[face_tracking]
+enabled = true
+# Camera-ray filtering and action-window blending are separate: the first
+# suppresses landmark jitter, the second prevents BVH/attention boundary jumps.
+target_filter_seconds = 0.35
+weight_smooth_seconds = 0.20
+acquire_seconds = 0.25
+# A lost face keeps its last robot-base angular anchor until reacquisition.
+# SAFETY_OVERRIDE and COMMAND_STOP clear the anchor immediately.
+# Run a critically damped target follower on every output tick so 15 Hz face
+# snapshots cannot create stair-step head or gaze commands.
+angle_smoothing_seconds = 0.45
+angle_deadband_degrees = 0.8
+max_yaw_speed_degrees_per_second = 45.0
+max_pitch_speed_degrees_per_second = 30.0
+perception_ttl_seconds = 0.75
+perception_poll_seconds = 0.05
+max_pitch_degrees = 22.0
+max_yaw_degrees = 25.0
+# Pupil offsets use the 640x262 face-canvas coordinate system. X is positive
+# right and Y is positive down; both eyes currently move together.
+gaze_enabled = true
+gaze_max_x_pixels = 48.0
+gaze_max_y_pixels = 22.0
+gaze_face_full_weight = 0.4
+# Normal authored/face/centre changes use one continuous output filter.
+# Safety stop, disabled gaze and process shutdown still centre immediately.
+gaze_smoothing_seconds = 0.18
+# Environment-observation actions follow the authored BVH head direction.
+gaze_environment_x_gain = 1.4
+gaze_environment_y_gain = 0.7
+gaze_environment_max_x_pixels = 18.0
+gaze_environment_max_y_pixels = 10.0
+
+[touch_interaction]
+enabled = true
+transition_seconds = 0.25
+recent_touch_seconds = 5.0
+
 [output]
 # Actual ROS 2 output is safety-gated. Use --enable-hardware after checking
 # mechanical clearance, zero positions, CAN, serial devices and emergency stop.
@@ -111,9 +153,13 @@ update_fps = 100.0
 ear_publish_fps = 20.0
 # Lottie is BVH-frame locked (about 24 FPS); 30 Hz avoids dropping integer frames.
 display_publish_fps = 30.0
+gaze_publish_fps = 30.0
 ear_filter_seconds = 0.10
 ear_transition_seconds = 0.08
 motion_blend_seconds = 0.35
+# Each activation of a confirmed environment/source-observation action gets
+# one yaw profile. Consecutive instances of the same action swap sides; the
+# profile remains fixed across once or entry/loop/exit playback.
 environment_motion_variation_enabled = true
 environment_yaw_scale_min = 0.85
 environment_yaw_scale_max = 1.15
@@ -134,6 +180,7 @@ body_topic = "/body_control/target"
 body_control_topic = "/body_control/test_command"
 ear_topic = "/ear_servo/target"
 display_topic = "/esp32/display_command"
+gaze_topic = "/esp32/gaze_command"
 speaker_topic = "/esp32/speaker_command"
 
 [api]

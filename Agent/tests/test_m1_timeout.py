@@ -101,15 +101,21 @@ def test_urgent_channels_do_not_refresh_or_clear_the_m1_window():
 
 
 def test_new_single_m1_actions_are_protected_until_their_full_bvh_duration():
-    for code in ("M1U0I0E1", "M1U1I0E0", "M1U1I1E0"):
-        assert decision_engine.ACTION_DURATIONS[code] == 10.46
+    durations = {
+        "M1U0I0E1": 10.46,
+        "M1U1I0E0": 10.46,
+        "M1U1I1E0": 10.46,
+        "M1U1I1E1": 16.71,
+    }
+    for code, duration in durations.items():
+        assert decision_engine.ACTION_DURATIONS[code] == duration
 
         selector = decision_engine.ActionSelector()
         selector.update(code, 0.0, force=True)
         selector.update("M1U0I0E0", 0.0)
 
-        before = selector.update("M1U0I0E0", 10.459)
-        completed = selector.update("M1U0I0E0", 10.46)
+        before = selector.update("M1U0I0E0", duration - 0.001)
+        completed = selector.update("M1U0I0E0", duration)
 
         assert before["action_code"] == code
         assert completed["action_code"] == "M1U0I0E0"
