@@ -27,6 +27,7 @@
 - `src/simulation_server.py`：五个ROS2输出topic订阅、D线触摸topic发布、Agent只读API代理、JPEG单帧缓存、表情/注视/音频校验和结束接口。
 - `src/main.js`：五个监控面板、3D触摸热点、20 Hz 状态轮询、10 FPS视频单帧拉取、浏览器音频和结束按钮。
 - `src/expression-display.js`：兼容 PNG 的 Lottie Canvas 加载、逐帧定位和预览渲染。
+- `expression.html`、`src/expression-page.js`：只显示实时表情的全屏入口，复用同一个逐帧 Lottie/gaze 渲染器。
 - `src/face-display.js`：将 PNG 或 Lottie Canvas 同步到机器人面屏的 Three.js CanvasTexture。
 - `src/styles.css`：网页布局和可缩小面板样式。
 - `index.html`：Vite源页面；`dist/` 是实际启动时使用的构建结果。
@@ -60,7 +61,8 @@ cd /home/zero/桌面/bangboo_sitting_sp/仿真
 ROS_DOMAIN_ID=77 ./start.sh
 ```
 
-默认页面为 <http://127.0.0.1:8890>。启动脚本会自动加载ROS Jazzy、打开浏览器，并使用系统 `gst-play-1.0` 播放Agent下发的MP3。
+启动脚本会自动加载ROS Jazzy，并且只自动打开纯净表情页面 <http://127.0.0.1:8890/expression.html>；监控主页 <http://127.0.0.1:8890/> 仍可手动访问。系统 `gst-play-1.0` 同时播放Agent下发的MP3。
+纯净表情页面没有按钮、文字、边框或监控信息，只通过 `/api/state` 和 `/api/expression` 同步当前后端表情帧与 gaze。表情保持原始 `640×262` 比例等比放大到浏览器视口，剩余区域使用黑色补边，不会裁切或拉伸。
 启动脚本固定使用 `/usr/bin/python3`，避免 Conda Python 与 ROS Jazzy 的 `rclpy`
 二进制版本不一致。
 

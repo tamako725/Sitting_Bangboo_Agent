@@ -58,6 +58,11 @@ ROS_WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
 AGENT_API_FRESH_SECONDS = 1.5
 MAX_LOTTIE_BYTES = 2_000_000
 SHARED_LOTTIE_DIRECTORY = "邦布面部表情Lottie动画"
+DEFAULT_BROWSER_PATH = "/expression.html"
+
+
+def default_browser_url(host: str, port: int) -> str:
+    return f"http://{host}:{port}{DEFAULT_BROWSER_PATH}"
 
 
 def clamp(value: float, limits: tuple[float, float]) -> float:
@@ -893,8 +898,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     web_root, action_root = Path(args.web_root).resolve(), Path(args.action_root).resolve()
-    if not (web_root / "index.html").is_file():
-        raise SystemExit(f"web build not found: {web_root / 'index.html'}")
+    missing_pages = [
+        page for page in ("index.html", "expression.html")
+        if not (web_root / page).is_file()
+    ]
+    if missing_pages:
+        raise SystemExit(f"web build not found: {', '.join(missing_pages)}")
     if not action_root.is_dir():
         raise SystemExit(f"action library not found: {action_root}")
 
@@ -928,11 +937,12 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGINT, request_stop); signal.signal(signal.SIGTERM, request_stop)
     url = f"http://{args.host}:{args.port}"
-    print(f"[simulation] web={url}", flush=True)
+    browser_url = default_browser_url(args.host, args.port)
+    print(f"[simulation] web={url} expression={browser_url}", flush=True)
     print("[simulation] receiving " + ", ".join(TOPICS.values()), flush=True)
     print(f"[simulation] publishing touch input {TOUCH_INPUT_TOPIC}", flush=True)
     if not args.no_browser:
-        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.4, lambda: webbrowser.open(browser_url)).start()
     try:
         while not context.stopping:
             httpd.handle_request()

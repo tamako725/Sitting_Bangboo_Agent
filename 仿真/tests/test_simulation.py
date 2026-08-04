@@ -30,6 +30,12 @@ def write_lottie(path: Path, **overrides) -> Path:
 
 
 class SimulationTests(unittest.TestCase):
+    def test_default_browser_opens_only_the_clean_expression_page(self):
+        self.assertEqual(
+            simulation.default_browser_url("127.0.0.1", 8890),
+            "http://127.0.0.1:8890/expression.html",
+        )
+
     def test_body_output_is_reversed_to_model_coordinates(self):
         physical, model = simulation.body_to_model("0.3 -0.2 0.1")
         self.assertEqual(physical, {"yaw": 0.3, "roll": -0.2, "pitch": 0.1})

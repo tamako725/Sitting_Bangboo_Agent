@@ -1,0 +1,77 @@
+:root {
+  color-scheme: dark;
+  background: #000;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #000;
+}
+
+body {
+  cursor: none;
+}
+
+.expression-viewport {
+  display: grid;
+  width: 100vw;
+  height: 100vh;
+  place-items: center;
+  overflow: hidden;
+  background: #000;
+}
+
+.expression-surface {
+  position: relative;
+  width: min(100vw, calc(100vh * 640 / 262));
+  aspect-ratio: 640 / 262;
+  overflow: hidden;
+  background: #000;
+  isolation: isolate;
+}
+
+#expression-image,
+#expression-lottie {
+  position: absolute;
+  inset: 0;
+  display: none;
+  width: 100%;
+  height: 100%;
+}
+
+#expression-image {
+  object-fit: contain;
+}
+
+#expression-image.visible,
+#expression-lottie.visible {
+  display: block;
+}
+
+#expression-lottie {
+  overflow: hidden;
+  isolation: isolate;
+}
+
+#expression-lottie .expression-lottie-pass {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+}
+
+#expression-lottie .expression-lottie-eye {
+  transition: transform 80ms linear;
+  will-change: transform;
+}

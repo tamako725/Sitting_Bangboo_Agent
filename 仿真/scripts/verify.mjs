@@ -73,6 +73,33 @@ if (!source.includes("friendliness_score_used")
 }
 if (html.includes('id="decision-vision-image"')) throw new Error('DECISION 不应重复显示 B 线视频');
 if (!html.includes('<canvas id="vision-image"')) throw new Error('B线视频必须绘制到可复用Canvas');
+const expressionPage = await readFile(resolve(root, 'expression.html'), 'utf8');
+if (!expressionPage.includes('id="expression-image"')
+    || !expressionPage.includes('id="expression-lottie"')
+    || !expressionPage.includes('/src/expression-page.js')
+    || expressionPage.includes('<button')
+    || expressionPage.includes('status')) {
+  throw new Error('纯净全屏表情页结构、入口或无控件约束缺失');
+}
+const expressionPageSource = await readFile(resolve(root, 'src/expression-page.js'), 'utf8');
+if (!expressionPageSource.includes('new ExpressionDisplay(')
+    || !expressionPageSource.includes("faceProvider: () => null")
+    || !expressionPageSource.includes("fetch('/api/state'")
+    || !expressionPageSource.includes('display.show(state.expression)')
+    || !expressionPageSource.includes('STATE_POLL_INTERVAL_MS = 50')) {
+  throw new Error('全屏表情页未复用统一渲染器或20 Hz实时后端状态');
+}
+const expressionPageStyles = await readFile(resolve(root, 'src/expression-page.css'), 'utf8');
+if (!expressionPageStyles.includes('aspect-ratio: 640 / 262')
+    || !expressionPageStyles.includes('100vw')
+    || !expressionPageStyles.includes('100vh')
+    || !expressionPageStyles.includes('background: #000')) {
+  throw new Error('全屏表情页未按640×262等比contain或黑色补边');
+}
+const viteSource = await readFile(resolve(root, 'vite.config.js'), 'utf8');
+if (!viteSource.includes("expression: resolve(__dirname, 'expression.html')")) {
+  throw new Error('Vite生产构建未包含expression.html多页面入口');
+}
 const serverSource = await readFile(resolve(root, 'src/simulation_server.py'), 'utf8');
 if (serverSource.includes('multipart/x-mixed-replace')
     || serverSource.includes('"/api/vision-stream"')
@@ -240,4 +267,6 @@ for (const name of meshes) {
 }
 const dist = await readFile(resolve(root, 'dist/index.html'), 'utf8');
 if (!dist.includes('Bangboo 实际输出仿真')) throw new Error('生产构建不存在或页面标题错误');
+const expressionDist = await readFile(resolve(root, 'dist/expression.html'), 'utf8');
+if (!expressionDist.includes('Bangboo 纯净表情')) throw new Error('生产构建缺少纯净全屏表情页');
 console.log(`verify: 页面字段完整，${meshes.length} 个模型网格独立存在，生产构建有效`);
