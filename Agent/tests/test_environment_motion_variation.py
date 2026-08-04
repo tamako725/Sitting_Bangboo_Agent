@@ -266,8 +266,6 @@ def test_cautious_face_and_eye_tracking_override_the_random_environment_pose():
             "enabled": True,
             "target_filter_seconds": 0.0,
             "acquire_seconds": 0.0,
-            "lost_hold_seconds": 0.2,
-            "return_seconds": 0.0,
             "weight_smooth_seconds": 0.0,
             "max_pitch_degrees": 22.0,
             "max_yaw_degrees": 25.0,

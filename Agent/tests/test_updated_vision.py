@@ -232,6 +232,7 @@ def test_camera_contract_and_runtime_wiring_use_updated_pipeline():
     assert "FACE_AREA_THRESHOLD" in read_source
     assert "self.face_recognition_trigger.should_attempt(" in read_source
     assert "self.hand_gesture.update(\n                    cropped_bgr" in read_source
+    assert '"frame_monotonic_at": monotonic_now' in read_source
     assert "detect_pose_landmarks" not in read_source
     assert "self.pose_landmarker" not in source
 

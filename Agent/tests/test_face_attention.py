@@ -11,6 +11,9 @@ from bangboo_agent.face_attention import (
     ACTION_POLICIES,
     ALL_ACTION_CODES,
     ENVIRONMENT_GAZE_ACTION_CODES,
+    FACE_LOCK_WINDOW_MARGIN_FRAMES,
+    PITCH_INDEX,
+    YAW_INDEX,
     EyeGazeController,
     FaceAttentionController,
 )
@@ -26,9 +29,11 @@ def _config(**overrides):
         "enabled": True,
         "target_filter_seconds": 0.0,
         "acquire_seconds": 0.0,
-        "lost_hold_seconds": 0.2,
-        "return_seconds": 0.0,
         "weight_smooth_seconds": 0.0,
+        "angle_smoothing_seconds": 0.0,
+        "angle_deadband_degrees": 0.0,
+        "max_yaw_speed_degrees_per_second": 10000.0,
+        "max_pitch_speed_degrees_per_second": 10000.0,
         "max_pitch_degrees": 22.0,
         "max_yaw_degrees": 25.0,
         "gaze_smoothing_seconds": 0.0,
@@ -44,6 +49,7 @@ def _perception(
     elevation: float = 0.0,
     track_id: str = "user_1",
     now: float = 1.0,
+    frame_at: float | None = None,
 ):
     target = (
         None
@@ -64,6 +70,8 @@ def _perception(
                 "data": {
                     "primary_user_track_id": track_id,
                     "face_target_screen": target,
+                    "frame_monotonic_at": now if frame_at is None else frame_at,
+                    "meta": {"monotonic_at": now},
                 },
             }
         },
@@ -128,6 +136,238 @@ def test_every_logical_action_has_an_explicit_face_tracking_policy():
     assert ACTION_POLICIES["M2U1I0E0"].mode == "angry_response"
     assert ACTION_POLICIES["M4U0I1E1"].mode == "quiet_companion"
     assert ACTION_POLICIES["M4U0I0E0"].mode == "off"
+
+
+def test_face_box_error_is_added_to_interpolated_commanded_head_pose():
+    controller = FaceAttentionController(_config(), random_seed=7)
+    earlier = np.zeros(7)
+    earlier[PITCH_INDEX] = math.radians(2.0)
+    earlier[YAW_INDEX] = math.radians(10.0)
+    later = np.zeros(7)
+    later[PITCH_INDEX] = math.radians(6.0)
+    later[YAW_INDEX] = math.radians(20.0)
+    controller.commit_output_pose(earlier, 0.8)
+    controller.commit_output_pose(later, 1.0)
+
+    controller.update_from_perception(
+        _perception(
+            1,
+            azimuth=5.0,
+            elevation=-3.0,
+            now=1.0,
+            frame_at=0.9,
+        ),
+        1.1,
+    )
+    _, state = controller.apply(
+        np.zeros(7),
+        _sample("M2U1I0E0", "once", 100),
+        1.1,
+        touch_area="none",
+    )
+
+    assert state["target_status"] == "tracking"
+    assert state["spatial_anchor_valid"] is True
+    assert state["capture_head_yaw_degrees"] == 15.0
+    assert state["capture_head_pitch_degrees"] == 4.0
+    assert state["camera_ray_yaw_error_degrees"] == 5.0
+    assert state["camera_ray_pitch_error_degrees"] == -3.0
+    assert state["spatial_anchor_yaw_degrees"] == 20.0
+    assert state["spatial_anchor_pitch_degrees"] == 1.0
+    assert state["target_yaw_degrees"] == 20.0
+    assert state["target_pitch_degrees"] == 1.0
+
+    # Once the commanded head has centred the face, a zero camera-ray error
+    # must preserve the absolute anchor instead of snapping the target to zero.
+    centred = np.zeros(7)
+    centred[PITCH_INDEX] = math.radians(1.0)
+    centred[YAW_INDEX] = math.radians(20.0)
+    controller.commit_output_pose(centred, 1.2)
+    controller.update_from_perception(
+        _perception(2, azimuth=0.0, elevation=0.0, now=1.2), 1.2
+    )
+    _, centred_state = controller.apply(
+        np.zeros(7),
+        _sample("M2U1I0E0", "once", 100),
+        1.2,
+        touch_area="none",
+    )
+    assert centred_state["spatial_anchor_yaw_degrees"] == 20.0
+    assert centred_state["spatial_anchor_pitch_degrees"] == 1.0
+    assert centred_state["gaze_target_yaw_degrees"] == 0.0
+    assert centred_state["gaze_target_pitch_degrees"] == 0.0
+    centred_gaze = EyeGazeController(_config()).update(centred_state)
+    assert centred_gaze["left_x"] == centred_gaze["right_x"] == 0.0
+    assert centred_gaze["left_y"] == centred_gaze["right_y"] == 0.0
+
+
+def test_lost_face_keeps_spatial_anchor_until_reacquired_or_safety_clears_it():
+    controller = FaceAttentionController(_config(), random_seed=7)
+    commanded = np.zeros(7)
+    commanded[PITCH_INDEX] = math.radians(4.0)
+    commanded[YAW_INDEX] = math.radians(10.0)
+    controller.commit_output_pose(commanded, 0.9)
+    controller.update_from_perception(
+        _perception(1, azimuth=5.0, elevation=-2.0, now=1.0), 1.0
+    )
+    source = np.zeros(7)
+    sample = _sample("M2U1I0E0", "once", 100)
+    controller.apply(source, sample, 1.0, touch_area="none")
+
+    controller.update_from_perception(
+        _perception(2, azimuth=None, now=1.1), 1.1
+    )
+    held, held_state = controller.apply(
+        source, sample, 301.1, touch_area="none"
+    )
+    assert held_state["target_status"] == "anchored"
+    assert held_state["spatial_anchor_valid"] is True
+    assert held_state["spatial_anchor_yaw_degrees"] == 15.0
+    assert held_state["spatial_anchor_pitch_degrees"] == 2.0
+    assert held[YAW_INDEX] > 0.0
+
+    reacquired_pose = np.zeros(7)
+    reacquired_pose[PITCH_INDEX] = math.radians(1.0)
+    reacquired_pose[YAW_INDEX] = math.radians(12.0)
+    controller.commit_output_pose(reacquired_pose, 302.0)
+    controller.update_from_perception(
+        _perception(
+            3,
+            azimuth=-4.0,
+            elevation=2.0,
+            track_id="user_2",
+            now=302.0,
+        ),
+        302.0,
+    )
+    _, reacquired = controller.apply(
+        source, sample, 302.0, touch_area="none"
+    )
+    assert reacquired["target_status"] == "tracking"
+    assert reacquired["target_track_id"] == "user_2"
+    assert reacquired["spatial_anchor_yaw_degrees"] == 8.0
+    assert reacquired["spatial_anchor_pitch_degrees"] == 3.0
+
+    safe, safe_state = controller.apply(
+        source,
+        _sample("SAFETY_OVERRIDE", "safe", 0, 1),
+        302.01,
+        touch_area="none",
+    )
+    np.testing.assert_allclose(safe, source)
+    assert safe_state["spatial_anchor_valid"] is False
+
+    after_safety, after_safety_state = controller.apply(
+        source, sample, 302.02, touch_area="none"
+    )
+    np.testing.assert_allclose(after_safety, source)
+    assert after_safety_state["target_status"] == "unavailable"
+
+
+def test_face_angles_follow_continuously_with_speed_limits_and_track_switch_lag():
+    config = _config(
+        target_filter_seconds=0.35,
+        acquire_seconds=0.25,
+        weight_smooth_seconds=0.20,
+        angle_smoothing_seconds=0.45,
+        angle_deadband_degrees=0.8,
+        max_yaw_speed_degrees_per_second=45.0,
+        max_pitch_speed_degrees_per_second=30.0,
+    )
+    controller = FaceAttentionController(config, random_seed=7)
+    source = np.zeros(7)
+    sample = _sample("M2U1I0E0", "once", 100)
+    rows = []
+    sequence = 0
+    next_perception_at = 0.0
+
+    for tick in range(201):
+        now = tick / 100.0
+        perception_updated = False
+        if now + 1e-9 >= next_perception_at:
+            sequence += 1
+            if now < 0.50:
+                azimuth, elevation, track_id = 0.0, 0.0, "user_1"
+            elif now < 1.50:
+                azimuth, elevation, track_id = 20.0, 10.0, "user_1"
+            else:
+                azimuth, elevation, track_id = -20.0, -10.0, "user_2"
+            controller.update_from_perception(
+                _perception(
+                    sequence,
+                    azimuth=azimuth,
+                    elevation=elevation,
+                    track_id=track_id,
+                    now=now,
+                ),
+                now,
+            )
+            next_perception_at += 1.0 / 15.0
+            perception_updated = True
+
+        joints, state = controller.apply(
+            source, sample, now, touch_area="none"
+        )
+        rows.append(
+            (
+                now,
+                math.degrees(joints[PITCH_INDEX]),
+                math.degrees(joints[YAW_INDEX]),
+                perception_updated,
+                state,
+            )
+        )
+
+    pitch = np.array([row[1] for row in rows])
+    yaw = np.array([row[2] for row in rows])
+    assert np.max(np.abs(np.diff(pitch))) <= 0.30 + 1e-9
+    assert np.max(np.abs(np.diff(yaw))) <= 0.45 + 1e-9
+    assert max(
+        abs(row[4]["target_pitch_velocity_degrees_per_second"])
+        for row in rows
+    ) <= 30.0
+    assert max(
+        abs(row[4]["target_yaw_velocity_degrees_per_second"])
+        for row in rows
+    ) <= 45.0
+
+    # The output keeps moving on 100 Hz ticks between two 15 Hz snapshots.
+    between_updates = rows[55:60]
+    assert not any(row[3] for row in between_updates)
+    assert all(delta > 0.0 for delta in np.diff([row[2] for row in between_updates]))
+
+    # A new track changes the requested ray immediately, but not the output.
+    switch_index = next(
+        index
+        for index, row in enumerate(rows)
+        if row[0] >= 1.50 and row[3]
+    )
+    assert rows[switch_index][4]["target_track_id"] == "user_2"
+    assert rows[switch_index][4]["filtered_target_yaw_degrees"] == -20.0
+    assert rows[switch_index][4]["target_yaw_degrees"] > 0.0
+    assert abs(yaw[switch_index] - yaw[switch_index - 1]) <= 0.45 + 1e-9
+    assert yaw[switch_index] > -20.0
+
+
+def test_face_angle_deadband_holds_sub_degree_target_jitter():
+    config = _config(
+        angle_smoothing_seconds=0.45,
+        angle_deadband_degrees=0.8,
+        max_yaw_speed_degrees_per_second=45.0,
+        max_pitch_speed_degrees_per_second=30.0,
+    )
+    controller = FaceAttentionController(config, random_seed=7)
+    controller.update_from_perception(
+        _perception(1, azimuth=0.5, elevation=-0.5, now=0.0), 0.0
+    )
+    source = np.zeros(7)
+    sample = _sample("M2U1I0E0", "once", 100)
+
+    for tick in range(101):
+        joints, _ = controller.apply(
+            source, sample, tick / 100.0, touch_area="none"
+        )
+        np.testing.assert_allclose(joints[[PITCH_INDEX, YAW_INDEX]], 0.0)
 
 
 def test_every_enabled_policy_has_a_reachable_tracking_part():
@@ -250,6 +490,28 @@ def test_tracking_window_leaves_authored_pose_untouched_outside_its_frames():
     assert state["policy_mode"] == "window"
 
 
+def test_all_finite_face_lock_windows_share_the_twelve_frame_margin():
+    assert FACE_LOCK_WINDOW_MARGIN_FRAMES == 12.0
+    source = np.zeros(7)
+
+    for code, phase, frame, frame_count in (
+        ("M2U0I1E0", "once", 29, 251),
+        ("M2U0I1E0", "once", 205, 251),
+        ("M1U1I0E0", "once", 45, 251),
+        ("M4U1I1E0", "once", 100, 465),
+    ):
+        adjusted, state = _controller(
+            azimuth=20.0, elevation=8.0
+        ).apply(
+            source,
+            _sample(code, phase, frame, frame_count),
+            1.0,
+            touch_area="none",
+        )
+        assert state["active"] is True, (code, phase, frame)
+        assert not np.allclose(adjusted, source), (code, phase, frame)
+
+
 def test_new_attention_is_not_double_applied_during_motion_transition():
     controller = _controller(azimuth=15.0, elevation=0.0)
     source_with_previous_attention = np.zeros(7)
@@ -274,13 +536,23 @@ def test_gentle_search_scans_away_then_locks_the_detected_face():
     away_controller = _controller(azimuth=20.0, elevation=6.0)
     away, away_state = away_controller.apply(
         source,
-        _sample("M1U0I1E0", "once", 24),
+        _sample("M1U0I1E0", "once", 12),
         1.0,
         touch_area="none",
     )
     assert math.isclose(away[2], math.radians(-20.0), abs_tol=1e-9)
     assert math.isclose(away[0], 0.0, abs_tol=1e-9)
     assert away_state["mode"] == "search-away"
+
+    earlier_turn_controller = _controller(azimuth=20.0, elevation=6.0)
+    earlier_turn, earlier_turn_state = earlier_turn_controller.apply(
+        source,
+        _sample("M1U0I1E0", "once", 24),
+        1.0,
+        touch_area="none",
+    )
+    assert -math.radians(20.0) < earlier_turn[2] < math.radians(20.0)
+    assert earlier_turn_state["mode"] == "search-turn-to-face"
 
     face_controller = _controller(azimuth=20.0, elevation=6.0)
     face, face_state = face_controller.apply(
@@ -299,7 +571,7 @@ def test_generic_m1_actions_add_only_small_tracking_in_the_final_twenty_percent(
     source[2] = math.radians(0.25)
 
     cases = {
-        "M1U0I0E0": (190, 240, 251),
+        "M1U0I0E0": (175, 240, 251),
         "M1U1I1E1": (300, 380, 401),
     }
     for code, (before_frame, tail_frame, frame_count) in cases.items():
@@ -355,7 +627,7 @@ def test_new_m1_head_windows_preserve_scans_and_lock_during_returns():
         ),
         (
             "M1U1I1E0",
-            _sample("M1U1I1E0", "once", 75),
+            _sample("M1U1I1E0", "once", 0),
             _sample("M1U1I1E0", "once", 160),
             0.35,
             _sample("M1U1I1E0", "once", 240),
@@ -441,7 +713,7 @@ def test_touch_tracking_is_limited_to_belly_and_hands():
     assert allowed_state["touch_gated"] is True
 
 
-def test_short_face_loss_holds_then_returns_to_the_authored_pose():
+def test_face_loss_keeps_the_last_spatial_anchor_without_timeout():
     controller = _controller(azimuth=15.0, elevation=0.0)
     source = np.zeros(7)
     sample = _sample("M2U0I1E1", "loop", 20, 53)
@@ -454,14 +726,14 @@ def test_short_face_loss_holds_then_returns_to_the_authored_pose():
     )
     held, held_state = controller.apply(source, sample, 1.1, touch_area="none")
     assert held[2] > 0.0
-    assert held_state["target_status"] == "holding"
+    assert held_state["target_status"] == "anchored"
 
-    returned, returned_state = controller.apply(
-        source, sample, 1.31, touch_area="none"
+    anchored, anchored_state = controller.apply(
+        source, sample, 101.31, touch_area="none"
     )
-    np.testing.assert_allclose(returned, source)
-    assert returned_state["active"] is False
-    assert returned_state["target_status"] == "lost"
+    assert anchored[2] > 0.0
+    assert anchored_state["active"] is True
+    assert anchored_state["target_status"] == "anchored"
 
 
 def test_safety_actions_drop_face_tracking_immediately():
@@ -543,8 +815,8 @@ def test_eye_gaze_reuses_the_final_action_window_state():
     assert EyeGazeController(_config()).update(outside)["active"] is False
 
 
-def test_eye_gaze_follows_face_attention_loss_fade_then_reaches_zero():
-    config = _config(lost_hold_seconds=0.1, return_seconds=0.4)
+def test_eye_gaze_keeps_the_spatial_anchor_while_face_box_is_lost():
+    config = _config()
     attention = FaceAttentionController(config, random_seed=7)
     gaze_controller = EyeGazeController(config)
     attention.update_from_perception(
@@ -560,17 +832,12 @@ def test_eye_gaze_follows_face_attention_loss_fade_then_reaches_zero():
     attention.update_from_perception(
         _perception(2, azimuth=None, now=1.1), 1.1
     )
-    _, returning = attention.apply(source, sample, 1.3, touch_area="none")
-    returning_gaze = gaze_controller.update(returning)
-    assert returning["target_status"] == "returning"
-    assert returning["target_gain"] == 0.5
-    assert 0.0 < returning_gaze["left_x"] < full_x
-
-    _, lost = attention.apply(source, sample, 1.51, touch_area="none")
-    lost_gaze = gaze_controller.update(lost)
-    assert lost["target_status"] == "lost"
-    assert lost_gaze["left_x"] == lost_gaze["right_x"] == 0.0
-    assert lost_gaze["active"] is False
+    _, anchored = attention.apply(source, sample, 101.3, touch_area="none")
+    anchored_gaze = gaze_controller.update(anchored)
+    assert anchored["target_status"] == "anchored"
+    assert anchored["target_gain"] == 1.0
+    assert anchored_gaze["left_x"] == full_x
+    assert anchored_gaze["source"] == "face"
 
 
 def test_eye_gaze_environment_action_set_is_explicit_and_complete():
@@ -710,7 +977,7 @@ def test_shy_peek_eyes_glance_at_face_more_than_the_head_turns():
     away_sample = _gaze_sample(
         "M1U1I1E0", pitch_degrees=-2.0, yaw_degrees=-11.0
     )
-    away_sample.update(frame=27, frame_count=251)
+    away_sample.update(frame=0, frame_count=251)
     away_head, away_state = attention.apply(
         source, away_sample, 1.1, touch_area="none"
     )
@@ -864,4 +1131,5 @@ def test_physical_output_wires_live_perception_through_face_attention():
     assert "FaceAttentionController" in source
     assert "update_from_perception" in source
     assert "face_attention.apply" in source
+    assert "face_attention.commit_output_pose(interaction_joints, started)" in source
     assert "player.commit_output_pose" in source

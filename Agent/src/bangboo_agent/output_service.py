@@ -344,6 +344,7 @@ def output_worker(config: dict, stop_event) -> None:
                 started,
                 touch_area=str(decision.get("touch_area", "none")),
             )
+            face_attention.commit_output_pose(interaction_joints, started)
             player.commit_output_pose(interaction_joints)
             targets = physical_targets(
                 interaction_joints, float(output_config["ear_transition_seconds"])

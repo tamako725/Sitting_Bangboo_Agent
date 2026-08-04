@@ -775,6 +775,10 @@ def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
     assert config["face_tracking"]["gaze_environment_y_gain"] == 0.7
     assert config["face_tracking"]["gaze_environment_max_x_pixels"] == 18.0
     assert config["face_tracking"]["gaze_environment_max_y_pixels"] == 10.0
+    assert config["face_tracking"]["angle_smoothing_seconds"] == 0.45
+    assert config["face_tracking"]["angle_deadband_degrees"] == 0.8
+    assert config["face_tracking"]["max_yaw_speed_degrees_per_second"] == 45.0
+    assert config["face_tracking"]["max_pitch_speed_degrees_per_second"] == 30.0
 
 
 def test_gaze_ros_stream_republishes_current_and_zero_offsets():

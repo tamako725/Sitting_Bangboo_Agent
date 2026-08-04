@@ -753,6 +753,7 @@ class OpenCVCameraAdapter:
             if face_bbox is not None else None
         )
         state.update({
+            "frame_monotonic_at": monotonic_now,
             "target_horizontal": (
                 round(face_target["x_normalized"], 3)
                 if face_target is not None else None

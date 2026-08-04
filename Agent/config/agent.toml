@@ -96,8 +96,14 @@ enabled = true
 target_filter_seconds = 0.35
 weight_smooth_seconds = 0.20
 acquire_seconds = 0.25
-lost_hold_seconds = 0.30
-return_seconds = 0.35
+# A lost face keeps its last robot-base angular anchor until reacquisition.
+# SAFETY_OVERRIDE and COMMAND_STOP clear the anchor immediately.
+# Run a critically damped target follower on every output tick so 15 Hz face
+# snapshots cannot create stair-step head or gaze commands.
+angle_smoothing_seconds = 0.45
+angle_deadband_degrees = 0.8
+max_yaw_speed_degrees_per_second = 45.0
+max_pitch_speed_degrees_per_second = 30.0
 perception_ttl_seconds = 0.75
 perception_poll_seconds = 0.05
 max_pitch_degrees = 22.0
