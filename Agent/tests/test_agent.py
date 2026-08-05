@@ -1031,14 +1031,31 @@ def test_clipped_microphone_is_degraded_and_cannot_emit_events():
     assert all(value == 0 for value in state["event_counters"].values())
 
 
-def test_local_asr_model_is_independent_and_complete():
+def test_local_asr_models_are_independent_and_complete():
     config = load_config(CONFIG)
-    model = Path(config["audio_input"]["asr_model"])
-    assert model.parent.parent.name == "Agent"
-    assert model.name == "SenseVoiceSmall"
-    assert (model / "model.pt").stat().st_size > 900_000_000
-    assert not model.is_symlink()
-    assert not (model / "model.pt").is_symlink()
+    models = [
+        Path(config["audio_input"]["asr_online_model"]),
+        Path(config["audio_input"]["asr_hotword_model"]),
+    ]
+    assert [model.name for model in models] == [
+        "paraformer-online",
+        "seaco-paraformer-hotword",
+    ]
+    minimum_model_sizes = (800_000_000, 900_000_000)
+    required = (
+        "model.pt",
+        "config.yaml",
+        "configuration.json",
+        "am.mvn",
+        "tokens.json",
+        "seg_dict",
+    )
+    for model, minimum_size in zip(models, minimum_model_sizes):
+        assert model.parent.parent.name == "Agent"
+        assert not model.is_symlink()
+        assert (model / "model.pt").stat().st_size > minimum_size
+        assert all((model / name).is_file() for name in required)
+        assert all(not (model / name).is_symlink() for name in required)
 
 
 def test_updated_visual_models_are_local_real_files_and_pose_is_removed():
@@ -1052,6 +1069,8 @@ def test_updated_visual_models_are_local_real_files_and_pose_is_removed():
         / "models/deepface/.deepface/weights/face_recognition_sface_2021dec.onnx",
         Path(config["agent_root"])
         / "models/deepface/.deepface/weights/centerface.onnx",
+        Path(config["user_library"]["arcface_model_dir"]) / "det_10g.onnx",
+        Path(config["user_library"]["arcface_model_dir"]) / "w600k_r50.onnx",
     ]
     assert all(path.is_file() and not path.is_symlink() for path in paths)
     assert all(Path(config["agent_root"]) in path.parents for path in paths)
@@ -1064,6 +1083,8 @@ def test_updated_visual_models_are_local_real_files_and_pose_is_removed():
         30_000_000,
         38_000_000,
         7_000_000,
+        15_000_000,
+        170_000_000,
     )
     assert all(path.stat().st_size > minimum for path, minimum in zip(paths, minimum_sizes))
 

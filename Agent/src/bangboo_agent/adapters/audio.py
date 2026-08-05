@@ -8,7 +8,11 @@ import time
 
 import numpy as np
 
-from ..asr import AsyncSenseVoice, UtteranceSegmenter, _install_torchaudio_compat
+from ..asr import (
+    AsyncParaformerASR,
+    StreamingUtteranceBuffer,
+    _install_torchaudio_compat,
+)
 from ..ipc import put_latest
 
 
@@ -125,7 +129,7 @@ def _legacy_state(status: str, error: str | None, counters: dict, continuous: di
         "rms_normalized": round(rms, 6),
         "vad_probability": round(vad_probability, 4),
         "clipping_ratio": round(clipping_ratio, 4),
-        "recognizer": "legacy_silero_sensevoice_bge",
+        "recognizer": "silero_paraformer_seaco_bge",
     })
     if asr_info is not None:
         state.update({
@@ -142,6 +146,38 @@ def _legacy_state(status: str, error: str | None, counters: dict, continuous: di
             "recognizer": "legacy_full",
         },
     }
+
+
+def _apply_asr_results(
+    continuous: dict,
+    counters: dict,
+    results: list[dict],
+    now: float,
+    last_result_at: float | None,
+) -> float | None:
+    """Apply partial display text and final one-shot semantics separately."""
+    for result in results:
+        if not result["final"]:
+            continuous["asr_text"] = result["text"]
+            continue
+        last_result_at = now
+        continuous.update({
+            "asr_text": result["text"],
+            "speech_emotion": result["emotion"],
+            "keyword": result["keyword"],
+            "semantic_intent": result["intent"],
+            "semantic_intent_confidence": result["intent_confidence"],
+            "speech_directed_to_robot": "unknown",
+            "asr_latency_seconds": result["latency_seconds"],
+            "asr_audio_seconds": result["audio_seconds"],
+        })
+        if result["keyword"] != "none":
+            counters["keyword_just_detected"] += 1
+        if result["intent"] == "command_stop":
+            counters["command_stop_just_detected"] += 1
+        if result["intent"] == "environmental_play":
+            counters["environmental_play_just_detected"] += 1
+    return last_result_at
 
 
 def audio_worker(config: dict, output_queue, stop_event) -> None:
@@ -165,7 +201,15 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
     endpoint = legacy.SpeechEndpointDetector()
     loud_detector = legacy.LoudNoiseDetector()
     beat_detector = legacy.BeatDetector()
-    recognizer = AsyncSenseVoice(config) if config.get("asr_enabled", True) else None
+    recognizer = (
+        AsyncParaformerASR(config) if config.get("asr_enabled", True) else None
+    )
+    utterance_buffer = StreamingUtteranceBuffer(
+        legacy.SAMPLE_RATE,
+        legacy.FRAME_SIZE,
+        int(config.get("asr_pre_roll_ms", 500)),
+    )
+    active_utterance_id: int | None = None
 
     counters = {
         "loud_noise": 0,
@@ -222,6 +266,8 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
 
                         if clipping_ratio > float(config["clipping_ratio_limit"]):
                             endpoint = legacy.SpeechEndpointDetector()
+                            utterance_buffer.reset(clear_pre_roll=True)
+                            active_utterance_id = None
                             continuous["speech_detected"] = False
                             continuous["beat_detected"] = False
                             info = recognizer.info() if recognizer is not None else {
@@ -257,31 +303,46 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                             "speech_start", "speech_continue"
                         }
 
+                        transition = utterance_buffer.update(frame, event)
+                        if recognizer is not None and transition is not None:
+                            transition_kind, transition_audio = transition
+                            if transition_kind == "start":
+                                active_utterance_id = recognizer.start(transition_audio)
+                                last_result_at = None
+                                continuous.update({
+                                    "asr_text": "",
+                                    "speech_emotion": "unknown",
+                                    "keyword": "none",
+                                    "semantic_intent": "unknown",
+                                    "semantic_intent_confidence": 0.0,
+                                    "asr_latency_seconds": None,
+                                    "asr_audio_seconds": None,
+                                })
+                            elif (
+                                transition_kind == "feed"
+                                and active_utterance_id is not None
+                            ):
+                                recognizer.feed(active_utterance_id, transition_audio)
+                            elif (
+                                transition_kind == "final"
+                                and active_utterance_id is not None
+                            ):
+                                recognizer.finish(
+                                    active_utterance_id, transition_audio
+                                )
+                                active_utterance_id = None
+
                         if event in {"speech_end", "speech_end_forced"}:
                             continuous["speech_detected"] = False
-                            if recognizer is not None:
-                                recognizer.submit(endpoint.get_buffered_audio())
 
                         if recognizer is not None:
-                            result = recognizer.poll()
-                            if result is not None:
-                                last_result_at = now
-                                continuous.update({
-                                    "asr_text": result["text"],
-                                    "speech_emotion": result["emotion"],
-                                    "keyword": result["keyword"],
-                                    "semantic_intent": result["intent"],
-                                    "semantic_intent_confidence": result["intent_confidence"],
-                                    "speech_directed_to_robot": "unknown",
-                                    "asr_latency_seconds": result["latency_seconds"],
-                                    "asr_audio_seconds": result["audio_seconds"],
-                                })
-                                if result["keyword"] != "none":
-                                    counters["keyword_just_detected"] += 1
-                                if result["intent"] == "command_stop":
-                                    counters["command_stop_just_detected"] += 1
-                                if result["intent"] == "environmental_play":
-                                    counters["environmental_play_just_detected"] += 1
+                            last_result_at = _apply_asr_results(
+                                continuous,
+                                counters,
+                                recognizer.poll_all(),
+                                now,
+                                last_result_at,
+                            )
 
                             info = recognizer.info()
                             continuous["asr_status"] = info["status"]
@@ -310,6 +371,8 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                             next_publish = now + publish_period
             except Exception as error:
                 endpoint = legacy.SpeechEndpointDetector()
+                utterance_buffer.reset(clear_pre_roll=True)
+                active_utterance_id = None
                 continuous["speech_detected"] = False
                 info = recognizer.info() if recognizer is not None else {
                     "status": "disabled", "error": None, "dropped": 0,

@@ -13,6 +13,7 @@ import {
 import {
   FACE_TARGET_DISTANCE_METERS,
   FACE_TARGET_LOST_TTL_MS,
+  FACE_REFERENCE_ORIGIN,
   FACE_TARGET_SMOOTH_SECONDS,
   FaceTargetOverlay,
   faceTargetPosition,
@@ -244,10 +245,24 @@ assert.ok(
   faceTargetRight[1] < -0.66 && Math.abs(faceTargetRight[0] - 0.095) < 1e-9,
   '正方位角必须映射到机器人右侧(-Y)',
 );
+const absoluteFaceTarget = faceTargetPosition(
+  { azimuth_degrees: 45, elevation_degrees: -20 },
+  FACE_TARGET_DISTANCE_METERS,
+  FACE_REFERENCE_ORIGIN,
+  {
+    spatial_anchor_valid: true,
+    target_point_robot_base_m: [0.71, -0.08, 0.23],
+  },
+);
+assert.deepEqual(
+  absoluteFaceTarget,
+  [0.71, -0.08, 0.23],
+  '蓝球必须优先使用Agent解算后的机器人基座三维目标，不能继续混用原始相机射线',
+);
 const faceOverlay = new FaceTargetOverlay();
 const faceOverlayRoot = new THREE.Group();
 faceOverlay.attach(faceOverlayRoot);
-faceOverlay.observe({ azimuth_degrees: 0, elevation_degrees: 0 }, 1000);
+faceOverlay.observe({ azimuth_degrees: 0, elevation_degrees: 0 }, null, 1000);
 assert.equal(faceOverlay.group.visible, true, '检测到人脸时参考球必须显示');
 faceOverlay.animate(1501, 0.016);
 assert.equal(faceOverlay.group.visible, false, '丢失人脸超过0.5秒时参考球必须隐藏');

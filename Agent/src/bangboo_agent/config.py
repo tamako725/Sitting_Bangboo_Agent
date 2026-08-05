@@ -23,7 +23,12 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
             "gesture_recognizer_model",
             "hsemotion_model",
         ),
-        "audio_input": ("asr_model", "intent_model"),
+        "audio_input": (
+            "asr_online_model",
+            "asr_hotword_model",
+            "intent_model",
+        ),
+        "user_library": ("arcface_model_dir",),
     }
     for section, names in model_fields.items():
         for name in names:

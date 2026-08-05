@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+from ..face_reid import AsyncFaceReidentifier
 from ..ipc import drain_latest, put_latest
 
 
@@ -352,13 +353,8 @@ class OpenCVCameraAdapter:
         self.emotion = legacy.EmotionRecognizer(config["hsemotion_model"])
         self.eye_contact = legacy.EyeContactDetector()
         self.hand_gesture = legacy.HandGestureRecognizer(self.gesture_recognizer)
-        self.face_embedding = (
-            legacy.FaceEmbeddingExtractor(
-                model_name=str(profile_config.get("recognition_model", "SFace")),
-                fallback_detector=str(
-                    profile_config.get("fallback_detector", "centerface")
-                ),
-            )
+        self.face_reid = (
+            AsyncFaceReidentifier(profile_config)
             if self.profile_enabled
             else None
         )
@@ -384,10 +380,11 @@ class OpenCVCameraAdapter:
         *,
         primary_present: bool,
         face_area_ratio: float,
-        embedding,
         face_jpeg: bytes | None,
         monotonic_at: float,
         captured_at: float,
+        embedding=None,
+        embeddings=None,
     ) -> str:
         session_id = self._session_id()
         state_changed = (
@@ -396,6 +393,7 @@ class OpenCVCameraAdapter:
         )
         should_publish = (
             embedding is not None
+            or bool(embeddings)
             or face_jpeg is not None
             or state_changed
             or monotonic_at - self.last_identity_publish_at
@@ -412,7 +410,14 @@ class OpenCVCameraAdapter:
             "monotonic_at": monotonic_at,
             "captured_at": captured_at,
         }
-        if embedding is not None:
+        if embeddings:
+            message["embeddings"] = {
+                str(pipeline): [float(value) for value in vector]
+                for pipeline, vector in embeddings.items()
+            }
+        elif embedding is not None:
+            # Kept only for callers from a rolling schema-v1 deployment.  The
+            # production dual recognizer always uses the grouped field above.
             message["embedding"] = [float(value) for value in embedding]
         if face_jpeg is not None:
             message["face_jpeg"] = face_jpeg
@@ -478,6 +483,8 @@ class OpenCVCameraAdapter:
         self.face_landmarker.close()
         self.face_scout_landmarker.close()
         self.gesture_recognizer.close()
+        if self.face_reid is not None:
+            self.face_reid.close()
         self.yolo_worker.close()
 
     def _orient(self, frame):
@@ -657,8 +664,29 @@ class OpenCVCameraAdapter:
         hand_gesture_score = 0.0
         head_pose = None
         face_bbox = None
-        face_embedding = None
+        face_embeddings = None
         face_jpeg = None
+
+        reid_result = (
+            self.face_reid.poll(self.tracker.identity_version)
+            if self.face_reid is not None
+            else None
+        )
+        if reid_result is not None:
+            face_embeddings = reid_result.embeddings or None
+            face_jpeg = reid_result.context.get("face_jpeg")
+            if "face_area_ratio" in reid_result.context:
+                primary_face_area_ratio = float(
+                    reid_result.context["face_area_ratio"]
+                )
+            required_pipelines = {
+                self.face_reid.sface_pipeline,
+                self.face_reid.arcface_pipeline,
+            }
+            self.face_recognition_trigger.record_result(
+                bool(face_embeddings)
+                and required_pipelines.issubset(face_embeddings)
+            )
 
         if primary is not None:
             crop_box = legacy.crop_primary_user_region(frame, primary["bbox"])
@@ -687,7 +715,7 @@ class OpenCVCameraAdapter:
                     cv2.line(cropped_display, head_pose["nose_2d"],
                              head_pose["direction_end_2d"], (0, 220, 255), 2)
                 if (
-                    self.face_embedding is not None
+                    self.face_reid is not None
                     and face_only_crop.size > 0
                     and self.face_recognition_trigger.should_attempt(
                         face_visible=True,
@@ -698,19 +726,23 @@ class OpenCVCameraAdapter:
                     eye_points = legacy.estimate_eye_centers_from_landmarks(
                         landmarks, crop_w, crop_h, offset_x=x1, offset_y=y1
                     )
-                    face_embedding = self.face_embedding.extract(
-                        face_only_crop, eye_points=eye_points
-                    )
-                    self.face_recognition_trigger.record_result(
-                        face_embedding is not None
-                    )
-                    if (
-                        face_embedding is not None
-                        and bool(self.profile_config.get("store_photos", False))
-                    ):
+                    request_jpeg = None
+                    if bool(self.profile_config.get("store_photos", False)):
                         ok, encoded = cv2.imencode(".jpg", face_only_crop)
                         if ok:
-                            face_jpeg = encoded.tobytes()
+                            request_jpeg = encoded.tobytes()
+                    precise_face_area_ratio = legacy.compute_area_ratio(
+                        face_bbox, frame_width, frame_height
+                    )
+                    self.face_reid.submit(
+                        face_only_crop,
+                        eye_points=eye_points,
+                        generation=self.tracker.identity_version,
+                        context={
+                            "face_area_ratio": precise_face_area_ratio,
+                            "face_jpeg": request_jpeg,
+                        },
+                    )
             else:
                 face_emotion = self.emotion.maybe_update(None, now)
                 eye_contact, head_pose = self.eye_contact.update(None, 0, 0, now)
@@ -731,7 +763,7 @@ class OpenCVCameraAdapter:
                 None, now, timestamp_ms
             )
 
-        if face_bbox is None and self.face_embedding is not None:
+        if face_bbox is None and self.face_reid is not None:
             self.face_recognition_trigger.should_attempt(
                 face_visible=False,
                 identity_version=self.tracker.identity_version,
@@ -769,7 +801,7 @@ class OpenCVCameraAdapter:
         session_id = self._publish_identity_observation(
             primary_present=primary is not None,
             face_area_ratio=primary_face_area_ratio,
-            embedding=face_embedding,
+            embeddings=face_embeddings,
             face_jpeg=face_jpeg,
             monotonic_at=monotonic_now,
             captured_at=now,

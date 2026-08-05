@@ -172,8 +172,8 @@ class Viewer {
     if (Array.isArray(values) && values.length === 7) this.targets.set(values.map(Number));
   }
 
-  setFaceTarget(observation) {
-    this.faceTargetOverlay.observe(observation);
+  setFaceTarget(observation, tracking) {
+    this.faceTargetOverlay.observe(observation, tracking);
   }
 
   resize() {
@@ -540,11 +540,13 @@ function render(state) {
   viewer.setTargets(state.targets);
   (state.targets ?? []).forEach((value, index) => { const el = $(`joint-${index}`); if (el) el.textContent = `${(value * 180 / Math.PI).toFixed(1)}°`; });
   const agent = state.agent ?? {};
+  const output = agent.output ?? {};
   const visionLine = agent.perception?.lines?.B;
   viewer.setFaceTarget(
     visionLine?.available && !visionLine?.stale
       ? visionLine.data?.face_target_screen
       : null,
+    output.face_tracking,
   );
   renderVision(agent.perception);
   renderSpeech(agent.perception);
@@ -552,7 +554,6 @@ function render(state) {
   renderDecision(agent.decision, agent.perception);
   renderChannels(state.channels);
   renderMedia(state);
-  const output = agent.output ?? {};
   const targetSource = state.target_source === 'agent_api_fallback' ? 'Agent API兜底' : 'ROS2';
   $('active-motion').textContent = `动作：${shown(output.active_action)} · ${shown(output.phase)} · 帧 ${shown(output.frame)} · 目标 ${targetSource}`;
   const essential = ['body', 'ears', 'display', 'speaker'];

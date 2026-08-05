@@ -9,10 +9,10 @@
 Agent负责：
 
 - B线：摄像头、人体/主用户、人脸、HSEmotion表情、对视、按人脸面积估算距离、静态手势和遮挡识别。
-- C线：麦克风、VAD、近场语音、ASR、语音情绪、关键词、语义意图、巨响和节拍事件。
+- C线：麦克风、VAD、近场语音、流式/热词ASR、关键词、语义意图、巨响和节拍事件。
 - D线：生产配置默认禁用；网页联调时可显式启用ROS2仿真触摸输入。
 - Coordinator：只采集和标记B/C/D新鲜度，不做决策。
-- User profile：可选的SFace身份识别、30秒+M2自动注册门槛、友好度与熟悉度；私有生物特征只在专用进程和目录中流转。
+- User profile：可选的SFace/ArcFace双栈身份识别、30秒+M2自动注册门槛、旧档案惰性迁移、友好度与熟悉度；私有生物特征只在专用进程和目录中流转。
 - Decision：使用0.3.0规则引擎产生M、E/U/I、判定原因、刺激事件和动作码。
 - Output：读取动作包，播放BVH/表情/音频时间线，按逐动作策略把实时人脸方向叠加到头部pitch/yaw和表情瞳孔，产生7电机目标；可选发布真实ROS2命令。
 - State API：向网页仿真提供只读JSON和B线JPEG。
@@ -30,9 +30,9 @@ Agent不负责：
 ```text
 笔记本摄像头
   -> B线：YOLO + FaceLandmarker + GestureRecognizer + HSEmotion
-  -> 私有SFace特征队列 -> User profile service -> 脱敏身份结果 --┐
+  -> 私有SFace/ArcFace特征队列 -> User profile service -> 脱敏身份结果 --┐
                                                                |
-默认麦克风 -> C线：VAD + SenseVoice + BGE -------------|-> Coordinator
+默认麦克风 -> C线：VAD + Online Paraformer + SeACo + BGE ----|-> Coordinator
                                                         |      |
 D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
                                                    perception_snapshot.json
@@ -61,8 +61,8 @@ D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
 | 进程名 | 职责 |
 |---|---|
 | `user-profile-service` | 用户库唯一写入者；匹配、注册、评分、原子持久化，只返回脱敏摘要 |
-| `line-b-camera` | 摄像头、Face/Gesture/HSEmotion、异步YOLO、可选SFace和标注JPEG |
-| `line-c-audio` | 麦克风采集、VAD、ASR、情绪、关键词和语义意图 |
+| `line-b-camera` | 摄像头、Face/Gesture/HSEmotion、异步YOLO、异步SFace/ArcFace和标注JPEG |
+| `line-c-audio` | 麦克风采集、VAD、流式/热词ASR、关键词和语义意图 |
 | `line-d-physical` | 默认发布D线禁用状态；仿真模式校验并接收ROS2网页触摸包 |
 | `perception-coordinator` | 汇总B/C/D并写感知快照 |
 | `decision-service` | 独占0.3.0规则引擎、写决策快照并发送关系事件 |
@@ -86,14 +86,14 @@ B线内部还会启动独立的 `yolo_process_worker.py`。它只加载Ultralyti
 5. Agent本地HSEmotion ONNX输出 `angry/happy/sad/neutral/fear/disgust/surprise/unknown`。
 6. `solvePnP` 头部yaw/pitch近似判断对视。
 7. MediaPipe GestureRecognizer检测点赞、倒赞、胜利、握拳、张掌、指向和爱你手势；图像统计检测 `cover_camera`。运行链已移除Pose动态手势。
-8. 可选SFace身份识别；首次检测到主用户人脸、主用户切换，或人脸框连续丢失0.5秒后再次出现时识别一次，持续可见期间不重复识别；汇总为统一VisionState并生成网页JPEG。
+8. 可选SFace/InsightFace `buffalo_l` 双栈身份识别；旧SFace命中后把同帧ArcFace特征绑定到原档案，逐步完成无损迁移。首次检测到主用户人脸、主用户切换，或人脸框连续丢失0.5秒后再次出现时异步识别，旧会话的迟到结果会被丢弃；汇总为统一VisionState并生成网页JPEG。
 
 当前执行方式已按旧 `bombu_live_demo.py` 对齐：
 
 - YOLO在独立CPU子进程异步运行，主循环提交当前帧并消费最近完成结果。
 - 摄像头使用原生分辨率和原生采集节奏，不强制设置宽高或分析FPS。
 - `rotation_degrees=0`、`mirror_horizontal=true`：画面只做左右镜像，不上下倒置。
-- 调试绘制只作用于 `cropped_display` 副本；HSEmotion、SFace和静态手势始终读取未画点的干净裁剪。
+- 调试绘制只作用于 `cropped_display` 副本；HSEmotion、SFace、ArcFace和静态手势始终读取未画点的干净裁剪。
 - 非主用户的人脸侦察约5 Hz，YOLO推理尺寸固定为416；主用户继续逐帧维护。
 - 网页画面中主用户为红色粗框，其他人物为绿色细框；人脸有浅色框和中心点。
 - 顶部状态栏还显示静态手势和脱敏身份、友好度、熟悉度。
@@ -132,10 +132,10 @@ C线核心算法位于 `legacy_audio.py`，输入适配与状态发布位于 `ad
 
 - ALSA `arecord`，默认设备 `default`，16 kHz单声道、20 ms块。
 - Silero VAD与近场RMS门槛。
-- 约96 ms语音起点确认、200 ms预卷、约900 ms结束静音。
+- 约96 ms语音起点确认、500 ms环形预卷、约900 ms结束静音。
 - 有效语音最短0.35秒、最长10秒。
-- SenseVoiceSmall本地ASR和语音情绪。
-- 旧关键词变体、巨响和librosa节拍检测。
+- 在线Paraformer按约600 ms音频块输出临时字幕；SeACo Paraformer在句末结合“邦布 伊埃斯”热词输出正式结果。
+- 保守的专名归一化、巨响和librosa节拍检测；临时字幕只用于展示，只有正式结果能触发一次性事件。
 - BGE-small-zh-v1.5中文向量语义分类。
 - ASR结果默认保留5秒，队列繁忙时统计丢弃语句数。
 
@@ -150,7 +150,7 @@ C线核心算法位于 `legacy_audio.py`，输入适配与状态发布位于 `ad
 
 `speech_directed_to_robot` 在旧算法中仍是未完成占位语义，当前不伪造可靠的机器人指向判断。
 
-当前 `asr_device="cpu"`、ASR线程4、VAD线程1。检测到声音但无文本通常表示尚未形成满足起止条件的完整语句，或语句短于0.35秒；应先查看 `asr_status`、`asr_error`、`asr_audio_seconds`、VAD和RMS字段。
+当前 `asr_device="cuda:0"`、ASR线程4、VAD线程1，CUDA不可用会明确进入错误状态而不会静默下载或换模型。Paraformer不提供SenseVoice的语音情绪标签，因此 `speech_emotion="unknown"`。检测到声音但无文本通常表示尚未形成满足起止条件的完整语句，或语句短于0.35秒；应先查看 `asr_status`、`asr_error`、`asr_audio_seconds`、VAD和RMS字段。
 
 ## 6. D线状态
 
@@ -191,7 +191,7 @@ Coordinator只负责采集，不导入规则，也不写决策文件。默认10 
 
 当前服务固定10 Hz调用新版引擎。Coordinator快照超过1.5秒时，决策服务向引擎提供空线路数据并标记 `input_stale=true`。
 
-用户库默认开启。SFace采用事件触发：首次出现、主用户切换，以及人脸框连续丢失0.5秒后再次出现时识别；持续可见期间不会周期性重复提取。若单次特征提取失败，会按1秒间隔限频重试直至成功。已知用户可即时匹配；未知用户只有连续成为主用户至少30秒且期间进入过M2、同时人脸质量达标时才会注册。默认不保存照片。用户库最多20人，满库按最近互动淘汰；友好度事件即时持久化，普通10 Hz互动心跳约每秒批量落盘。档案目录和文件权限分别收紧为0700/0600。
+用户库默认开启。SFace与ArcFace采用事件触发和后台单任务推理：首次出现、主用户切换，以及人脸框连续丢失0.5秒后再次出现时识别；持续可见期间不会周期性重复提取。旧索引中的无版本 `embeddings` 会被视为SFace特征，不会与512维ArcFace跨模型比较；SFace强匹配已有用户后，才把同次ArcFace特征安全绑定到该档案。若单次特征提取失败，会按1秒间隔限频重试直至成功。未知用户只有连续成为主用户至少30秒且期间进入过M2、同时人脸质量达标时才会注册。默认不保存照片。用户库最多20人，满库按最近互动淘汰；友好度事件即时持久化，普通10 Hz互动心跳约每秒批量落盘。档案目录和文件权限分别收紧为0700/0600。
 
 友好度以3.0为中立基线，事件权重由`user_library.FRIENDLINESS_EVENT_CEILINGS`定义。分数低于3.0时，每个权重大于0的正面事件会先让全部历史负面分类贡献消退60%（保留40%），再按原有35%刺激-饱和比例累积该事件自身的正面贡献；允许本次事件直接越过3.0。多个同帧事件严格按`fired_stimuli`顺序逐个处理，一旦分数达到或越过3.0，后续正面事件恢复普通累积，不再消退负面历史。例如由总计-2.0负面贡献形成的1.0分，连续三次`gesture:thumbs_up`后约为`2.305 → 2.853 → 3.090`。
 
@@ -265,9 +265,9 @@ rightear_pitch_link, rightear_roll_link
 
 BVH解析阶段会裁剪到软件关节限制；实际ROS2下发前还会进行机械方向换算和硬件限制裁剪。动作切换默认使用0.35秒平滑混合。
 
-五个明确的环境/来源观察动作会在每次重新激活时生成一套运行时 yaw 变体：`M1U0I0E0`、`M1U0I0E1`、`M1U1I0E0`、`M1U1I0E1`、`M2U1I0E1`。同一动作相邻两次实例强制交换观察起始侧，整条原始 yaw 轨迹按 `0.85–1.15` 随机缩放并限制在±30°；各次转折的原始不对称比例和动作节奏保持不变。只变换 `yaw_link`，pitch、roll、双耳、表情和声音不变；once全段或entry/loop/exit三段共用同一套参数，循环和末帧保持不会中途重抽。`M1U0I1E0`温和找人、`M1U0I1E1`主动邀请关注、`M1U1I1E0`害羞偷看和`M2U1I0E0`生气回应保持各自面向用户的原语义，不参与随机化。
+五个明确的环境/来源观察动作会在每次重新激活时生成一套运行时 yaw 变体：`M1U0I0E0`、`M1U0I0E1`、`M1U1I0E0`、`M1U1I0E1`、`M2U1I0E1`。同一动作相邻两次实例强制交换观察起始侧，整条原始 yaw 轨迹按 `0.85–1.15` 随机缩放并限制在±30°；各次转折的原始不对称比例和动作节奏保持不变。只变换 `yaw_link`，pitch、roll、双耳、表情和声音不变；once全段或entry/loop/exit三段共用同一套参数，循环和末帧保持不会中途重抽。有人脸锚点时，这五个动作的头部会被下游全动作绝对追脸取代，但未进入人脸注视窗口的瞳孔仍使用变体后的原动作方向；没有人脸锚点时头部也保留完整变体。`M1U0I1E0`温和找人、`M1U0I1E1`主动邀请关注、`M1U1I1E0`害羞偷看和`M2U1I0E0`生气回应不参与随机化。
 
-随机 yaw 在静止待机叠加、动作切换混合和面部追随之前应用，因此瞳孔会跟随变化后的环境方向，而有效的人脸窗口仍会朝真人目标接管。生产运行使用系统随机源；测试可注入固定种子。`output_snapshot.json.environment_motion`记录当前动作实例号、是否启用、镜像方向、缩放比例和±30°限制，方便实机复现。
+随机 yaw 在静止待机叠加、动作切换混合和面部追随之前应用，因此瞳孔会在自身人脸窗口外跟随变化后的环境方向，而头部在有人脸锚点时由扩展后的观察策略朝真人接管。生产运行使用系统随机源；测试可注入固定种子。`output_snapshot.json.environment_motion`记录当前动作实例号、是否启用、镜像方向、缩放比例和±30°限制，方便实机复现。
 
 运行时会在BVH原生帧率上检测7轴最大角速度：连续至少0.5秒不超过5°/s时进入静止段，超过8°/s时退出（迟滞避免临界抖动）。非循环动作播完后持续保持末帧，也按零速度终态处理：保持0.5秒后开始混入待机。静止段内按0.2秒 smoothstep 边界渐变，最终姿态最多为 `原动作 × 0.5 + M4U0I0E1待机循环 × 0.5`。待机循环使用连续全局相位并对循环接缝交叉淡化；`M4U0I0E1` 自身、缺失动作、`SAFETY_OVERRIDE` 和 `COMMAND_STOP` 不混合。该逻辑只存在于Agent输出路径，不改写任何BVH。
 
@@ -279,20 +279,23 @@ BVH解析阶段会裁剪到软件关节限制；实际ROS2下发前还会进行�
 
 | 策略 | 动作 |
 |---|---|
-| M1通用尾段小幅追踪 | `M1U0I0E0`、`M1U1I1E1`；在原最后20%窗口之前再提前12帧渐入，最后10%保持40%权重 |
-| M1特殊寻找/邀请 | `M1U0I1E0`、`M1U0I1E1`保留原有高权重寻找/邀请窗口，结束时回落到上述小幅追踪 |
-| 新M1逐动作回看 | `M1U0I0E1`在两次回正时确认用户，`M1U1I0E0`从第44帧开始平滑转向用户并于第83–250帧以0.75权重持续追随，`M1U1I0E1`只在`exit`离开声源时锁脸，`M1U1I1E0`以扩展后的低权重偷看窗口加最终温和锁脸呈现害羞感 |
+| 观察动作全程绝对追脸 | `M1U0I0E0`、`M1U0I0E1`、`M1U0I1E1`、`M1U1I0E0`、`M1U1I0E1`、`M2U1I0E1`；once或entry/loop/exit全程以100%目标权重把pitch/yaw重定向到人脸锚点 |
+| 温和找人 | `M1U0I1E0`保留开头反向搜索；开始转向人脸后持续绝对锁定到动作结束，不再释放回原BVH |
+| 害羞观察 | `M1U1I1E0`保留低权重多次偷看和移开；`M1U1I1E1`保留前段害羞移开，从第219帧开始渐入并于第240帧100%锁脸 |
 | 回应窗口或回应循环 | `M2U0I0E0`、`M2U0I0E1`、`M2U0I1E0`、`M2U0I1E1`、`M2U1I1E0`、`M2U1I1E1` |
 | 生气回应全程锁脸 | `M2U1I0E0`；不使用环境随机 yaw，全动作以0.90目标权重朝向用户，瞳孔优先锁定人脸；动作开始时沿用首次捕获和切换平滑渐入 |
 | 触摸安全门控的低权重追踪 | `M3U0I1E1`、`M3U1I1E0`；只允许肚子或左右手触摸，头部/脸颊/后脑等触摸不转头 |
+| 待机 | `M4U0I0E1` 全程绝对追脸；`M4U1I0E1` 不安待机以0.45强度周期看人/轻微移开，参考目标仍实时更新 |
 | 半梦半醒/陪伴/偷看 | `M4U0I1E0`、`M4U0I1E1`、`M4U1I1E0`、`M4U1I1E1` |
-| 显式关闭 | `M2U1I0E1`、`M3U0I0E0`、`M3U0I0E1`、`M3U0I1E0`、`M3U1I0E0`、`M3U1I0E1`、`M3U1I1E1`、`M4U0I0E0`、`M4U0I0E1`、`M4U1I0E0`、`M4U1I0E1` |
+| 显式关闭 | `M3U0I0E0`、`M3U0I0E1`、`M3U0I1E0`、`M3U1I0E0`、`M3U1I0E1`、`M3U1I1E1`、`M4U0I0E0`、`M4U1I0E0` |
 
-其中“温和找人”按搜索反方向、转向人脸、锁定、释放四段重定向；谨慎/害羞动作只在原动画看回用户的窗口追踪；安静/犹豫陪伴会周期性移开视线，避免持续凝视。所有按动作帧定义的有限锁脸窗口都在原边界前后各扩展12帧（约0.5秒），开放到动作末尾的窗口提前12帧开始；完整 phase 锁脸和全动作锁脸保持不变。当前动作库的8个M1均已有BVH；`M1U1I1E1` 使用提前12帧开始的通用尾段小幅追踪。有效人脸框的中心先换算为相机射线误差，再叠加相机采集时刻插值得到的最终命令头姿，形成机器人基座坐标系中的绝对角向锚点；因此头部转动的目标是把人脸框移到画面中心，而不是把相机射线误差误当成绝对头角。锚点先做0.35秒滤波，输出层再以0.45秒临界阻尼连续跟随；yaw最大45°/s、pitch最大30°/s，0.8°以内的目标抖动不触发新跟随。首次捕获用0.25秒渐入；连续可见的track切换以及丢脸后重新捕获都保持当前权重并平滑转向新锚点。人脸框丢失后无限保持上次角向锚点，直到重新捕获；不会按时间回到原BVH。目标限制为yaw ±25°、pitch ±22°。`SAFETY_OVERRIDE` 与 `COMMAND_STOP` 不添加面部追踪，并立即清空锚点及滞后状态。
+九个观察动作（全部8个M1加`M2U1I0E1`）现在都有头部人脸跟随：上述6个动作全程绝对追脸；温和找人保留反向搜索；两种害羞动作保留刻意移开。其余按动作帧定义的有限锁脸窗口仍在原边界前后各扩展12帧（约0.5秒），开放到动作末尾的窗口提前12帧开始。锚点先做0.35秒滤波，输出层再以0.45秒临界阻尼连续跟随；yaw最大45°/s、pitch最大30°/s，0.8°以内的目标抖动不触发新跟随。首次捕获用0.25秒渐入；连续可见的track切换以及丢脸后重新捕获都保持当前权重并平滑转向新锚点。人脸框丢失后无限保持上次锚点，直到重新捕获；不会按时间回到原BVH。目标限制保持yaw ±25°、pitch ±22°。`SAFETY_OVERRIDE` 与 `COMMAND_STOP` 不添加面部追踪，并立即清空锚点及滞后状态。
 
-当前没有电机编码器、人脸深度或整机世界位姿反馈，所以这里固定的是“最终命令头姿 + 相机射线”估算出的机器人基座角向位置，不是房间世界坐标中的三维点。只转头时可以持续朝向原人脸方向；若整个机器人底座被移动，旧锚点会随底座坐标系一起移动，重新检测到人脸后才会校正。
+相机坐标模式必须显式配置。当前笔记本摄像头使用 `camera_coordinate_frame="fixed_robot_base"`：射线从配置的固定相机原点出发，不叠加采集时的头部姿态；Agent生成 `target_point_robot_base_m`，再按URDF关节链和面屏-25°安装外参反解pitch/yaw，目标是使“面屏上边中点”的法线穿过该三维点。安装头部相机后改为 `head_mounted_screen`，该模式才会用采集时头姿把相机射线转到机器人基座系。
 
-`EyeGazeController` 在每帧从三种注视来源中择一。人脸追踪窗口有效时优先锁定用户，复用上述角向锚点、目标滤波、首次捕获、无限丢脸保持和平滑切换结果；M1尾段的头部追踪权重达到0.4时，眼睛已达到完整人脸注视幅度。新M1使用独立的头部/眼神窗口，因此眼睛可以先于头部确认用户；`M1U1I1E0`六次偷看时眼神权重为0.28、头部仅0.12，最后分别提升到0.40/0.35。`M1U0I1E0` 的`search-away`阶段仍跟随原动画观察方向，从`search-turn-to-face`开始切换为用户锁定。
+当前仍没有人脸深度、整机世界位姿或电机编码器反馈：0.65米是用于方向可视化和几何解算的参考距离，不是测得的人脸深度。若整个机器人底座或固定外部相机被移动，需重新标定 `fixed_camera_origin_robot_base_m`。`output.face_tracking` 会输出蓝球点、几何残差、可达性和pitch/yaw限位状态。
+
+`EyeGazeController` 在每帧从三种注视来源中择一。头部窗口扩展没有同步扩展瞳孔窗口：瞳孔继续使用修改前的逐动作分段策略，人脸注视窗口有效时才复用上述角向锚点、目标滤波、首次捕获、无限丢脸保持和平滑切换结果；其余时间在观察动作中跟随原BVH方向。新M1继续使用独立的眼神窗口，`M1U1I1E0`六次偷看时眼神权重为0.28、头部仅0.12，最后分别提升到0.40/0.35。`M1U0I1E0` 的`search-away`阶段仍跟随原动画观察方向，从`search-turn-to-face`开始切换为用户锁定；头部在找到用户后保持锁定，但瞳孔不会因此变成全程锁脸。
 
 尚未建立人脸锚点或锚点已被安全动作清空时，全部8个M1以及 `M2U1I0E1` 按当前原动画头部姿态移动瞳孔：`x = -yaw_deg × 1.4`，限于±18像素；`y = -pitch_deg × 0.7`，限于±10像素。这样左右转头、抬头和低头观察环境时，视线与动作方向一致。人脸框暂时丢失但锚点仍有效时，包含人脸窗口的动作继续使用上次锚点；动作策略本身关闭人脸窗口时仍按各动作既有的回中或原动画注视规则执行。`M4U1I1E0` 装睡偷看只保留原有的人脸追踪窗口，不额外跟随动画头部。缺少BVH、`SAFETY_OVERRIDE`、`COMMAND_STOP` 或禁用注视时同样回中。
 
@@ -399,7 +402,7 @@ right_pitch= +degrees(rightear_pitch_link)
 
 ## 12. 本地模型、CUDA和媒体环境
 
-本次0.3.0视觉运行模型均在当前目录，运行时不会自动下载：
+本次0.3.0感知运行模型均在当前目录，运行时不会自动下载：
 
 - `models/legacy_vision/yolov8n.pt`
 - `models/legacy_vision/face_landmarker.task`
@@ -407,7 +410,9 @@ right_pitch= +degrees(rightear_pitch_link)
 - `models/legacy_vision/enet_b2_7.onnx`
 - `models/deepface/.deepface/weights/face_recognition_sface_2021dec.onnx`
 - `models/deepface/.deepface/weights/centerface.onnx`
-- `models/SenseVoiceSmall/model.pt`
+- `models/insightface/models/buffalo_l/*.onnx`
+- `models/paraformer-online/model.pt`
+- `models/seaco-paraformer-hotword/model.pt`
 - `models/bge-small-zh-v1.5/model.safetensors`
 
 环境说明：
@@ -417,10 +422,10 @@ right_pitch= +degrees(rightear_pitch_link)
 - CUDA/cuDNN：运行库位于 `.venv/lib/python3.12/site-packages/nvidia`。
 - XLA `libdevice`：位于 `.local/cuda/nvvm/libdevice/libdevice.10.bc`。
 - Matplotlib Axes3D：虚拟环境通过本地 `mpl_toolkits` 优先级修复系统包冲突。
-- TensorFlow/DeepFace可使用RTX 3070 Ti和cuDNN。
-- YOLO使用旧版独立CPU worker；SenseVoice当前也配置为CPU。
+- TensorFlow/DeepFace可使用本机CUDA和cuDNN；ArcFace优先使用ONNX Runtime CUDA provider。
+- YOLO使用旧版独立CPU worker；两阶段Paraformer配置为RTX 5080上的 `cuda:0`。
 - MediaPipe TFLite使用CPU/XNNPACK。
-- PyTorch仍是CPU构建，以保持旧识别环境兼容性。
+- PyTorch锁定CUDA 13.0构建；ONNX Runtime同时保留CPU provider作为显式后备。
 
 直接在普通终端执行 `ffmpeg` 可能找不到命令，因为它是Agent局部部署；通过 `./start.sh` 启动时会自动可用。
 
@@ -432,12 +437,12 @@ right_pitch= +degrees(rightear_pitch_link)
 |---|---|
 | `[paths]` | 动作库只读路径、runtime写入目录和私有用户库目录 |
 | `[camera]` | 启用、设备、镜像/旋转、模型、JPEG质量和重连退避 |
-| `[audio_input]` | ALSA设备、采样、VAD/ASR、模型、线程和语句时长 |
-| `[user_library]` | 身份功能开关、是否存照片、容量、匹配/注册门槛、SFace人脸框重现触发/失败重试和结果TTL |
+| `[audio_input]` | ALSA设备、采样、VAD、在线/热词ASR模型、热词、GPU、线程和语句时长 |
+| `[user_library]` | 身份功能开关、照片策略、容量、SFace/ArcFace pipeline、惰性迁移、匹配/注册门槛和结果TTL |
 | `[physical_input]` | D线生产默认、仿真topic、发布频率和0.5秒输入超时 |
 | `[coordinator]` | 汇总频率、B/C/D TTL与快照心跳 |
 | `[decision]` | 决策调用频率和输入TTL；其余字段为保留项 |
-| `[face_tracking]` | 逐动作人脸跟踪、基座角向锚点、目标滤波、头部角度限制和瞳孔像素限制 |
+| `[face_tracking]` | 固定/随头相机坐标模式、面屏法线逆解、逐动作人脸跟踪、目标滤波、头部角度限制和瞳孔像素限制 |
 | `[output]` | 硬件门、播放/发布频率、静止段待机混合、滤波、限制前过渡和各输出topic |
 | `[api]` | 只读HTTP监听地址和端口 |
 | `[supervisor]` | 子进程重启退避和关停超时 |
@@ -474,10 +479,10 @@ device = "default"  # 或 plughw:CARD=...,DEV=...
 ```bash
 cd Agent
 uv sync --extra test
-git lfs pull  # 仓库中的SenseVoice/BGE等大模型若仍是约130字节指针，必须先拉取
+git lfs pull  # 仓库中的ASR/ArcFace/BGE等大模型若仍是约130字节指针，必须先拉取
 ```
 
-`uv.lock` 已锁定 Python 3.12 依赖和 `onnxruntime==1.27.0`。本次新增的YOLO、GestureRecognizer、HSEmotion、SFace和CenterFace模型均已放入 `models/`；运行适配器发现模型缺失时会明确报错并重连，不会在运行过程中静默下载到用户主目录。
+`uv.lock` 已锁定 Python 3.12、CUDA 13.0 PyTorch、`onnxruntime-gpu==1.27.0`和InsightFace。YOLO、GestureRecognizer、HSEmotion、SFace、`buffalo_l`、两套Paraformer和BGE均位于 `models/`；来源与固定revision见 `models/MODEL_SOURCES.md`。运行适配器发现模型缺失时会明确报错，不会在运行过程中静默下载到用户主目录。
 
 ### 标准软件运行
 
@@ -663,7 +668,7 @@ arecord -D default -f S16_LE -r 16000 -c 1 -d 3 /tmp/mic-test.wav
 
 ### 检测到语音但没有文本
 
-查看 `asr_status/asr_error/asr_audio_seconds`。讲话时间应超过0.35秒，并在结束后留出静音让分段器封口。首次加载SenseVoice需要数秒。
+查看 `asr_status/asr_error/asr_audio_seconds`。讲话时间应超过0.35秒，并在结束后留出静音让分段器封口。首次把两套Paraformer与BGE载入GPU需要一些时间。
 
 ### `Address already in use`
 
@@ -696,8 +701,8 @@ ffmpeg是项目局部部署，只由 `start.sh` 注入PATH。Agent运行时可�
 | `supervisor.py` | 多进程启动、重启和安全关停 |
 | `adapters/camera.py` | B线运行适配、网页JPEG和异步YOLO客户端 |
 | `adapters/yolo_process_worker.py` | 独立YOLO CPU推理进程 |
-| `legacy_vision.py` | B线视觉算法、HSEmotion和SFace特征提取 |
-| `adapters/audio.py` / `asr.py` | C线采集、状态和异步ASR |
+| `legacy_vision.py` / `face_reid.py` | B线视觉算法、HSEmotion和异步SFace/ArcFace特征提取 |
+| `adapters/audio.py` / `asr.py` | C线采集、状态和异步双阶段ASR |
 | `legacy_audio.py` | 旧C线算法与语义锚点 |
 | `adapters/physical.py` | D线禁用默认、ROS2仿真包校验、超时和未来真实外设接口 |
 | `coordinator.py` | B/C/D汇总和TTL |
