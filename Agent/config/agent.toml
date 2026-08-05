@@ -162,6 +162,12 @@ gaze_publish_fps = 30.0
 ear_filter_seconds = 0.10
 ear_transition_seconds = 0.08
 motion_blend_seconds = 0.35
+# Final pitch/roll/yaw joint-space vector limit. It is applied after BVH,
+# idle overlay, action blending, face tracking and touch offsets. The 180 deg/s
+# cap preserves 99.9% of authored internal BVH edges while suppressing outliers.
+# A scheduler stall never authorizes more than max_step_seconds of catch-up.
+head_max_angular_speed_degrees_per_second = 180.0
+head_velocity_limit_max_step_seconds = 0.02
 # Each activation of a confirmed environment/source-observation action gets
 # one yaw profile. Consecutive instances of the same action swap sides; the
 # profile remains fixed across once or entry/loop/exit playback.
