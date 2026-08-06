@@ -5,8 +5,8 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source /opt/ros/jazzy/setup.bash
 set -u
 
-if [[ ! -f "$ROOT/dist/index.html" ]]; then
-  echo "缺少 dist/index.html，请先在仿真目录执行 npm install && npm run build" >&2
+if [[ ! -f "$ROOT/dist/index.html" || ! -f "$ROOT/dist/expression.html" ]]; then
+  echo "缺少完整网页构建，请先在仿真目录执行 npm install && npm run build" >&2
   exit 1
 fi
 

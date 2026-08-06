@@ -22,6 +22,9 @@ esp32_serial_node:
     # Host-to-device output stream. These commands are independent from microphone upload.
     display_command_topic: esp32/display_command
     speaker_command_topic: esp32/speaker_command
+    # MAX98357A is driven by raspi_audio_node. Keep the ESP32 microphone/display,
+    # but do not let this node consume the same speaker command or send speaker PCM.
+    enable_speaker_output: false
     test_image_path: ""
     test_audio_path: ""
     panel_width: 96

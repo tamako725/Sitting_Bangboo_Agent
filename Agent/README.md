@@ -15,11 +15,11 @@ Agent负责：
 - User profile：可选的SFace身份识别、30秒+M2自动注册门槛、友好度与熟悉度；私有生物特征只在专用进程和目录中流转。
 - Decision：使用0.3.0规则引擎产生M、E/U/I、判定原因、刺激事件和动作码。
 - Output：读取动作包，播放BVH/表情/音频时间线，按逐动作策略把实时人脸方向叠加到头部pitch/yaw和表情瞳孔，产生7电机目标；可选发布真实ROS2命令。
-- State API：向网页仿真提供只读JSON和B线JPEG。
+- State API：向网页仿真提供只读JSON和B线JPEG，并通过鉴权POST接收远程C线状态。
 
 Agent不负责：
 
-- 网页中的动作选择，以及任意或生产传感器数据注入；仅支持显式开启的、固定协议的ROS2网页触摸仿真。
+- 网页中的动作选择，以及任意传感器数据注入；只接受鉴权、校验和去重后的远程C线固定协议，以及显式开启的ROS2网页触摸仿真。
 - 绕过决策直接执行任意动作的HTTP控制接口。
 - 修改、补全或自动迁移动作集资源。
 - D线硬件识别；必须另行实现适配器后才能启用。
@@ -321,7 +321,7 @@ M1在20秒互动窗口内保持M1，不因单次动作结束而提前切换到M4
 | 输出 | 默认topic | `String.data` | 频率/触发 |
 |---|---|---|---|
 | 身体3电机 | `/body_control/target` | `yaw roll pitch`，弧度 | 100 Hz |
-| 双耳4电机 | `/ear_servo/target` | `left_roll left_pitch right_roll right_pitch duration`，角度 | 10 Hz |
+| 双耳4电机 | `/ear_servo/target` | `left_roll left_pitch right_roll right_pitch duration`，角度 | 100 Hz |
 | 表情屏 | `/esp32/display_command` | `image <PNG绝对路径>`、`lottie <JSON绝对路径> <帧号>` 或 `clear` | 变化时，最高30 Hz |
 | 双眼注视 | `/esp32/gaze_command` | `gaze <left_x> <left_y> <right_x> <right_y>`，最终面屏像素 | 30 Hz持续发布 |
 | 扬声器 | `/esp32/speaker_command` | `play <MP3绝对路径>` 或 `stop` | 动作变化或退出时 |
@@ -434,14 +434,15 @@ right_pitch= -5.80 + degrees(rightear_pitch_link)
 |---|---|
 | `[paths]` | 动作库只读路径、runtime写入目录和私有用户库目录 |
 | `[camera]` | 启用、设备、镜像/旋转、模型、JPEG质量和重连退避 |
-| `[audio_input]` | ALSA设备、采样、VAD/ASR、模型、线程和语句时长 |
+| `[audio_input]` | 本地ALSA或远程HTTP后端、采样、VAD/ASR、模型、线程和语句时长 |
 | `[user_library]` | 身份功能开关、是否存照片、容量、匹配/注册门槛、SFace人脸框重现触发/失败重试和结果TTL |
 | `[physical_input]` | D线生产默认、仿真topic、发布频率和0.5秒输入超时 |
 | `[coordinator]` | 汇总频率、B/C/D TTL与快照心跳 |
 | `[decision]` | 决策调用频率和输入TTL；其余字段为保留项 |
 | `[face_tracking]` | 逐动作人脸跟踪、基座角向锚点、目标滤波、头部角度限制和瞳孔像素限制 |
+| `[touch_interaction]` | M3触摸位置对应的靠近、回避与姿态平滑策略 |
 | `[output]` | 硬件门、播放/发布频率、静止段待机混合、滤波、限制前过渡和各输出topic |
-| `[api]` | 只读HTTP监听地址和端口 |
+| `[api]` | HTTP监听地址、端口、远程C线开关、Token环境变量和请求体上限 |
 | `[supervisor]` | 子进程重启退避和关停超时 |
 
 摄像头选择示例：
@@ -558,7 +559,7 @@ ros2 topic echo /bangboo/simulation/physical_input
 | `decision_snapshot.json` | Decision service | M、E/U/I、动作、事件和输入时效 |
 | `output_snapshot.json` | Output service | 实例ID、软件/硬件模式、BVH阶段、环境观察随机参数、7轴目标、`face_tracking`目标状态、四轴 `gaze` 像素偏移、`touch_interaction`触摸位置响应、结构化 `display` 表情状态和音频；PNG继续提供兼容字段 `expression_path` |
 
-只读HTTP服务默认监听 `127.0.0.1:8878`：
+HTTP服务使用配置中的地址和端口（当前为 `0.0.0.0:8878`）：
 
 | 方法与路径 | 内容 |
 |---|---|
@@ -568,6 +569,7 @@ ros2 topic echo /bangboo/simulation/physical_input
 | `GET /api/v1/output` | 输出快照 |
 | `GET /api/v1/actions` | 32个动作标签的只读资源摘要 |
 | `GET /api/v1/vision-frame` | 最新B线 `image/jpeg` |
+| `POST /api/v1/perception/audio` | 鉴权接收远程C线AudioState，返回202 |
 
 示例：
 
@@ -578,7 +580,23 @@ curl -s http://127.0.0.1:8878/api/v1/decision | python3 -m json.tool
 curl -s http://127.0.0.1:8878/api/v1/output | python3 -m json.tool
 ```
 
-Agent API没有POST控制接口，不能通过它选择动作、写入决策或绕过硬件安全门。D线联调输入只经由显式启用的ROS2仿真后端。
+远程C线启动前必须设置Token；没有Token时POST端点返回503：
+
+```bash
+export BANGBOO_AUDIO_TOKEN='替换为足够长的随机值'
+./start.sh
+```
+
+客户端使用 `Authorization: Bearer ...`，并为每次启动生成新的 `session_id`，在同一会话内严格递增 `sequence`。示例：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8878/api/v1/perception/audio \
+  -H "Authorization: Bearer $BANGBOO_AUDIO_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"source":"laptop","session_id":"boot-1","sequence":1,"state":{"speech_detected":false,"asr_text":"你好邦布","keyword":"hello","semantic_intent":"greeting","semantic_intent_confidence":0.95},"event_counters":{"keyword_just_detected":1}}'
+```
+
+服务端用树莓派接收时刻设置C线新鲜度，并按 `source + session_id + sequence` 拒绝重复包。该POST只能写入感知C线，不能选择动作、写入决策或绕过硬件安全门。D线联调输入仍只经由显式启用的ROS2仿真后端。
 
 ## 16. 与网页仿真联调
 
@@ -708,7 +726,7 @@ ffmpeg是项目局部部署，只由 `start.sh` 注入PATH。Agent运行时可�
 | `user_library.py` / `profile_service.py` | 私有用户库、注册/匹配/评分与唯一写入进程 |
 | `motion.py` | 动作库扫描、BVH转换、阶段播放和表情映射 |
 | `output_service.py` | 7轴换算、滤波、ROS2/表情/音频输出 |
-| `api.py` | 只读HTTP状态和视觉帧 |
+| `api.py` | HTTP状态、视觉帧和鉴权远程C线输入 |
 | `state_io.py` | 原子JSON与变化感知写入 |
 | `config/agent.toml` | 当前运行配置 |
 | `tests/test_agent.py` | 资源、决策、安全、输出和接口回归测试 |

@@ -11,6 +11,7 @@ from pathlib import Path
 import signal
 import subprocess
 import threading
+from collections import deque
 import time
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -21,6 +22,7 @@ JOINT_NAMES = (
     "pitch_link", "roll_link", "yaw_link", "leftear_pitch_link",
     "leftear_roll_link", "rightear_pitch_link", "rightear_roll_link",
 )
+EAR_AXES = ("left_roll", "left_pitch", "right_roll", "right_pitch")
 JOINT_LIMITS = {
     "pitch_link": (-0.5235987756, 0.7853981634),
     "roll_link": (-0.5235987756, 0.5235987756),
@@ -36,6 +38,7 @@ TOPICS = {
     "display": "/esp32/display_command",
     "speaker": "/esp32/speaker_command",
 }
+EAR_STATUS_TOPIC = "/ear_servo/status"
 TOUCH_INPUT_TOPIC = "/bangboo/simulation/physical_input"
 TOUCH_AREAS = (
     "cheek_left", "cheek_right", "head_top", "head_back_left", "head_back_right",
@@ -99,6 +102,38 @@ def ears_to_model(payload: str) -> tuple[dict, dict, float | None]:
     return physical, model, transition
 
 
+def parse_ear_status(payload: str) -> dict:
+    """Parse the ear controller's key=value status without depending on log text."""
+    values = {}
+    for token in payload.split():
+        key, separator, value = token.partition("=")
+        if separator and key:
+            values[key] = value
+
+    def finite(name: str) -> float | None:
+        raw = values.get(name)
+        if raw is None:
+            return None
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError(f"{name} is not finite")
+        return value
+
+    positions = {axis: finite(f"{axis}_position") for axis in EAR_AXES}
+    servo_targets = {axis: finite(f"{axis}_target") for axis in EAR_AXES}
+    if not any(value is not None for value in positions.values()):
+        raise ValueError("status contains no servo positions")
+    return {
+        "mode": values.get("mode"),
+        "armed": values.get("armed") == "true",
+        "fault_latched": values.get("fault_latched") == "true",
+        "startup_home_complete": values.get("startup_home_complete") == "true",
+        "positions_degree": positions,
+        "servo_targets_degree": servo_targets,
+        "currents_raw": {axis: finite(f"{axis}_current") for axis in EAR_AXES},
+    }
+
+
 def resolve_asset(root: Path | tuple[Path, ...], candidate: str, suffix: str) -> Path:
     path = Path(candidate).expanduser().resolve(strict=True)
     roots = (root,) if isinstance(root, Path) else root
@@ -154,30 +189,62 @@ def load_lottie_metadata(path: Path) -> dict:
 
 
 class HostAudioPlayer:
-    def __init__(self, enabled: bool):
+    def __init__(self, enabled: bool, device: str | None = None):
         self.enabled = enabled
+        self.device = device
         self.process: subprocess.Popen | None = None
         self.lock = threading.Lock()
+        self.condition = threading.Condition(self.lock)
+        self.pending: deque[Path] = deque()
         self.error: str | None = None
+        self.worker = threading.Thread(
+            target=self._playback_loop, name="host-audio-player", daemon=True)
+        self.worker.start()
 
     def play(self, path: Path) -> None:
-        with self.lock:
-            self._stop_locked()
+        with self.condition:
             if not self.enabled:
                 return
-            try:
-                self.process = subprocess.Popen(
-                    ["gst-play-1.0", "--no-interactive", "--quiet", str(path)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                self.error = None
-            except OSError as error:
-                self.error = f"{type(error).__name__}: {error}"
+            # A speaker command is latest-wins. Never accumulate stale prompts.
+            self.pending.clear()
+            self._stop_locked()
+            self.pending.append(path)
+            self.condition.notify()
 
     def stop(self) -> None:
-        with self.lock:
+        with self.condition:
+            self.pending.clear()
             self._stop_locked()
+
+    def _command(self, path: Path) -> list[str]:
+        command = ["gst-play-1.0", "--no-interactive", "--quiet"]
+        if self.device:
+            command.extend(["--audiosink", f"alsasink device={self.device}"])
+        command.append(str(path))
+        return command
+
+    def _playback_loop(self) -> None:
+        while True:
+            with self.condition:
+                while not self.pending:
+                    self.condition.wait()
+                path = self.pending.popleft()
+                try:
+                    self.process = subprocess.Popen(
+                        self._command(path), stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    process = self.process
+                    self.error = None
+                except OSError as error:
+                    self.error = f"{type(error).__name__}: {error}"
+                    self.process = None
+                    continue
+            process.wait()
+            with self.condition:
+                if self.process is process:
+                    self.process = None
 
     def _stop_locked(self) -> None:
         if self.process is None:
@@ -205,6 +272,11 @@ class SimulationState:
         self.ears_physical = {name: 0.0 for name in
                               ("left_roll", "left_pitch", "right_roll", "right_pitch")}
         self.ear_transition_seconds = None
+        self.ear_feedback = {
+            "received": False, "count": 0, "monotonic_at": None,
+            "received_at": None, "payload": None, "error": None,
+            "positions_degree": {}, "servo_targets_degree": {}, "currents_raw": {},
+        }
         self.channels = {name: {"received": False, "count": 0, "monotonic_at": None,
                                 "payload": None, "error": None} for name in TOPICS}
         self.expression_path: Path | None = None
@@ -325,6 +397,29 @@ class SimulationState:
         except Exception as error:
             with self.lock:
                 self._channel("ears", payload, f"{type(error).__name__}: {error}")
+
+    def update_ear_status(self, payload: str) -> None:
+        try:
+            status = parse_ear_status(payload)
+            with self.lock:
+                self.ear_feedback.update(status)
+                self.ear_feedback.update({
+                    "received": True,
+                    "count": self.ear_feedback["count"] + 1,
+                    "monotonic_at": time.monotonic(),
+                    "received_at": time.time(),
+                    "payload": payload,
+                    "error": None,
+                })
+        except Exception as error:
+            with self.lock:
+                self.ear_feedback.update({
+                    "count": self.ear_feedback["count"] + 1,
+                    "monotonic_at": time.monotonic(),
+                    "received_at": time.time(),
+                    "payload": payload,
+                    "error": f"{type(error).__name__}: {error}",
+                })
 
     def update_display(self, payload: str) -> None:
         try:
@@ -482,6 +577,21 @@ class SimulationState:
                 if fallback is not None:
                     targets = fallback
                     target_source = "agent_api_fallback"
+            ear_feedback = dict(self.ear_feedback)
+            ear_feedback["positions_degree"] = dict(
+                self.ear_feedback["positions_degree"])
+            ear_feedback["servo_targets_degree"] = dict(
+                self.ear_feedback["servo_targets_degree"])
+            ear_feedback["currents_raw"] = dict(self.ear_feedback["currents_raw"])
+            ear_feedback["topic"] = EAR_STATUS_TOPIC
+            ear_feedback["age_seconds"] = (
+                None if self.ear_feedback["monotonic_at"] is None
+                else round(max(0.0, now - self.ear_feedback["monotonic_at"]), 3)
+            )
+            ear_feedback["fresh"] = (
+                ear_feedback["age_seconds"] is not None
+                and ear_feedback["age_seconds"] < ROS_CHANNEL_FRESH_SECONDS
+            )
             return {
                 "schema_version": 1, "updated_at": time.time(),
                 "joint_names": list(JOINT_NAMES),
@@ -490,6 +600,7 @@ class SimulationState:
                 "physical_inputs": {"body_rad": dict(self.body_physical),
                                     "ears_degree": dict(self.ears_physical),
                                     "ear_transition_seconds": self.ear_transition_seconds},
+                "ear_feedback": ear_feedback,
                 "touch_input": touch_input,
                 "channels": channels,
                 "expression": {
@@ -529,6 +640,8 @@ def create_ros_node(state: SimulationState):
             super().__init__("bangboo_web_simulation_receiver")
             self.create_subscription(String, TOPICS["body"], lambda msg: state.update_body(msg.data), 10)
             self.create_subscription(String, TOPICS["ears"], lambda msg: state.update_ears(msg.data), 10)
+            self.create_subscription(
+                String, EAR_STATUS_TOPIC, lambda msg: state.update_ear_status(msg.data), 10)
             self.create_subscription(String, TOPICS["display"], lambda msg: state.update_display(msg.data), 10)
             self.create_subscription(String, TOPICS["speaker"], lambda msg: state.update_speaker(msg.data), 10)
             self.touch_publisher = self.create_publisher(String, TOUCH_INPUT_TOPIC, 10)
@@ -919,21 +1032,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8890)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-host-audio", action="store_true")
+    parser.add_argument(
+        "--audio-device",
+        help=("ALSA playback device used by host audio, for example "
+              "plughw:CARD=MAX98357A,DEV=0"),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     web_root, action_root = Path(args.web_root).resolve(), Path(args.action_root).resolve()
-    if not (web_root / "index.html").is_file():
-        raise SystemExit(f"web build not found: {web_root / 'index.html'}")
+    missing_pages = [
+        page for page in ("index.html", "expression.html")
+        if not (web_root / page).is_file()
+    ]
+    if missing_pages:
+        raise SystemExit(f"web build not found: {', '.join(missing_pages)}")
     if not action_root.is_dir():
         raise SystemExit(f"action library not found: {action_root}")
 
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
 
-    audio = HostAudioPlayer(not args.no_host_audio)
+    audio = HostAudioPlayer(not args.no_host_audio, args.audio_device)
     state = SimulationState(action_root, audio)
     context = WebContext(state, args.agent_api)
     rclpy.init(args=None)
@@ -961,11 +1083,12 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGINT, request_stop); signal.signal(signal.SIGTERM, request_stop)
     url = f"http://{args.host}:{args.port}"
+    browser_url = f"{url}/expression.html"
     print(f"[simulation] web={url}", flush=True)
-    print("[simulation] receiving " + ", ".join(TOPICS.values()), flush=True)
+    print("[simulation] receiving " + ", ".join((*TOPICS.values(), EAR_STATUS_TOPIC)), flush=True)
     print(f"[simulation] publishing touch input {TOUCH_INPUT_TOPIC}", flush=True)
     if not args.no_browser:
-        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.4, lambda: webbrowser.open(browser_url)).start()
     try:
         while not context.stopping:
             httpd.handle_request()

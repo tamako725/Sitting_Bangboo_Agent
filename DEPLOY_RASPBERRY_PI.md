@@ -11,6 +11,10 @@ cd /home/onana/Desktop/Sitting_Bangboo_Agent
 ./start_all.sh
 ```
 
+该模式默认同时启动 CSI 摄像头、远程语音 C 线接收、D 线网页触摸、Agent、API
+和网页仿真，不向实体电机下发动作。远程语音 Token 会从
+`~/.config/bangboo/audio.env` 自动加载（如果当前环境尚未显式设置）。
+
 真机模式（要求 `can0` 已经是 UP；会启动三个电机、耳朵 CAN 和 ESP32）：
 
 ```bash

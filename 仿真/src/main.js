@@ -54,6 +54,12 @@ const M_REASON_LABELS = {
   M2: "检测到非接触互动信号",
 };
 const STATE_POLL_INTERVAL_MS = 20;
+const EAR_AXES = {
+  left_roll: '左耳横滚',
+  left_pitch: '左耳俯仰',
+  right_roll: '右耳横滚',
+  right_pitch: '右耳俯仰',
+};
 let expressionDisplay = null;
 
 class Viewer {
@@ -211,6 +217,167 @@ try {
     load() { return Promise.reject(error); },
   };
 }
+
+class EarTrackingChart {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.context = canvas.getContext('2d');
+    this.axis = 'left_pitch';
+    this.windowSeconds = 12;
+    this.samples = [];
+    this.lastFeedbackCount = -1;
+    document.querySelectorAll('[data-ear-axis]').forEach((button) => {
+      button.addEventListener('click', () => this.setAxis(button.dataset.earAxis));
+    });
+    new ResizeObserver(() => this.draw()).observe(canvas.parentElement);
+  }
+
+  setAxis(axis) {
+    if (!EAR_AXES[axis]) return;
+    this.axis = axis;
+    document.querySelectorAll('[data-ear-axis]').forEach((button) => {
+      button.classList.toggle('active', button.dataset.earAxis === axis);
+    });
+    this.updateValues();
+    this.draw();
+  }
+
+  update(state) {
+    const feedback = state.ear_feedback ?? {};
+    const command = state.physical_inputs?.ears_degree ?? {};
+    const commandFresh = Boolean(state.channels?.ears?.fresh);
+    if (feedback.received && feedback.count !== this.lastFeedbackCount) {
+      this.lastFeedbackCount = feedback.count;
+      const timestamp = Number(feedback.received_at) || Date.now() / 1000;
+      const actual = feedback.positions_degree ?? {};
+      const commandValues = {};
+      const actualValues = {};
+      Object.keys(EAR_AXES).forEach((axis) => {
+        commandValues[axis] = commandFresh && Number.isFinite(Number(command[axis]))
+          ? Number(command[axis]) : null;
+        actualValues[axis] = Number.isFinite(Number(actual[axis])) ? Number(actual[axis]) : null;
+      });
+      this.samples.push({ timestamp, command: commandValues, actual: actualValues });
+      const cutoff = timestamp - this.windowSeconds;
+      while (this.samples.length > 1 && this.samples[0].timestamp < cutoff) this.samples.shift();
+    }
+
+    if (feedback.error) {
+      setStatus($('ear-feedback-status'), '反馈格式错误', 'bad');
+    } else if (feedback.fresh && !commandFresh) {
+      setStatus($('ear-feedback-status'), '反馈实时 · 命令超时', 'bad');
+    } else if (feedback.fresh) {
+      setStatus($('ear-feedback-status'), feedback.fault_latched ? '舵机故障锁定' : '实时反馈', feedback.fault_latched ? 'bad' : 'ok');
+    } else {
+      setStatus($('ear-feedback-status'), feedback.received ? '反馈已超时' : '等待舵机反馈', 'waiting');
+    }
+    this.updateValues(commandFresh ? command : {}, feedback.positions_degree ?? {});
+    this.draw();
+  }
+
+  updateValues(command = null, actual = null) {
+    const latest = this.samples.at(-1);
+    const commandValue = command ? Number(command[this.axis]) : latest?.command[this.axis];
+    const actualValue = actual ? Number(actual[this.axis]) : latest?.actual[this.axis];
+    const commandValid = Number.isFinite(commandValue);
+    const actualValid = Number.isFinite(actualValue);
+    $('ear-command-value').textContent = commandValid ? `${commandValue.toFixed(2)}°` : '—';
+    $('ear-actual-value').textContent = actualValid ? `${actualValue.toFixed(2)}°` : '—';
+    const error = commandValid && actualValid ? actualValue - commandValue : null;
+    $('ear-error-value').textContent = error == null ? '—' : `${error >= 0 ? '+' : ''}${error.toFixed(2)}°`;
+    $('ear-error-value').classList.toggle('tracking-bad', error != null && Math.abs(error) > 3);
+    this.canvas.setAttribute('aria-label', `${EAR_AXES[this.axis]} Agent命令与舵机实际角度折线图`);
+  }
+
+  draw() {
+    const host = this.canvas.parentElement;
+    const width = Math.max(1, host.clientWidth);
+    const height = Math.max(1, host.clientHeight);
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    if (this.canvas.width !== Math.round(width * ratio)
+        || this.canvas.height !== Math.round(height * ratio)) {
+      this.canvas.width = Math.round(width * ratio);
+      this.canvas.height = Math.round(height * ratio);
+    }
+    const context = this.context;
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+    const plot = { left: 43, right: width - 12, top: 13, bottom: height - 26 };
+    const values = this.samples.flatMap((sample) => [
+      sample.command[this.axis], sample.actual[this.axis],
+    ]).filter(Number.isFinite);
+    let minimum = values.length ? Math.min(...values) : -10;
+    let maximum = values.length ? Math.max(...values) : 10;
+    const padding = Math.max(3, (maximum - minimum) * 0.18);
+    minimum = Math.floor((minimum - padding) / 5) * 5;
+    maximum = Math.ceil((maximum + padding) / 5) * 5;
+    if (maximum <= minimum) maximum = minimum + 10;
+    const latestTime = this.samples.at(-1)?.timestamp ?? Date.now() / 1000;
+    const startTime = latestTime - this.windowSeconds;
+    const x = (timestamp) => plot.left + (timestamp - startTime) / this.windowSeconds * (plot.right - plot.left);
+    const y = (value) => plot.bottom - (value - minimum) / (maximum - minimum) * (plot.bottom - plot.top);
+
+    context.font = '8px ui-monospace, monospace';
+    context.textAlign = 'right';
+    context.textBaseline = 'middle';
+    for (let index = 0; index <= 4; index += 1) {
+      const value = minimum + (maximum - minimum) * index / 4;
+      const row = y(value);
+      context.strokeStyle = index === 0 ? '#29414a' : '#172b32';
+      context.lineWidth = 1;
+      context.setLineDash([]);
+      context.beginPath();
+      context.moveTo(plot.left, row);
+      context.lineTo(plot.right, row);
+      context.stroke();
+      context.fillStyle = '#6f8790';
+      context.fillText(`${value.toFixed(0)}°`, plot.left - 6, row);
+    }
+    context.textBaseline = 'top';
+    [-this.windowSeconds, -this.windowSeconds / 2, 0].forEach((offset, index) => {
+      const column = x(latestTime + offset);
+      context.strokeStyle = '#13262d';
+      context.beginPath();
+      context.moveTo(column, plot.top);
+      context.lineTo(column, plot.bottom);
+      context.stroke();
+      context.fillStyle = '#607780';
+      context.textAlign = index === 0 ? 'left' : index === 2 ? 'right' : 'center';
+      context.fillText(offset === 0 ? '现在' : `${offset}秒`, column, plot.bottom + 8);
+    });
+
+    const drawSeries = (field, color, dashed) => {
+      context.strokeStyle = color;
+      context.lineWidth = 2;
+      context.lineJoin = 'round';
+      context.lineCap = 'round';
+      context.setLineDash(dashed ? [6, 4] : []);
+      context.beginPath();
+      let started = false;
+      this.samples.forEach((sample) => {
+        const value = sample[field][this.axis];
+        if (!Number.isFinite(value) || sample.timestamp < startTime) return;
+        const column = x(sample.timestamp);
+        const row = y(value);
+        if (!started) { context.moveTo(column, row); started = true; }
+        else context.lineTo(column, row);
+      });
+      if (started) context.stroke();
+    };
+    drawSeries('command', '#62d9ef', false);
+    drawSeries('actual', '#ffc86a', true);
+    context.setLineDash([]);
+    if (!values.length) {
+      context.fillStyle = '#6f8790';
+      context.textAlign = 'center';
+      context.textBaseline = 'middle';
+      context.font = '10px system-ui, sans-serif';
+      context.fillText('等待 /ear_servo/status 实际位置', (plot.left + plot.right) / 2, (plot.top + plot.bottom) / 2);
+    }
+  }
+}
+
+const earTrackingChart = new EarTrackingChart($('ear-tracking-chart'));
 let expressionRenderError = null;
 expressionDisplay = new ExpressionDisplay({
   image: $('expression-image'),
@@ -553,6 +720,7 @@ function render(state) {
   renderTouch(state.touch_input, agent.perception);
   renderDecision(agent.decision, agent.perception);
   renderChannels(state.channels);
+  earTrackingChart.update(state);
   renderMedia(state);
   const output = agent.output ?? {};
   const targetSource = state.target_source === 'agent_api_fallback' ? 'Agent API兜底' : 'ROS2';

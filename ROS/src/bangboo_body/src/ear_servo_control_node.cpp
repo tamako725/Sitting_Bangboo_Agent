@@ -512,6 +512,8 @@ public:
       0.0, declare_parameter<double>("serial_hold_grace_seconds", 0.2));
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 50.0);
     transition_seconds_ = declare_parameter<double>("transition_seconds", 1.0);
+    agent_target_amplitude_scale_ = std::clamp(declare_parameter<double>(
+      "agent_target_amplitude_scale", 1.0), 0.1, 2.0);
     max_setpoint_velocity_deg_s_ = std::max(1.0,
       declare_parameter<double>("max_setpoint_velocity_deg_s", 120.0));
     max_setpoint_acceleration_deg_s2_ = std::max(1.0,
@@ -524,14 +526,25 @@ public:
     print_torque_feedback_ = declare_parameter<bool>("print_torque_feedback", true);
     torque_report_period_ms_ = declare_parameter<int>("torque_report_period_ms", 1000);
     torque_report_period_ms_ = std::max(100, torque_report_period_ms_);
+    target_log_period_ms_ = declare_parameter<int>("target_log_period_ms", 500);
+    target_log_period_ms_ = std::max(100, target_log_period_ms_);
     restore_position_mode_ = declare_parameter<bool>("restore_position_mode", true);
     max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
-      declare_parameter<int64_t>("max_current_raw", 150), 1, 2047));
+      declare_parameter<int64_t>("max_current_raw", 350), 1, 2047));
+    enable_stall_protection_ = declare_parameter<bool>("enable_stall_protection", true);
+    stall_position_error_deg_ = std::max(
+      0.1, declare_parameter<double>("stall_position_error_deg", 3.0));
+    stall_speed_threshold_deg_s_ = std::max(
+      0.0, declare_parameter<double>("stall_speed_threshold_deg_s", 1.0));
+    stall_current_threshold_raw_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("stall_current_threshold_raw", 250), 1, 2047));
+    stall_duration_seconds_ = std::clamp(
+      declare_parameter<double>("stall_duration_seconds", 0.4), 0.3, 0.5);
     startup_home_max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
-      declare_parameter<int64_t>("startup_home_max_current_raw", 30), 1,
+      declare_parameter<int64_t>("startup_home_max_current_raw", 350), 1,
       max_current_raw_));
     startup_home_retry_max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
-      declare_parameter<int64_t>("startup_home_retry_max_current_raw", 20), 1,
+      declare_parameter<int64_t>("startup_home_retry_max_current_raw", 350), 1,
       startup_home_max_current_raw_));
     command_timeout_seconds_ = std::max(0.1,
       declare_parameter<double>("command_timeout_seconds", 1.5));
@@ -617,7 +630,7 @@ private:
     configure_axis(3, "right_pitch", 1, -50.0, 35.0, 1085, 2060, 14.0, 0.80, -1);
     std::array<int, 4> ids{};
     std::transform(axes_.begin(), axes_.end(), ids.begin(), [](const AxisConfig & axis) {
-      return axis.servo_id;
+        return axis.servo_id;
     });
     std::sort(ids.begin(), ids.end());
     if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
@@ -657,7 +670,7 @@ private:
       for (const auto & entry : std::filesystem::directory_iterator(directory)) {
         auto name = entry.path().filename().string();
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
-          return static_cast<char>(std::tolower(c));
+            return static_cast<char>(std::tolower(c));
         });
         if (name.find("usb_single_serial") != std::string::npos ||
           name.find("1a86") != std::string::npos ||
@@ -759,6 +772,7 @@ private:
       bus_->write_word(axis.servo_id, kGoalCurrentAddress, encode_signed_15(0));
       bus_->write_byte(axis.servo_id, kTorqueEnableAddress, 1);
     }
+    stall_condition_active_.fill(false);
     armed_.store(true);
     std::lock_guard<std::mutex> lock(state_mutex_);
     mode_ = "TRACKING";
@@ -769,6 +783,7 @@ private:
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     armed_.store(false);
     startup_homing_.store(false);
+    stall_condition_active_.fill(false);
     if (!bus_) {
       return;
     }
@@ -903,12 +918,56 @@ private:
     return current;
   }
 
+  void check_stall_protection(
+    const std::array<ServoState, 4> & states,
+    const std::array<Setpoint, 4> & setpoints,
+    std::chrono::steady_clock::time_point now)
+  {
+    if (!enable_stall_protection_) {
+      stall_condition_active_.fill(false);
+      return;
+    }
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      if (!axes_[i].enabled) {
+        stall_condition_active_[i] = false;
+        continue;
+      }
+      const double position_error_deg = setpoints[i].angle_deg - states[i].angle_deg;
+      const bool stall_condition =
+        std::abs(position_error_deg) > stall_position_error_deg_ &&
+        std::abs(states[i].speed_deg_s) < stall_speed_threshold_deg_s_ &&
+        std::abs(states[i].present_current) > stall_current_threshold_raw_;
+      if (!stall_condition) {
+        stall_condition_active_[i] = false;
+        continue;
+      }
+      if (!stall_condition_active_[i]) {
+        stall_condition_active_[i] = true;
+        stall_condition_since_[i] = now;
+        continue;
+      }
+      const double stalled_seconds = std::chrono::duration<double>(
+        now - stall_condition_since_[i]).count();
+      if (stalled_seconds >= stall_duration_seconds_) {
+        std::ostringstream message;
+        message << std::fixed << std::setprecision(2) <<
+          "ear stall protection: axis=" << axes_[i].name <<
+          " error=" << position_error_deg << "deg speed=" << states[i].speed_deg_s <<
+          "deg/s feedback_current=" << states[i].present_current <<
+          "mA duration=" << stalled_seconds << "s";
+        throw std::runtime_error(message.str());
+      }
+    }
+  }
+
   void control_step()
   {
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     if (!armed_.load()) {return;}
     const auto states = read_all();
-    const auto setpoints = sample_setpoints(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    const auto setpoints = sample_setpoints(now);
+    check_stall_protection(states, setpoints, now);
     std::array<int, 4> currents{};
     std::vector<std::pair<int, uint16_t>> goal_currents;
     goal_currents.reserve(axes_.size());
@@ -1088,6 +1147,21 @@ private:
     return {values, std::max(0.05, duration)};
   }
 
+  std::array<double, 4> scale_and_limit_agent_target(
+    const std::array<double, 4> & values) const
+  {
+    std::array<double, 4> result{};
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      const auto & axis = axes_[i];
+      const double safe_min = axis.min_deg + limit_margin_deg_;
+      const double safe_max = axis.max_deg - limit_margin_deg_;
+      const double scaled = startup_neutral_targets_[i] +
+        agent_target_amplitude_scale_ * (values[i] - startup_neutral_targets_[i]);
+      result[i] = clamp(scaled, safe_min, safe_max);
+    }
+    return result;
+  }
+
   void accept_target(const std::array<double, 4> & values, double duration)
   {
     if (fault_latched_.load()) {
@@ -1159,14 +1233,18 @@ private:
       return;
     }
     try {
-      accept_target(values, duration);
+      const auto scaled_values = scale_and_limit_agent_target(values);
+      accept_target(scaled_values, duration);
       const bool first_live_target = !live_agent_target_received_.exchange(true);
       if (first_live_target) {
         RCLCPP_WARN(get_logger(), "first live Agent ear target received; watchdog enabled");
       }
-      RCLCPP_INFO(
-        get_logger(), "target LRoll=%.2f LPitch=%.2f RRoll=%.2f RPitch=%.2f duration=%.2f",
-        values[0], values[1], values[2], values[3], duration);
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), target_log_period_ms_,
+        "target LRoll=%.2f LPitch=%.2f RRoll=%.2f RPitch=%.2f duration=%.2f "
+        "raw_LRoll=%.2f raw_LPitch=%.2f raw_RRoll=%.2f raw_RPitch=%.2f",
+        scaled_values[0], scaled_values[1], scaled_values[2], scaled_values[3], duration,
+        values[0], values[1], values[2], values[3]);
     } catch (const std::exception & error) {
       latch_fault(error.what());
       RCLCPP_ERROR(get_logger(), "target activation failed and fault latched: %s", error.what());
@@ -1357,6 +1435,7 @@ private:
   double serial_hold_grace_seconds_{0.2};
   double control_rate_hz_{50.0};
   double transition_seconds_{1.0};
+  double agent_target_amplitude_scale_{1.0};
   double max_setpoint_velocity_deg_s_{120.0};
   double max_setpoint_acceleration_deg_s2_{600.0};
   double limit_margin_deg_{3.0};
@@ -1365,10 +1444,16 @@ private:
   bool print_positions_{true};
   bool print_torque_feedback_{true};
   int torque_report_period_ms_{1000};
+  int target_log_period_ms_{500};
   bool restore_position_mode_{true};
-  int max_current_raw_{150};
-  int startup_home_max_current_raw_{30};
-  int startup_home_retry_max_current_raw_{20};
+  int max_current_raw_{350};
+  bool enable_stall_protection_{true};
+  double stall_position_error_deg_{3.0};
+  double stall_speed_threshold_deg_s_{1.0};
+  int stall_current_threshold_raw_{250};
+  double stall_duration_seconds_{0.4};
+  int startup_home_max_current_raw_{350};
+  int startup_home_retry_max_current_raw_{350};
   double command_timeout_seconds_{1.5};
   bool open_control_terminal_{true};
   std::string target_topic_;
@@ -1405,6 +1490,8 @@ private:
   std::array<Setpoint, 4> setpoints_{};
   std::array<Setpoint, 4> trajectory_start_{};
   std::array<Setpoint, 4> trajectory_goal_{};
+  std::array<bool, 4> stall_condition_active_{};
+  std::array<std::chrono::steady_clock::time_point, 4> stall_condition_since_{};
   std::chrono::steady_clock::time_point trajectory_started_at_{std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point last_setpoint_update_at_{
     std::chrono::steady_clock::now()};

@@ -16,6 +16,7 @@ SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 LOTTIE_CATALOG_NAME = "lottie-expression-mapping.json"
 SLEEP_MOTION_CODE = "M4U0I0E0"
 HALF_AWAKE_MOTION_CODE = "M4U0I1E0"
+IDLE_MOTION_CODE = "M4U0I0E1"
 # The inclusive sleep-loop BVH contains action frames 207 and 208, which are
 # already the authored eye transition into the exit clip. Keep the expression
 # on the final complete sleep-eye frame until the exit phase actually starts.
@@ -26,11 +27,27 @@ JOINT_NAMES = (
     "pitch_link", "roll_link", "yaw_link", "leftear_pitch_link",
     "leftear_roll_link", "rightear_pitch_link", "rightear_roll_link",
 )
+# Physical direction is expressed in the same sign convention as the degree
+# targets published to the ear controller. Left pitch is the only joint whose
+# internal BVH sign is opposite to its physical target sign.
+EAR_AMPLITUDE_AXES = {
+    "left_roll": (JOINT_NAMES.index("leftear_roll_link"), 1.0),
+    "left_pitch": (JOINT_NAMES.index("leftear_pitch_link"), -1.0),
+    "right_roll": (JOINT_NAMES.index("rightear_roll_link"), 1.0),
+    "right_pitch": (JOINT_NAMES.index("rightear_pitch_link"), 1.0),
+}
+IDLE_DM_AMPLITUDE_AXES = {
+    "pitch": JOINT_NAMES.index("pitch_link"),
+    "roll": JOINT_NAMES.index("roll_link"),
+    "yaw": JOINT_NAMES.index("yaw_link"),
+}
 JOINT_LIMITS = np.array([
     (-0.5235987756, 0.7853981634), (-0.5235987756, 0.5235987756),
     (-0.7853981634, 0.7853981634), (-0.6108652382, 0.8726646260),
-    (-0.3490658504, 1.3089969390), (-0.8726646260, 0.6108652382),
-    (-1.3089969390, 0.3490658504),
+    # Roll limits mirror the ROS effective safety edges after its 5-degree
+    # margin: left [-13.23, +16.62] deg and right [-11.21, +11.22] deg.
+    (-0.2309070600, 0.2900737217), (-0.8726646260, 0.6108652382),
+    (-0.1956514091, 0.1958259421),
 ], dtype=np.float64)
 YAW_INDEX = JOINT_NAMES.index("yaw_link")
 ENVIRONMENT_YAW_NEUTRAL_RADIANS = math.radians(0.25)
@@ -497,6 +514,12 @@ def _interpolate(values: np.ndarray, position: float, cyclic: bool) -> np.ndarra
     return values[lower] * (1.0 - fraction) + values[upper] * fraction
 
 
+def _snap_frame_position(position: float) -> float:
+    """Remove floating-point fuzz when a timestamp lands on an exact BVH frame."""
+    nearest = round(position)
+    return float(nearest) if abs(position - nearest) <= 1e-9 else position
+
+
 class StationaryIdleOverlay:
     """Runtime-only idle mixing for sustained low-speed sections of action BVHs."""
 
@@ -601,6 +624,9 @@ class MotionPlayer:
         stationary_min_seconds: float = 0.5,
         stationary_blend_seconds: float = 0.2,
         idle_loop_seam_seconds: float = 0.2,
+        motion_amplitude_scale: float = 1.0,
+        idle_dm_motion_amplitude_scale: dict[str, float] | None = None,
+        ear_motion_amplitude_scale: dict[str, float] | None = None,
         environment_motion_variation_enabled: bool = False,
         environment_yaw_scale_min: float = 0.85,
         environment_yaw_scale_max: float = 1.15,
@@ -613,6 +639,52 @@ class MotionPlayer:
             library, idle_overlay_enabled, idle_mix_ratio,
             stationary_speed_threshold_degrees, stationary_exit_speed_threshold_degrees,
             stationary_min_seconds, stationary_blend_seconds, idle_loop_seam_seconds)
+        self.motion_amplitude_scale = float(motion_amplitude_scale)
+        if not math.isfinite(self.motion_amplitude_scale) or self.motion_amplitude_scale < 0.0:
+            raise ValueError("motion amplitude scale must be finite and non-negative")
+        self.idle_dm_motion_amplitude_scale = {
+            axis: self.motion_amplitude_scale for axis in IDLE_DM_AMPLITUDE_AXES
+        }
+        if idle_dm_motion_amplitude_scale is not None:
+            if not isinstance(idle_dm_motion_amplitude_scale, dict):
+                raise ValueError("idle DM motion amplitude scale must be a table")
+            unknown = set(idle_dm_motion_amplitude_scale) - set(IDLE_DM_AMPLITUDE_AXES)
+            if unknown:
+                raise ValueError(
+                    "unknown idle DM motion amplitude scale key(s): "
+                    + ", ".join(sorted(unknown))
+                )
+            for axis, raw_scale in idle_dm_motion_amplitude_scale.items():
+                scale = float(raw_scale)
+                if not math.isfinite(scale) or scale < 0.0:
+                    raise ValueError(
+                        f"idle DM motion amplitude scale {axis} must be finite and non-negative"
+                    )
+                self.idle_dm_motion_amplitude_scale[axis] = scale
+        scale_keys = {
+            f"{axis}_{direction}"
+            for axis in EAR_AMPLITUDE_AXES
+            for direction in ("negative", "positive")
+        }
+        self.ear_motion_amplitude_scale = {
+            key: self.motion_amplitude_scale for key in scale_keys
+        }
+        if ear_motion_amplitude_scale is not None:
+            if not isinstance(ear_motion_amplitude_scale, dict):
+                raise ValueError("ear motion amplitude scale must be a table")
+            unknown = set(ear_motion_amplitude_scale) - scale_keys
+            if unknown:
+                raise ValueError(
+                    "unknown ear motion amplitude scale key(s): "
+                    + ", ".join(sorted(unknown))
+                )
+            for key, raw_scale in ear_motion_amplitude_scale.items():
+                scale = float(raw_scale)
+                if not math.isfinite(scale) or scale < 0.0:
+                    raise ValueError(
+                        f"ear motion amplitude scale {key} must be finite and non-negative"
+                    )
+                self.ear_motion_amplitude_scale[key] = scale
         self.environment_motion_variation_enabled = bool(
             environment_motion_variation_enabled
         )
@@ -808,13 +880,14 @@ class MotionPlayer:
                     motion = self.library.motion(path)
                     frame_count = len(motion["targets"])
                     elapsed = max(0.0, now - self.started_at)
-                    raw_position = elapsed * motion["fps"]
+                    raw_position = _snap_frame_position(elapsed * motion["fps"])
                     frame_position = min(raw_position, len(motion["targets"]) - 1)
                     terminal_hold_seconds = max(
                         0.0, elapsed - (len(motion["targets"]) - 1) / motion["fps"])
                     frame = int(frame_position)
                     phase_frame = frame
-                    pose = motion["targets"][frame]
+                    pose = _interpolate(
+                        motion["targets"], frame_position, cyclic=False)
                     phase, fps = selected_variant, motion["fps"]
                 else:
                     while True:
@@ -822,7 +895,7 @@ class MotionPlayer:
                         motion = self.library.motion(path)
                         frame_count = len(motion["targets"])
                         elapsed = max(0.0, now - self.started_at)
-                        frame_position = elapsed * motion["fps"]
+                        frame_position = _snap_frame_position(elapsed * motion["fps"])
                         frame = int(frame_position)
                         phase_frame = frame
                         if frame < len(motion["targets"]):
@@ -846,11 +919,21 @@ class MotionPlayer:
                         terminal_hold_seconds = max(
                             0.0, elapsed - frame_position / motion["fps"])
                         break
-                    pose = motion["targets"][frame]
                     phase, fps = assets.phases[self.segment_index], motion["fps"]
+                    pose = _interpolate(
+                        motion["targets"], frame_position, cyclic=phase == "loop")
         pose = self._apply_environment_motion_variation(pose)
         pose, overlay = self.idle_overlay.apply(
             self.code, path, frame_position, pose, now, terminal_hold_seconds)
+        if self.motion_amplitude_scale != 1.0 or any(
+            scale != 1.0 for scale in self.ear_motion_amplitude_scale.values()
+        ) or (
+            self.code == IDLE_MOTION_CODE and any(
+                scale != 1.0
+                for scale in self.idle_dm_motion_amplitude_scale.values()
+            )
+        ):
+            pose = self._apply_motion_amplitude_scale(pose)
         if now - self.blend_at < self.blend_seconds and self.blend_seconds > 0:
             ratio = np.clip((now - self.blend_at) / self.blend_seconds, 0.0, 1.0)
             smooth = ratio * ratio * (3.0 - 2.0 * ratio)
@@ -865,6 +948,22 @@ class MotionPlayer:
                 "motion_blend_weight": motion_blend_weight,
                 "environment_motion": self._environment_motion.as_dict(),
                 **overlay}
+
+    def _apply_motion_amplitude_scale(self, pose: np.ndarray) -> np.ndarray:
+        source = np.asarray(pose, dtype=np.float64)
+        scaled = source * self.motion_amplitude_scale
+        if self.code == IDLE_MOTION_CODE:
+            for axis, index in IDLE_DM_AMPLITUDE_AXES.items():
+                scaled[index] = (
+                    source[index] * self.idle_dm_motion_amplitude_scale[axis]
+                )
+        for axis, (index, physical_sign) in EAR_AMPLITUDE_AXES.items():
+            physical_offset = source[index] * physical_sign
+            direction = "positive" if physical_offset >= 0.0 else "negative"
+            scaled[index] = source[index] * self.ear_motion_amplitude_scale[
+                f"{axis}_{direction}"
+            ]
+        return np.clip(scaled, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1])
 
     def commit_output_pose(self, pose: np.ndarray) -> None:
         """Remember the actual displayed pose after caller-side overlays.

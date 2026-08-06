@@ -14,11 +14,15 @@ ear_servo_control_node:
     command_topic: /ear_servo/test_command
     status_topic: /ear_servo/test_status
     open_control_terminal: false
-    status_period_ms: 200
+    status_period_ms: 10
     print_torque_feedback: true
     torque_report_period_ms: 1000
+    # The Agent target stream runs at 100 Hz; only print a sample twice per second.
+    target_log_period_ms: 500
     transition_seconds: 1.0
-    # Agent-compatible streaming planner: 10 Hz goals, continuous 50 Hz setpoints.
+    # Keep Agent and isolated test targets at their commanded amplitude.
+    agent_target_amplitude_scale: 1.0
+    # Agent-compatible streaming planner: 100 Hz goals, continuous 50 Hz setpoints.
     max_setpoint_velocity_deg_s: 120.0
     max_setpoint_acceleration_deg_s2: 600.0
     # Wait for body_control to finish its measured-position hold, then move the
@@ -38,26 +42,33 @@ ear_servo_control_node:
     enable_position_limit_protection: true
     print_positions: true
     restore_position_mode: true
-    # Original HLS driver ceiling, restored after direction/limit calibration.
-    max_current_raw: 150
-    # Startup homing remains conservative even when Agent tracking allows 150.
-    startup_home_max_current_raw: 100
-    # One automatic retry uses less current before the fault is latched.
-    startup_home_retry_max_current_raw: 70
+    # HLS3606 current-mode ceiling. HLS current raw values are interpreted as mA.
+    max_current_raw: 350
+    # Disable and latch a fault when an axis stays blocked under high measured current.
+    enable_stall_protection: true
+    stall_position_error_deg: 3.0
+    stall_speed_threshold_deg_s: 1.0
+    stall_current_threshold_raw: 250
+    stall_duration_seconds: 0.4
+    # Startup homing uses the same ceiling; measured-current stall protection stays active.
+    startup_home_max_current_raw: 350
+    # The automatic retry keeps the same ceiling and remains covered by stall protection.
+    startup_home_retry_max_current_raw: 350
     # Missing fresh test commands always releases torque.
     command_timeout_seconds: 1.5
     left_roll.servo_id: 3
     left_roll.enabled: true
     left_roll.neutral_deg: 0.09
-    # Calibrated 2026-07-29: angle increases outward. The outer boundary is
-    # extended 30 degrees from the observed neutral (0.09 deg/raw 2271), so
-    # the 5 degree protection margin leaves 25 degrees of usable travel.
+    # Calibrated 2026-07-29: angle increases outward. Runtime logs on 2026-08-06
+    # repeatedly plateaued at +16.62 deg/raw 2482. Treat that as the positive
+    # safe edge; this endpoint is extrapolated 5 degrees farther so the shared
+    # limit_margin_deg clamps outward motion at +16.62 degrees.
     left_roll.min_deg: -18.23
-    left_roll.max_deg: 30.09
+    left_roll.max_deg: 21.62
     left_roll.min_position: 2037
-    left_roll.max_position: 2654
+    left_roll.max_position: 2546
     left_roll.kp: 25.0
-    left_roll.kd: 0.60
+    left_roll.kd: 0.80
     left_roll.current_sign: -1
     left_pitch.servo_id: 2
     left_pitch.enabled: true
@@ -67,21 +78,22 @@ ear_servo_control_node:
     left_pitch.max_deg: 34.02
     left_pitch.min_position: 2994
     left_pitch.max_position: 2051
-    left_pitch.kp: 14.0
+    left_pitch.kp: 31.0
     left_pitch.kd: 0.80
     left_pitch.current_sign: 1
     right_roll.servo_id: 0
     right_roll.enabled: true
-    right_roll.neutral_deg: 4.74
-    # Calibrated 2026-07-29: angle increases inward. The outer boundary is
-    # extended 30 degrees from the observed neutral (4.74 deg/raw 1889), so
-    # the 5 degree protection margin leaves 25 degrees of usable travel.
-    right_roll.min_deg: -25.26
+    right_roll.neutral_deg: 3.20
+    # Angle increases inward. Runtime logs on 2026-08-06 repeatedly plateaued
+    # at -11.21 deg/raw 1683. Treat that as the negative safe edge; this endpoint
+    # is extrapolated 5 degrees farther so the shared limit_margin_deg clamps
+    # outward motion at -11.21 degrees while preserving the calibrated raw scale.
+    right_roll.min_deg: -16.21
     right_roll.max_deg: 16.22
-    right_roll.min_position: 1502
+    right_roll.min_position: 1618
     right_roll.max_position: 2037
-    right_roll.kp: 25.0
-    right_roll.kd: 0.60
+    right_roll.kp: 35.0
+    right_roll.kd: 0.45
     right_roll.current_sign: -1
     right_pitch.servo_id: 1
     right_pitch.enabled: true
@@ -91,6 +103,6 @@ ear_servo_control_node:
     right_pitch.max_deg: 34.22
     right_pitch.min_position: 1086
     right_pitch.max_position: 2051
-    right_pitch.kp: 14.0
-    right_pitch.kd: 0.80
+    right_pitch.kp: 25.0
+    right_pitch.kd: 0.45
     right_pitch.current_sign: -1

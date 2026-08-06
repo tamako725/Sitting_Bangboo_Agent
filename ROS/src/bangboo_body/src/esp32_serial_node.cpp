@@ -378,7 +378,9 @@ public:
     setup_optional_windows();
     if (apply_startup_output_settings_) {
       send_u8_packet(kHostPacketDisplayBrightness, default_brightness_, "display_brightness_sent");
-      send_u8_packet(kHostPacketSpeakerVolume, default_volume_, "speaker_volume_sent");
+      if (enable_speaker_output_) {
+        send_u8_packet(kHostPacketSpeakerVolume, default_volume_, "speaker_volume_sent");
+      }
     }
 
     running_.store(true);
@@ -392,8 +394,10 @@ public:
 
   ~Esp32SerialNode() override
   {
-    request_speaker_stop();
-    join_speaker_thread();
+    if (enable_speaker_output_) {
+      request_speaker_stop();
+      join_speaker_thread();
+    }
     running_.store(false);
     serial_.close_port();
     if (rx_thread_.joinable()) {
@@ -430,6 +434,7 @@ private:
       "display_command_topic", "esp32/display_command");
     speaker_command_topic_ = declare_parameter<std::string>(
       "speaker_command_topic", "esp32/speaker_command");
+    enable_speaker_output_ = declare_parameter<bool>("enable_speaker_output", false);
     test_image_path_ = declare_parameter<std::string>("test_image_path", "");
     test_audio_path_ = declare_parameter<std::string>(
       "test_audio_path", "");
@@ -453,11 +458,17 @@ private:
       [this](const std_msgs::msg::String::SharedPtr msg) {
         handle_display_command(msg->data);
       });
-    speaker_command_sub_ = create_subscription<std_msgs::msg::String>(
-      speaker_command_topic_, rclcpp::QoS(10),
-      [this](const std_msgs::msg::String::SharedPtr msg) {
-        handle_speaker_command(msg->data);
-      });
+    if (enable_speaker_output_) {
+      speaker_command_sub_ = create_subscription<std_msgs::msg::String>(
+        speaker_command_topic_, rclcpp::QoS(10),
+        [this](const std_msgs::msg::String::SharedPtr msg) {
+          handle_speaker_command(msg->data);
+        });
+    } else {
+      RCLCPP_INFO(
+        get_logger(),
+        "ESP32 speaker output disabled; /esp32/speaker_command is owned by raspi_audio_node");
+    }
   }
 
   void setup_optional_windows()
@@ -1114,6 +1125,7 @@ private:
   std::string status_topic_;
   std::string display_command_topic_;
   std::string speaker_command_topic_;
+  bool enable_speaker_output_{false};
   std::string test_image_path_;
   std::string test_audio_path_;
   int panel_width_{96};

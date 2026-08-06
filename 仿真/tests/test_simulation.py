@@ -30,6 +30,14 @@ def write_lottie(path: Path, **overrides) -> Path:
 
 
 class SimulationTests(unittest.TestCase):
+    def test_host_audio_can_target_a_named_alsa_device(self):
+        player = simulation.HostAudioPlayer(
+            True, "plughw:CARD=MAX98357A,DEV=0")
+        command = player._command(Path("/tmp/action voice.mp3"))
+        self.assertEqual(command[-1], "/tmp/action voice.mp3")
+        self.assertIn("--audiosink", command)
+        self.assertIn("alsasink device=plughw:CARD=MAX98357A,DEV=0", command)
+
     def test_body_output_is_reversed_to_model_coordinates(self):
         physical, model = simulation.body_to_model("0.3 -0.2 0.1")
         self.assertEqual(physical, {"yaw": 0.3, "roll": -0.2, "pitch": 0.1})
@@ -45,6 +53,40 @@ class SimulationTests(unittest.TestCase):
         self.assertAlmostEqual(model["rightear_roll_link"], math.radians(19.775391))
         self.assertAlmostEqual(model["rightear_pitch_link"], math.radians(30))
         self.assertEqual(transition, 0.08)
+
+    def test_ear_servo_status_exposes_actual_positions_in_degrees(self):
+        status = simulation.parse_ear_status(
+            "mode=agent port=/dev/ttyUSB0 armed=true fault_latched=false "
+            "startup_home_complete=true "
+            "left_roll_target=1.25 left_roll_position=0.90 left_roll_current=12 "
+            "left_pitch_target=-8.50 left_pitch_position=-7.75 left_pitch_current=-21 "
+            "right_roll_target=3.00 right_roll_position=2.60 right_roll_current=9 "
+            "right_pitch_target=-5.00 right_pitch_position=-4.40 right_pitch_current=-13"
+        )
+        self.assertTrue(status["armed"])
+        self.assertFalse(status["fault_latched"])
+        self.assertEqual(status["positions_degree"]["left_pitch"], -7.75)
+        self.assertEqual(status["servo_targets_degree"]["right_roll"], 3.0)
+        self.assertEqual(status["currents_raw"]["right_pitch"], -13.0)
+
+    def test_snapshot_pairs_agent_ear_command_with_servo_feedback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            state.update_ears("1.00 -8.50 3.00 -5.00 0.15")
+            state.update_ear_status(
+                "mode=agent armed=true fault_latched=false startup_home_complete=true "
+                "left_roll_target=1.00 left_roll_position=0.80 left_roll_current=10 "
+                "left_pitch_target=-8.50 left_pitch_position=-7.70 left_pitch_current=-20 "
+                "right_roll_target=3.00 right_roll_position=2.70 right_roll_current=8 "
+                "right_pitch_target=-5.00 right_pitch_position=-4.50 right_pitch_current=-11"
+            )
+            snapshot = state.snapshot()
+            self.assertEqual(snapshot["physical_inputs"]["ears_degree"]["left_pitch"], -8.5)
+            self.assertEqual(snapshot["ear_feedback"]["positions_degree"]["left_pitch"], -7.7)
+            self.assertEqual(snapshot["ear_feedback"]["topic"], "/ear_servo/status")
+            self.assertTrue(snapshot["ear_feedback"]["fresh"])
+            self.assertEqual(snapshot["ear_feedback"]["count"], 1)
 
     def test_expression_and_audio_paths_cannot_escape_action_library(self):
         with tempfile.TemporaryDirectory() as directory:

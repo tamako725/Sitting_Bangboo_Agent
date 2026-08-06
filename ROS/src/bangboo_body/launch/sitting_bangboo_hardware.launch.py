@@ -1,48 +1,114 @@
+# Copyright 2026 zero
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from pathlib import Path
+
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, TimerAction
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
-    share = Path(get_package_share_directory("bangboo_body"))
-    body_cfg = str(share / "config" / "body_control.yaml")
-    ear_cfg = str(share / "config" / "ear_servo_control.yaml")
-    esp_cfg = str(share / "config" / "esp32_serial.yaml")
-    can_if = LaunchConfiguration("can_interface")
+    share = Path(get_package_share_directory('bangboo_body'))
+    body_cfg = str(share / 'config' / 'body_control.yaml')
+    ear_cfg = str(share / 'config' / 'ear_servo_control.yaml')
+    esp_cfg = str(share / 'config' / 'esp32_serial.yaml')
+    audio_cfg = str(share / 'config' / 'raspi_audio.yaml')
+    can_if = LaunchConfiguration('can_interface')
     nodes = [
-        Node(package="bangboo_body", executable="dm_motors_node",
-             parameters=[body_cfg, {"can_interface": can_if}],
-             output="screen", emulate_tty=True),
-        Node(package="bangboo_body", executable="esp32_serial_node",
-             parameters=[esp_cfg, {"port": LaunchConfiguration("esp32_port"),
-                 "baud_rate": ParameterValue(LaunchConfiguration("baud_rate"), value_type=int)}],
-             output="screen", emulate_tty=True),
-        Node(package="bangboo_body", executable="ear_servo_control_node",
-             parameters=[ear_cfg, {
-                 "target_topic": "/ear_servo/target",
-                 "command_topic": "/ear_servo/command",
-                 "status_topic": "/ear_servo/status",
-                 "open_control_terminal": False,
-             }],
-             output="screen", emulate_tty=True),
+        Node(
+            package='bangboo_body',
+            executable='dm_motors_node',
+            parameters=[body_cfg, {'can_interface': can_if}],
+            output='screen',
+            emulate_tty=True,
+        ),
+        Node(
+            package='bangboo_body',
+            executable='esp32_serial_node',
+            parameters=[
+                esp_cfg,
+                {
+                    'port': LaunchConfiguration('esp32_port'),
+                    'baud_rate': ParameterValue(
+                        LaunchConfiguration('baud_rate'), value_type=int
+                    ),
+                    'enable_speaker_output': False,
+                },
+            ],
+            output='screen',
+            emulate_tty=True,
+        ),
+        Node(
+            package='bangboo_body',
+            executable='raspi_audio_node',
+            parameters=[
+                audio_cfg,
+                {'device': LaunchConfiguration('audio_device')},
+            ],
+            condition=IfCondition(LaunchConfiguration('start_audio_node')),
+            output='screen',
+            emulate_tty=True,
+            respawn=True,
+            respawn_delay=0.5,
+        ),
+        Node(
+            package='bangboo_body',
+            executable='ear_servo_control_node',
+            parameters=[
+                ear_cfg,
+                {
+                    'target_topic': '/ear_servo/target',
+                    'command_topic': '/ear_servo/command',
+                    'status_topic': '/ear_servo/status',
+                    'open_control_terminal': False,
+                },
+            ],
+            output='screen',
+            emulate_tty=True,
+        ),
+        Node(
+            package='bangboo_body',
+            executable='body_control_node',
+            parameters=[body_cfg, {'open_feedback_terminal': False}],
+            output='screen',
+            emulate_tty=True,
+        ),
+        Node(
+            package='bangboo_body',
+            executable='camera_node',
+            parameters=[
+                body_cfg,
+                {'show_window': False, 'publish_image_info': False},
+            ],
+            output='screen',
+            emulate_tty=True,
+        ),
     ]
-    nodes.extend([
-        Node(package="bangboo_body", executable="body_control_node",
-             parameters=[body_cfg, {
-                 "open_feedback_terminal": False,
-             }],
-             output="screen", emulate_tty=True),
-        Node(package="bangboo_body", executable="camera_node",
-             parameters=[body_cfg, {"show_window": False, "publish_image_info": False}],
-             output="screen", emulate_tty=True),
-    ])
-    return LaunchDescription([
-        DeclareLaunchArgument("can_interface", default_value="can0"),
-        DeclareLaunchArgument("esp32_port", default_value="auto"),
-        DeclareLaunchArgument("baud_rate", default_value="115200"),
-        TimerAction(period=1.0, actions=nodes),
-    ])
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument('can_interface', default_value='can0'),
+            DeclareLaunchArgument('esp32_port', default_value='auto'),
+            DeclareLaunchArgument('baud_rate', default_value='115200'),
+            DeclareLaunchArgument(
+                'audio_device', default_value='hw:CARD=MAX98357A,DEV=0'
+            ),
+            DeclareLaunchArgument('start_audio_node', default_value='true'),
+            TimerAction(period=1.0, actions=nodes),
+        ]
+    )

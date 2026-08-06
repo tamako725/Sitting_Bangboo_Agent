@@ -6,7 +6,9 @@ runtime = "runtime"
 user_library = "private/user_library"
 
 [camera]
-enabled = true
+# Temporarily disable camera capture and all downstream visual recognition so
+# the ear command/feedback timing test is not competing with vision inference.
+enabled = false
 backend = "ros2_image"
 topic = "/camera/image_raw"
 frame_timeout_seconds = 3.0
@@ -19,33 +21,34 @@ mirror_horizontal = true
 # is derived at runtime from the oriented frame aspect ratio and square pixels.
 horizontal_fov_degrees = 90.0
 yolo_model = "models/legacy_vision/yolov8n.pt"
-yolo_inference_imgsz = 416
+yolo_inference_imgsz = 320
 face_landmarker_model = "models/legacy_vision/face_landmarker.task"
 gesture_recognizer_model = "models/legacy_vision/gesture_recognizer.task"
 hsemotion_model = "models/legacy_vision/enet_b2_7.onnx"
 share_annotated_frames = true
 jpeg_quality = 78
-# Decouple 30 FPS acquisition, 15 FPS preview and lower-rate CPU inference.
-preview_fps = 15.0
+# Decouple acquisition, preview and CPU inference. Keep enough CPU headroom for
+# the independent ear publisher and ROS 2 servo control loop.
+preview_fps = 10.0
 vision_state_fps = 10.0
-yolo_fps = 8.0
+yolo_fps = 3.0
 candidate_face_fps = 5.0
 face_landmark_fps = 10.0
 gesture_fps = 5.0
-emotion_fps = 2.0
+emotion_fps = 1.0
 overlay_ttl_seconds = 0.5
 performance_window_seconds = 3.0
 single_frame_error_limit = 5
 # Preserve CPU capacity for ROS control, API and camera callbacks.
 opencv_threads = 1
-yolo_threads = 2
+yolo_threads = 1
 openblas_threads = 1
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
 
 [audio_input]
 enabled = true
-backend = "arecord"
+backend = "remote_http"
 device = "default"
 sample_rate = 16000
 chunk_ms = 20
@@ -91,6 +94,19 @@ device = "auto"
 publish_fps = 2.0
 simulation_topic = "/bangboo/simulation/physical_input"
 input_ttl_seconds = 0.5
+gpio_active_low = true
+gpio_pull_up = true
+gpio_debounce_seconds = 0.04
+gpio_hold_seconds = 0.8
+
+[physical_input.gpio_areas]
+5 = "head_back_left"
+6 = "head_left"
+12 = "cheek_right"
+13 = "cheek_left"
+16 = "head_back_right"
+# BCM GPIO17 is reserved for MAX98357A SD_MODE. The head_right sensor is
+# temporarily unavailable until it is moved to another free GPIO.
 
 [coordinator]
 publish_fps = 10.0
@@ -150,13 +166,15 @@ recent_touch_seconds = 5.0
 # mechanical clearance, zero positions, CAN, serial devices and emergency stop.
 enabled = false
 update_fps = 100.0
-ear_publish_fps = 20.0
+ear_publish_fps = 100.0
 # Lottie is BVH-frame locked (about 24 FPS); 30 Hz avoids dropping integer frames.
 display_publish_fps = 30.0
 gaze_publish_fps = 30.0
 ear_filter_seconds = 0.10
-ear_transition_seconds = 0.08
+ear_transition_seconds = 0.15
 motion_blend_seconds = 0.35
+# Uniformly enlarge authored head motion. Ear axes override this below.
+motion_amplitude_scale = 1.2
 # Each activation of a confirmed environment/source-observation action gets
 # one yaw profile. Consecutive instances of the same action swap sides; the
 # profile remains fixed across once or entry/loop/exit playback.
@@ -183,11 +201,33 @@ display_topic = "/esp32/display_command"
 gaze_topic = "/esp32/gaze_command"
 speaker_topic = "/esp32/speaker_command"
 
+# Absolute head DM scales used only while M4U0I0E1 itself is playing. These do
+# not affect the idle loop mixed into stationary sections of other actions.
+[output.idle_dm_motion_amplitude_scale]
+pitch = 1.60
+roll = 1.60
+yaw = 1.60
+
+# Absolute ear-motion scales, split by physical axis direction. Values retain
+# 5-10% headroom from the configured safe range across the complete BVH library.
+[output.ear_motion_amplitude_scale]
+left_roll_negative = 0.78
+left_roll_positive = 1.20
+left_pitch_negative = 1.20
+left_pitch_positive = 1.00
+right_roll_negative = 1.20
+right_roll_positive = 0.52
+right_pitch_negative = 1.20
+right_pitch_positive = 1.05
+
 [api]
 enabled = true
 host = "0.0.0.0"
 port = 8878
 video_stale_seconds = 2.0
+remote_audio_enabled = true
+remote_audio_token_env = "BANGBOO_AUDIO_TOKEN"
+remote_audio_max_body_bytes = 65536
 
 [supervisor]
 restart_min_seconds = 0.5

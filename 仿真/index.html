@@ -217,6 +217,35 @@
           </div>
           <div id="panel-output-body" class="card-body">
             <div id="channel-list" class="channel-list"></div>
+            <section class="ear-tracking-panel" aria-labelledby="ear-tracking-title">
+              <div class="ear-tracking-heading">
+                <div>
+                  <span class="ear-tracking-kicker">EAR TRACKING · DEGREE</span>
+                  <strong id="ear-tracking-title">命令与实际位置对比</strong>
+                </div>
+                <span id="ear-feedback-status" class="mini-status waiting">等待舵机反馈</span>
+              </div>
+              <div class="ear-axis-tabs" role="group" aria-label="选择耳朵轴">
+                <button type="button" data-ear-axis="left_roll">左横滚</button>
+                <button type="button" data-ear-axis="left_pitch" class="active">左俯仰</button>
+                <button type="button" data-ear-axis="right_roll">右横滚</button>
+                <button type="button" data-ear-axis="right_pitch">右俯仰</button>
+              </div>
+              <div class="ear-chart-legend" aria-label="曲线图例">
+                <span class="command"><i></i>Agent下发</span>
+                <span class="actual"><i></i>舵机实际</span>
+                <small>12秒滚动窗口 · 同一角度坐标</small>
+              </div>
+              <div class="ear-chart-wrap">
+                <canvas id="ear-tracking-chart" role="img" aria-label="Agent耳朵下发角度与舵机实际角度折线图"></canvas>
+              </div>
+              <div class="ear-tracking-stats">
+                <div><span>Agent命令</span><strong id="ear-command-value">—</strong></div>
+                <div><span>实际位置</span><strong id="ear-actual-value">—</strong></div>
+                <div><span>跟踪误差</span><strong id="ear-error-value">—</strong></div>
+              </div>
+              <p class="ear-chart-source">Agent命令 /ear_servo/target · 实际位置 /ear_servo/status</p>
+            </section>
             <div class="media-row">
               <div class="expression-preview">
                 <div class="expression-surface">

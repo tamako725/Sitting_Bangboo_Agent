@@ -81,6 +81,40 @@ def test_stationary_action_mixes_equally_with_continuous_idle():
     assert sample["idle_mix_weight"] == 0.5
 
 
+def test_idle_dm_scale_affects_only_direct_idle_and_keeps_ears_unchanged():
+    library = FakeLibrary()
+    kwargs = {
+        "blend_seconds": 0.0,
+        "idle_overlay_enabled": True,
+        "idle_mix_ratio": 0.5,
+        "stationary_speed_threshold_degrees": 5.0,
+        "stationary_exit_speed_threshold_degrees": 8.0,
+        "stationary_min_seconds": 0.5,
+        "stationary_blend_seconds": 0.2,
+        "idle_loop_seam_seconds": 0.2,
+        "idle_dm_motion_amplitude_scale": {
+            "pitch": 1.3,
+            "roll": 1.4,
+            "yaw": 1.5,
+        },
+    }
+    direct_player = MotionPlayer(library, **kwargs)
+    direct_player.request("M4U0I0E1", 0.0)
+
+    direct = direct_player.sample(0.1)
+
+    np.testing.assert_allclose(direct["joints"][:3], [0.26, 0.28, 0.30])
+    np.testing.assert_allclose(direct["joints"][3:], np.full(4, 0.2))
+
+    overlay_player = MotionPlayer(library, **kwargs)
+    overlay_player.request("M1U0I0E0", 0.0)
+
+    overlaid = overlay_player.sample(1.0)
+
+    assert overlaid["idle_overlay_active"] is True
+    np.testing.assert_allclose(overlaid["joints"], np.full(7, 0.4))
+
+
 def test_moving_and_safety_outputs_bypass_idle_overlay():
     library = FakeLibrary()
     player = _player(library)

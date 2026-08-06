@@ -16,9 +16,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const requiredIds = [
   'viewport', 'vision-image', 'asr-text', 'decision-code', 'channel-list',
   'expression-image', 'expression-lottie', 'audio-name', 'end-simulation', 'stopped-overlay',
+  'ear-tracking-chart', 'ear-feedback-status', 'ear-command-value',
+  'ear-actual-value', 'ear-error-value',
   'panel-b', 'panel-c', 'panel-d', 'panel-decision', 'panel-output',
-  'touch-head-front', 'touch-cheek-left', 'touch-cheek-right', 'touch-head-top',
-  'touch-head-back', 'touch-belly', 'touch-butt-left', 'touch-butt-right',
+  'touch-cheek-left', 'touch-cheek-right', 'touch-head-top',
+  'touch-head-back-left', 'touch-head-back-right', 'touch-belly',
+  'touch-butt-left', 'touch-butt-right',
   'touch-hand-left', 'touch-hand-right', 'touch-force', 'touch-agent-area', 'touch-imu',
   'decision-transcript', 'decision-audio-level',
   "identity-status", "identity-label", "identity-friendliness", "identity-familiarity",
@@ -51,6 +54,12 @@ if (!source.includes('STATE_POLL_INTERVAL_MS = 20') || !source.includes('Express
 if (!source.includes("state.target_source === 'agent_api_fallback'")) {
   throw new Error('ROS断链时的Agent API目标兜底标记缺失');
 }
+if (!source.includes('class EarTrackingChart')
+    || !source.includes('state.ear_feedback')
+    || !source.includes("drawSeries('command'")
+    || !source.includes("drawSeries('actual'")) {
+  throw new Error('耳朵Agent命令与舵机实际位置同图对比逻辑缺失');
+}
 if (!source.includes("friendliness_score_used")
     || !source.includes("eui_reasons_by_dimension")
     || !source.includes("fired_stimuli")
@@ -69,6 +78,11 @@ if (!serverSource.includes('RosReceiverWatchdog')
     || !serverSource.includes('Agent API live, ROS body/ears stale')
     || !serverSource.includes('agent_api_fallback')) {
   throw new Error('ROS接收看门狗或目标兜底缺失');
+}
+if (!serverSource.includes('EAR_STATUS_TOPIC = "/ear_servo/status"')
+    || !serverSource.includes('parse_ear_status')
+    || !serverSource.includes('state.update_ear_status(msg.data)')) {
+  throw new Error('耳舵机实际位置ROS2状态接入缺失');
 }
 if (!serverSource.includes("argument.rpartition(\" \")")
     || !serverSource.includes('"application/json; charset=utf-8"')

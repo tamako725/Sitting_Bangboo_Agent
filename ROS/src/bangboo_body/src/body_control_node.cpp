@@ -69,6 +69,15 @@ struct AxisState
   double mit_kp{3.0};
   double mit_kd{0.2};
   double mit_torque{0.0};
+  double max_target_velocity{0.5};
+  double max_target_acceleration{1.0};
+  double startup_alignment_position_tolerance_rad{0.05};
+  double friction_feedforward_torque{0.0};
+  double friction_feedforward_torque_rate{1.0};
+  double gravity_feedforward_constant_torque{0.0};
+  double gravity_feedforward_rear_torque{0.0};
+  double gravity_feedforward_zero_position{0.0};
+  double gravity_feedforward_torque_rate{1.0};
   double position_sign{1.0};
   rclcpp::Time last_enable_time{0, 0, RCL_ROS_TIME};
   int enable_attempts{0};
@@ -131,6 +140,35 @@ public:
         "agent_takeover_rate_hz", 100.0));
     max_agent_target_velocity_ = std::max(0.01, declare_parameter<double>(
         "agent_max_target_velocity", 0.5));
+    max_agent_target_acceleration_ = std::max(0.01, declare_parameter<double>(
+        "agent_max_target_acceleration", 1.0));
+    startup_alignment_timeout_seconds_ = std::max(1.0, declare_parameter<double>(
+      "startup_alignment_timeout_seconds", 15.0));
+    startup_alignment_position_tolerance_rad_ = std::max(0.001, declare_parameter<double>(
+      "startup_alignment_position_tolerance_rad", 0.05));
+    startup_alignment_speed_tolerance_rad_s_ = std::max(0.001, declare_parameter<double>(
+      "startup_alignment_speed_tolerance_rad_s", 0.10));
+    startup_alignment_settle_seconds_ = std::max(0.0, declare_parameter<double>(
+      "startup_alignment_settle_seconds", 0.30));
+    friction_feedforward_enabled_ = declare_parameter<bool>(
+      "friction_feedforward_enabled", false);
+    friction_feedforward_deadband_ = std::max(0.0, declare_parameter<double>(
+      "friction_feedforward_deadband", 0.003));
+    friction_feedforward_full_error_ = std::max(
+      friction_feedforward_deadband_ + 1e-6, declare_parameter<double>(
+        "friction_feedforward_full_error", 0.020));
+    friction_feedforward_max_torque_ = std::max(0.0, declare_parameter<double>(
+      "friction_feedforward_max_torque", 0.20));
+    gravity_feedforward_enabled_ = declare_parameter<bool>(
+      "gravity_feedforward_enabled", true);
+    gravity_feedforward_max_torque_ = std::max(0.0, declare_parameter<double>(
+      "gravity_feedforward_max_torque", 1.0));
+    tracking_error_protection_enabled_ = declare_parameter<bool>(
+      "tracking_error_protection_enabled", true);
+    tracking_error_limit_rad_ = std::max(0.01, declare_parameter<double>(
+      "tracking_error_limit_rad", 0.20));
+    tracking_error_duration_seconds_ = std::max(0.1, declare_parameter<double>(
+      "tracking_error_duration_seconds", 3.0));
     motor_command_topic_ = declare_parameter<std::string>(
       "motor_command_topic", "/body_motors/command");
     motor_control_topic_ = declare_parameter<std::string>(
@@ -143,7 +181,8 @@ public:
     left_ear_roll_sign_ = declare_parameter<double>("left_ear_roll_sign", 1.0) < 0.0 ? -1.0 : 1.0;
     left_ear_pitch_sign_ = declare_parameter<double>("left_ear_pitch_sign", 1.0) < 0.0 ? -1.0 : 1.0;
     right_ear_roll_sign_ = declare_parameter<double>("right_ear_roll_sign", 1.0) < 0.0 ? -1.0 : 1.0;
-    right_ear_pitch_sign_ = declare_parameter<double>("right_ear_pitch_sign", 1.0) < 0.0 ? -1.0 : 1.0;
+    right_ear_pitch_sign_ = declare_parameter<double>("right_ear_pitch_sign",
+        1.0) < 0.0 ? -1.0 : 1.0;
     init_default_axes();
     configure_axes();
     start_time_ = now();
@@ -174,8 +213,10 @@ public:
       });
     ear_command_pub_ = create_publisher<std_msgs::msg::String>(
       ear_command_topic_, rclcpp::QoS(10));
-    motor_command_pub_ = create_publisher<msg::BodyMotorCommand>(motor_command_topic_, rclcpp::QoS(10));
-    motor_control_pub_ = create_publisher<msg::BodyMotorControl>(motor_control_topic_, rclcpp::QoS(10));
+    motor_command_pub_ = create_publisher<msg::BodyMotorCommand>(motor_command_topic_,
+        rclcpp::QoS(10));
+    motor_control_pub_ = create_publisher<msg::BodyMotorControl>(motor_control_topic_,
+        rclcpp::QoS(10));
     motor_state_sub_ = create_subscription<msg::BodyMotorState>(
       motor_state_topic_, rclcpp::SensorDataQoS(),
       [this](msg::BodyMotorState::ConstSharedPtr message) {handle_motor_state(*message);});
@@ -200,12 +241,20 @@ public:
       get_logger(),
       "body control ready. test_topic=%s external_topic=%s offline_timeout=%.1fs "
       "enable_retry=%.1fs recovery_min_hz=%.1f yaw=0x%03X roll=0x%03X "
-      "pitch=0x%03X takeover_hold=%.2fs transition=%.2fs max_velocity=%.2frad/s",
+      "pitch=0x%03X takeover_hold=%.2fs transition=%.2fs "
+      "yaw_max_velocity=%.2frad/s yaw_max_acceleration=%.2frad/s^2 "
+      "startup_timeout=%.2fs startup_tolerance_yaw=%.3frad "
+      "startup_tolerance_roll=%.3frad startup_tolerance_pitch=%.3frad",
       test_control_topic_.c_str(), external_target_topic_.c_str(),
       static_cast<double>(offline_timeout_ms_) / 1000.0,
       static_cast<double>(enable_retry_period_ms_) / 1000.0, recovery_min_hz_,
       axes_[0].motor_can_id, axes_[1].motor_can_id, axes_[2].motor_can_id,
-      takeover_hold_seconds_, takeover_transition_seconds_, max_agent_target_velocity_);
+      takeover_hold_seconds_, takeover_transition_seconds_, axes_[0].max_target_velocity,
+      axes_[0].max_target_acceleration,
+      startup_alignment_timeout_seconds_,
+      axes_[0].startup_alignment_position_tolerance_rad,
+      axes_[1].startup_alignment_position_tolerance_rad,
+      axes_[2].startup_alignment_position_tolerance_rad);
   }
 
 private:
@@ -249,9 +298,33 @@ private:
       axis.mit_kp = declare_parameter<double>(axis.name + ".mit_kp", axis.mit_kp);
       axis.mit_kd = declare_parameter<double>(axis.name + ".mit_kd", axis.mit_kd);
       axis.mit_torque = declare_parameter<double>(axis.name + ".mit_torque", axis.mit_torque);
+      axis.max_target_velocity = std::max(0.01, declare_parameter<double>(
+        axis.name + ".max_target_velocity", max_agent_target_velocity_));
+      axis.max_target_acceleration = std::max(0.01, declare_parameter<double>(
+        axis.name + ".max_target_acceleration", max_agent_target_acceleration_));
+      axis.startup_alignment_position_tolerance_rad = std::max(
+        0.001, declare_parameter<double>(
+          axis.name + ".startup_alignment_position_tolerance_rad",
+          startup_alignment_position_tolerance_rad_));
+      axis.friction_feedforward_torque = std::clamp(std::abs(declare_parameter<double>(
+        axis.name + ".friction_feedforward_torque", 0.0)), 0.0,
+        friction_feedforward_max_torque_);
+      axis.friction_feedforward_torque_rate = std::max(0.01, declare_parameter<double>(
+        axis.name + ".friction_feedforward_torque_rate", 1.0));
+      axis.gravity_feedforward_constant_torque = std::clamp(declare_parameter<double>(
+        axis.name + ".gravity_feedforward_constant_torque", 0.0),
+        -gravity_feedforward_max_torque_, gravity_feedforward_max_torque_);
+      axis.gravity_feedforward_rear_torque = std::clamp(declare_parameter<double>(
+        axis.name + ".gravity_feedforward_rear_torque", 0.0),
+        -gravity_feedforward_max_torque_, gravity_feedforward_max_torque_);
+      axis.gravity_feedforward_zero_position = std::clamp(declare_parameter<double>(
+        axis.name + ".gravity_feedforward_zero_position", axis.neutral_position),
+        axis.neutral_position + axis.mit_position_min,
+        axis.neutral_position + axis.mit_position_max);
+      axis.gravity_feedforward_torque_rate = std::max(0.01, declare_parameter<double>(
+        axis.name + ".gravity_feedforward_torque_rate", 1.0));
       axis.position_sign = declare_parameter<double>(axis.name + ".position_sign",
           axis.position_sign) < 0.0 ? -1.0 : 1.0;
-
     }
   }
 
@@ -474,6 +547,7 @@ private:
 
   void publish_all_axes_mit_command()
   {
+    update_feedforward();
     msg::BodyMotorCommand message;
     message.header.stamp = now();
     message.sequence = ++motor_command_sequence_;
@@ -486,17 +560,238 @@ private:
       message.velocity[index] = axis.mit_velocity;
       message.kp[index] = axis.mit_kp;
       message.kd[index] = axis.mit_kd;
-      message.torque[index] = axis.mit_torque;
+      message.torque[index] = axis.mit_torque + friction_feedforward_output_[index] +
+        gravity_feedforward_output_[index];
     }
     motor_command_pub_->publish(message);
   }
 
+  double desired_friction_feedforward(size_t index) const
+  {
+    if (!friction_feedforward_enabled_ || !startup_alignment_complete_ ||
+      takeover_in_progress_ || !agent_follow_active_ || !has_agent_target_ ||
+      !mit_control_enabled_ || !motion_authorized_ || safety_latched_ || !control_started_)
+    {
+      return 0.0;
+    }
+    const auto & axis = axes_[index];
+    const double magnitude = axis.friction_feedforward_torque;
+    if (!axis.active || magnitude <= 0.0 || !axis.has_feedback || !axis.online) {
+      return 0.0;
+    }
+    const double error = limited_mit_position(axis) - axis.position;
+    const double absolute_error = std::abs(error);
+    if (!std::isfinite(error) || absolute_error <= friction_feedforward_deadband_) {
+      return 0.0;
+    }
+    const double u = std::clamp(
+      (absolute_error - friction_feedforward_deadband_) /
+      (friction_feedforward_full_error_ - friction_feedforward_deadband_), 0.0, 1.0);
+    const double gain = u * u * (3.0 - 2.0 * u);
+    return std::copysign(magnitude * gain, error);
+  }
+
+  double desired_gravity_feedforward(size_t index) const
+  {
+    if (!gravity_feedforward_enabled_ || !mit_control_enabled_ || !motion_authorized_ ||
+      safety_latched_ || !control_started_)
+    {
+      return 0.0;
+    }
+    const auto & axis = axes_[index];
+    if (!axis.active || !axis.has_feedback || !axis.online || axis.state != 1 ||
+      !std::isfinite(axis.position))
+    {
+      return 0.0;
+    }
+    if (axis.gravity_feedforward_constant_torque != 0.0) {
+      return axis.gravity_feedforward_constant_torque;
+    }
+    if (axis.gravity_feedforward_rear_torque == 0.0) {
+      return 0.0;
+    }
+    const double rear_limit = axis.neutral_position + axis.mit_position_min;
+    const double compensation_span = axis.gravity_feedforward_zero_position - rear_limit;
+    if (compensation_span <= 1e-9) {
+      return 0.0;
+    }
+    const double rear_weight = std::clamp(
+      (axis.gravity_feedforward_zero_position - axis.position) / compensation_span, 0.0, 1.0);
+    return axis.gravity_feedforward_rear_torque * rear_weight;
+  }
+
+  void update_feedforward()
+  {
+    const auto now_time = std::chrono::steady_clock::now();
+    const double dt = std::clamp(std::chrono::duration<double>(
+      now_time - friction_feedforward_last_update_).count(), 0.0, 0.1);
+    friction_feedforward_last_update_ = now_time;
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      const double friction_target = desired_friction_feedforward(index);
+      const double friction_max_change =
+        axes_[index].friction_feedforward_torque_rate * dt;
+      friction_feedforward_output_[index] += std::clamp(
+        friction_target - friction_feedforward_output_[index],
+        -friction_max_change, friction_max_change);
+      const double gravity_target = desired_gravity_feedforward(index);
+      const double gravity_max_change =
+        axes_[index].gravity_feedforward_torque_rate * dt;
+      gravity_feedforward_output_[index] += std::clamp(
+        gravity_target - gravity_feedforward_output_[index],
+        -gravity_max_change, gravity_max_change);
+    }
+  }
+
+  void reset_feedforward()
+  {
+    friction_feedforward_output_.fill(0.0);
+    gravity_feedforward_output_.fill(0.0);
+    friction_feedforward_last_update_ = std::chrono::steady_clock::now();
+  }
+
+  void reset_tracking_error_monitor()
+  {
+    tracking_error_active_.fill(false);
+  }
+
+  void reset_startup_alignment_monitor()
+  {
+    startup_alignment_waiting_for_settle_ = false;
+    startup_alignment_settle_started_at_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    startup_alignment_deadline_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  }
+
+  bool startup_alignment_settled(const rclcpp::Time & now_time)
+  {
+    bool within_tolerance = true;
+    for (const auto & axis : axes_) {
+      if (!axis.active) {
+        continue;
+      }
+      const double position_error = axis.neutral_position - axis.position;
+      if (!axis.has_feedback || !axis.online || axis.state != 1 ||
+        !std::isfinite(position_error) || !std::isfinite(axis.velocity) ||
+        std::abs(position_error) > axis.startup_alignment_position_tolerance_rad ||
+        std::abs(axis.velocity) > startup_alignment_speed_tolerance_rad_s_)
+      {
+        within_tolerance = false;
+        break;
+      }
+    }
+    if (!within_tolerance) {
+      startup_alignment_settle_started_at_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      return false;
+    }
+    if (startup_alignment_settle_started_at_.nanoseconds() == 0) {
+      startup_alignment_settle_started_at_ = now_time;
+    }
+    return (now_time - startup_alignment_settle_started_at_).seconds() >=
+           startup_alignment_settle_seconds_;
+  }
+
+  std::string startup_alignment_diagnostics() const
+  {
+    std::ostringstream message;
+    message << std::fixed << std::setprecision(3);
+    for (const auto & axis : axes_) {
+      if (!axis.active) {
+        continue;
+      }
+      message << axis.name << " target=" << axis.neutral_position <<
+        "rad position=" << axis.position << "rad error=" <<
+        (axis.neutral_position - axis.position) << "rad velocity=" <<
+        axis.velocity << "rad/s; ";
+    }
+    return message.str();
+  }
+
+  void latch_startup_alignment_fault()
+  {
+    tracking_error_fault_message_ = "startup alignment timeout: " +
+      startup_alignment_diagnostics();
+    tracking_error_fault_latched_ = true;
+    safety_latched_ = true;
+    safety_disable_sent_ = false;
+    motion_authorized_ = false;
+    activation_requested_ = false;
+    pending_mit_enable_ = false;
+    disable_mit_control();
+    publish_motor_control(msg::BodyMotorControl::DISABLE, 0x07);
+    safety_disable_sent_ = true;
+    reset_tracking_error_monitor();
+    reset_startup_alignment_monitor();
+    RCLCPP_ERROR(
+      get_logger(), "body startup-alignment protection latched; all motors disabled: %s",
+      tracking_error_fault_message_.c_str());
+  }
+
+  void latch_tracking_error_fault(
+    size_t index, double command, double error, double duration_seconds)
+  {
+    std::ostringstream message;
+    message << std::fixed << std::setprecision(3) <<
+      "axis=" << axes_[index].name << " command=" << command <<
+      "rad position=" << axes_[index].position << "rad error=" << error <<
+      "rad velocity=" << axes_[index].velocity << "rad/s torque=" <<
+      axes_[index].torque << "Nm duration=" << duration_seconds << "s";
+    tracking_error_fault_message_ = message.str();
+    tracking_error_fault_latched_ = true;
+    safety_latched_ = true;
+    safety_disable_sent_ = false;
+    motion_authorized_ = false;
+    activation_requested_ = false;
+    pending_mit_enable_ = false;
+    disable_mit_control();
+    publish_motor_control(msg::BodyMotorControl::DISABLE, 0x07);
+    safety_disable_sent_ = true;
+    reset_tracking_error_monitor();
+    RCLCPP_ERROR(
+      get_logger(), "body tracking-error protection latched; all motors disabled: %s",
+      tracking_error_fault_message_.c_str());
+  }
+
+  bool check_tracking_error_protection(std::chrono::steady_clock::time_point now_time)
+  {
+    if (!tracking_error_protection_enabled_ || !startup_alignment_complete_ ||
+      takeover_in_progress_ || !agent_follow_active_ || !has_agent_target_ ||
+      !mit_control_enabled_ || !motion_authorized_ || safety_latched_ || !control_started_)
+    {
+      reset_tracking_error_monitor();
+      return false;
+    }
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      const auto & axis = axes_[index];
+      const double command = limited_mit_position(axis);
+      const double error = command - axis.position;
+      if (!axis.active || !axis.has_feedback || !axis.online || !std::isfinite(error) ||
+        std::abs(error) <= tracking_error_limit_rad_)
+      {
+        tracking_error_active_[index] = false;
+        continue;
+      }
+      if (!tracking_error_active_[index]) {
+        tracking_error_active_[index] = true;
+        tracking_error_started_at_[index] = now_time;
+        continue;
+      }
+      const double duration_seconds = std::chrono::duration<double>(
+        now_time - tracking_error_started_at_[index]).count();
+      if (duration_seconds >= tracking_error_duration_seconds_) {
+        latch_tracking_error_fault(index, command, error, duration_seconds);
+        return true;
+      }
+    }
+    return false;
+  }
+
   void publish_zero_mit_command()
   {
+    reset_feedforward();
     msg::BodyMotorCommand message;
     message.header.stamp = now();
     message.sequence = ++motor_command_sequence_;
     for (size_t index = 0; index < axes_.size(); ++index) {
+      axes_[index].mit_velocity = 0.0;
       if (axes_[index].active) {
         message.axis_mask |= static_cast<uint8_t>(1U << index);
       }
@@ -513,6 +808,8 @@ private:
     agent_follow_active_ = false;
     takeover_in_progress_ = false;
     ear_startup_home_sent_ = false;
+    reset_tracking_error_monitor();
+    reset_startup_alignment_monitor();
     for (auto & axis : axes_) {
       axis.last_enable_time = rclcpp::Time(0, 0, RCL_ROS_TIME);
       axis.enable_attempts = 0;
@@ -521,7 +818,7 @@ private:
 
   void clear_safety_if_recovered()
   {
-    if (!safety_latched_ || !all_axes_recovered()) {
+    if (!safety_latched_ || tracking_error_fault_latched_ || !all_axes_recovered()) {
       return;
     }
     safety_latched_ = false;
@@ -600,6 +897,7 @@ private:
         relative[index] * axes_[index].position_sign,
         axes_[index].mit_position_min, axes_[index].mit_position_max);
       axes_[index].mit_position = axes_[index].neutral_position + limited_relative;
+      axes_[index].mit_velocity = 0.0;
     }
   }
 
@@ -621,21 +919,29 @@ private:
       RCLCPP_WARN(get_logger(), "cannot restart Agent takeover before a valid target is received");
       return;
     }
-    double max_distance = 0.0;
+    double required_transition_seconds = takeover_transition_seconds_;
     for (size_t index = 0; index < axes_.size(); ++index) {
       takeover_start_[index] = axes_[index].position;
       takeover_target_[index] = startup_alignment_complete_ ?
         agent_target_[index] : axes_[index].neutral_position;
       axes_[index].mit_position = takeover_start_[index];
-      max_distance = std::max(max_distance,
-        std::abs(takeover_target_[index] - takeover_start_[index]));
+      axes_[index].mit_velocity = 0.0;
+      const double distance = std::abs(takeover_target_[index] - takeover_start_[index]);
+      if (axes_[index].active) {
+        required_transition_seconds = std::max(required_transition_seconds,
+          1.875 * distance / axes_[index].max_target_velocity);
+        required_transition_seconds = std::max(required_transition_seconds,
+          std::sqrt(5.773502692 * distance / axes_[index].max_target_acceleration));
+      }
     }
-    // A minimum-jerk curve peaks at 1.875 * distance / duration. Extend the
-    // transition when necessary so startup cannot exceed the configured slew limit.
-    active_transition_seconds_ = std::max(takeover_transition_seconds_,
-      1.875 * max_distance / max_agent_target_velocity_);
+    // Quintic minimum-jerk motion peaks at 1.875*distance/duration velocity and
+    // 5.7735*distance/duration^2 acceleration. Extend it to obey every active axis.
+    active_transition_seconds_ = required_transition_seconds;
     takeover_start_time_ = now();
     takeover_last_update_time_ = takeover_start_time_;
+    if (!startup_alignment_complete_) {
+      reset_startup_alignment_monitor();
+    }
     takeover_in_progress_ = true;
     agent_follow_active_ = true;
     mit_control_enabled_ = true;
@@ -656,6 +962,7 @@ private:
     if (!agent_follow_active_ || !mit_control_enabled_ || !motion_authorized_ ||
       safety_latched_ || !control_started_ || (!takeover_in_progress_ && !has_agent_target_))
     {
+      reset_tracking_error_monitor();
       return;
     }
     const auto now_time = now();
@@ -664,6 +971,7 @@ private:
       if (elapsed <= takeover_hold_seconds_) {
         for (size_t index = 0; index < axes_.size(); ++index) {
           axes_[index].mit_position = takeover_start_[index];
+          axes_[index].mit_velocity = 0.0;
         }
       } else {
         if (!startup_alignment_complete_ && !ear_startup_home_sent_) {
@@ -683,25 +991,63 @@ private:
           command.data = stream.str();
           ear_command_pub_->publish(command);
           ear_startup_home_sent_ = true;
+          startup_alignment_deadline_ = now_time + rclcpp::Duration::from_seconds(std::max(
+            startup_alignment_timeout_seconds_,
+            active_transition_seconds_ + startup_alignment_settle_seconds_ + 1.0));
           RCLCPP_WARN(get_logger(),
             "startup alignment moving; request synchronized ear home over %.3fs",
             active_transition_seconds_);
         }
         const double u = std::clamp(
           (elapsed - takeover_hold_seconds_) / active_transition_seconds_, 0.0, 1.0);
+        const double u2 = u * u;
+        const double u3 = u2 * u;
         const double blend = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+        const double blend_velocity =
+          (30.0 * u2 - 60.0 * u3 + 30.0 * u3 * u) / active_transition_seconds_;
         for (size_t index = 0; index < axes_.size(); ++index) {
-          axes_[index].mit_position = takeover_start_[index] +
-            blend * (takeover_target_[index] - takeover_start_[index]);
+          const double distance = takeover_target_[index] - takeover_start_[index];
+          axes_[index].mit_position = takeover_start_[index] + blend * distance;
+          axes_[index].mit_velocity = blend_velocity * distance;
         }
         if (u >= 1.0) {
-          takeover_in_progress_ = false;
           if (!startup_alignment_complete_) {
-            startup_alignment_complete_ = true;
-            has_agent_target_ = false;
-            RCLCPP_WARN(get_logger(),
-              "startup neutral reached; enable slew-limited Agent standby tracking");
+            if (!startup_alignment_waiting_for_settle_) {
+              startup_alignment_waiting_for_settle_ = true;
+              RCLCPP_WARN(
+                get_logger(),
+                "startup neutral trajectory complete; hold target until all active axes stay "
+                "within yaw=%.3frad roll=%.3frad pitch=%.3frad and %.3frad/s "
+                "for %.2fs (timeout %.2fs)",
+                axes_[0].startup_alignment_position_tolerance_rad,
+                axes_[1].startup_alignment_position_tolerance_rad,
+                axes_[2].startup_alignment_position_tolerance_rad,
+                startup_alignment_speed_tolerance_rad_s_,
+                startup_alignment_settle_seconds_, startup_alignment_timeout_seconds_);
+            }
+            const bool alignment_timed_out =
+              startup_alignment_deadline_.nanoseconds() > 0 &&
+              now_time >= startup_alignment_deadline_;
+            if (startup_alignment_settled(now_time)) {
+              takeover_in_progress_ = false;
+              startup_alignment_complete_ = true;
+              startup_alignment_waiting_for_settle_ = false;
+              has_agent_target_ = false;
+              RCLCPP_WARN(
+                get_logger(),
+                "startup neutral actually reached and settled; enable slew-limited Agent "
+                "standby tracking");
+            } else if (alignment_timed_out) {
+              latch_startup_alignment_fault();
+              return;
+            } else {
+              RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "startup neutral not settled yet; continue holding: %s",
+                startup_alignment_diagnostics().c_str());
+            }
           } else {
+            takeover_in_progress_ = false;
             RCLCPP_WARN(get_logger(),
               "Agent takeover transition complete; enable slew-limited tracking");
           }
@@ -710,13 +1056,49 @@ private:
     } else {
       const double dt = std::clamp(
         (now_time - takeover_last_update_time_).seconds(), 0.0, 0.1);
-      const double max_step = max_agent_target_velocity_ * dt;
       for (size_t index = 0; index < axes_.size(); ++index) {
-        const double error = agent_target_[index] - axes_[index].mit_position;
-        axes_[index].mit_position += std::clamp(error, -max_step, max_step);
+        auto & axis = axes_[index];
+        if (!axis.active || dt <= 0.0) {
+          axis.mit_velocity = 0.0;
+          continue;
+        }
+        const double error = agent_target_[index] - axis.mit_position;
+        const double max_velocity_change = axis.max_target_acceleration * dt;
+        const double settle_position_tolerance =
+          0.5 * axis.max_target_acceleration * dt * dt;
+        if (std::abs(error) <= settle_position_tolerance &&
+          std::abs(axis.mit_velocity) <= max_velocity_change)
+        {
+          axis.mit_position = agent_target_[index];
+          axis.mit_velocity = 0.0;
+          continue;
+        }
+        const double stopping_velocity = std::sqrt(
+          2.0 * axis.max_target_acceleration * std::abs(error));
+        const double desired_velocity = error == 0.0 ? 0.0 : std::copysign(
+          std::min(axis.max_target_velocity, stopping_velocity), error);
+        const double previous_velocity = axis.mit_velocity;
+        axis.mit_velocity += std::clamp(
+          desired_velocity - axis.mit_velocity,
+          -max_velocity_change, max_velocity_change);
+        const double next_position = axis.mit_position +
+          0.5 * (previous_velocity + axis.mit_velocity) * dt;
+        const bool crosses_target =
+          (error > 0.0 && next_position >= agent_target_[index]) ||
+          (error < 0.0 && next_position <= agent_target_[index]);
+        if (crosses_target && std::abs(previous_velocity) <= max_velocity_change)
+        {
+          axis.mit_position = agent_target_[index];
+          axis.mit_velocity = 0.0;
+        } else {
+          axis.mit_position = next_position;
+        }
       }
     }
     takeover_last_update_time_ = now_time;
+    if (check_tracking_error_protection(std::chrono::steady_clock::now())) {
+      return;
+    }
     publish_all_axes_mit_command();
   }
 
@@ -768,12 +1150,12 @@ private:
     }
 
     const auto parse_numbers = [&values](std::istringstream & stream) {
-      double value = 0.0;
-      while (stream >> value) {
-        values.push_back(value);
-      }
-      return stream.eof();
-    };
+        double value = 0.0;
+        while (stream >> value) {
+          values.push_back(value);
+        }
+        return stream.eof();
+      };
 
     if (first == "targets" || first == "target" || first == "external_targets" ||
       first == "motor_targets")
@@ -851,6 +1233,28 @@ private:
     std::string op;
     iss >> op;
     if (op.empty()) {
+      return;
+    }
+
+    if (op == "reset_fault" || op == "reset_safety" || op == "clear_fault") {
+      if (!tracking_error_fault_latched_) {
+        RCLCPP_WARN(get_logger(), "no latched body tracking-error fault to reset");
+        return;
+      }
+      tracking_error_fault_latched_ = false;
+      tracking_error_fault_message_.clear();
+      safety_latched_ = false;
+      safety_disable_sent_ = false;
+      motion_authorized_ = false;
+      activation_requested_ = false;
+      pending_mit_enable_ = false;
+      reset_startup_sequence();
+      // A disabled DM motor stops the driver's continuous MIT exchange. Resume
+      // zero-gain, zero-torque probing without enabling torque so feedback can
+      // recover before the operator explicitly sends mit_on.
+      publish_zero_mit_command();
+      RCLCPP_WARN(get_logger(),
+        "body tracking-error fault reset; inspect mechanics, then send mit_on to re-enable");
       return;
     }
 
@@ -961,7 +1365,10 @@ private:
     }
 
     feedback_log_ << std::fixed << std::setprecision(4);
-    if (safety_latched_) {
+    if (tracking_error_fault_latched_) {
+      feedback_log_ << "ERROR: TRACKING_ERROR safety_disable=active fault=\"" <<
+        tracking_error_fault_message_ << "\" ";
+    } else if (safety_latched_) {
       feedback_log_ << "ERROR: MOTOR_OFFLINE safety_disable=active ";
     } else if (!activation_requested_) {
       feedback_log_ << "WAIT_AGENT ";
@@ -973,6 +1380,8 @@ private:
 
     if (!control_started_) {
       feedback_log_ << "startup_phase=WAIT_READY ";
+    } else if (!startup_alignment_complete_ && startup_alignment_waiting_for_settle_) {
+      feedback_log_ << "startup_phase=SETTLING ";
     } else if (!startup_alignment_complete_ && takeover_in_progress_) {
       feedback_log_ << "startup_phase=ALIGNING ";
     } else if (!startup_alignment_complete_) {
@@ -983,9 +1392,20 @@ private:
       feedback_log_ << "startup_phase=AGENT_TRACKING ";
     }
 
-    for (const auto & axis : axes_) {
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      const auto & axis = axes_[index];
       feedback_log_ << axis.name << "_pos=" << axis.position
                     << " " << axis.name << "_cmd=" << limited_mit_position(axis)
+                    << " " << axis.name << "_vel=" << axis.velocity
+                    << " " << axis.name << "_cmd_vel=" << axis.mit_velocity
+                    << " " << axis.name << "_torque=" << axis.torque
+                    << " " << axis.name << "_ff="
+                    << (friction_feedforward_output_[index] +
+      gravity_feedforward_output_[index])
+                    << " " << axis.name << "_friction_ff="
+                    << friction_feedforward_output_[index]
+                    << " " << axis.name << "_gravity_ff="
+                    << gravity_feedforward_output_[index]
                     << " " << axis.name << "_neutral=" << axis.neutral_position
                     << " " << axis.name << "_active=" << (axis.active ? "true" : "false")
                     << " " << axis.name << "_state=" << axis.state
@@ -1037,6 +1457,28 @@ private:
   double takeover_transition_seconds_{3.0};
   double takeover_rate_hz_{100.0};
   double max_agent_target_velocity_{0.5};
+  double max_agent_target_acceleration_{1.0};
+  double startup_alignment_timeout_seconds_{15.0};
+  double startup_alignment_position_tolerance_rad_{0.05};
+  double startup_alignment_speed_tolerance_rad_s_{0.10};
+  double startup_alignment_settle_seconds_{0.30};
+  bool friction_feedforward_enabled_{false};
+  double friction_feedforward_deadband_{0.003};
+  double friction_feedforward_full_error_{0.020};
+  double friction_feedforward_max_torque_{0.20};
+  bool gravity_feedforward_enabled_{true};
+  double gravity_feedforward_max_torque_{1.0};
+  bool tracking_error_protection_enabled_{true};
+  double tracking_error_limit_rad_{0.20};
+  double tracking_error_duration_seconds_{3.0};
+  bool tracking_error_fault_latched_{false};
+  std::string tracking_error_fault_message_;
+  std::array<bool, 3> tracking_error_active_{};
+  std::array<std::chrono::steady_clock::time_point, 3> tracking_error_started_at_{};
+  std::array<double, 3> friction_feedforward_output_{};
+  std::array<double, 3> gravity_feedforward_output_{};
+  std::chrono::steady_clock::time_point friction_feedforward_last_update_{
+    std::chrono::steady_clock::now()};
   double active_transition_seconds_{3.0};
   double left_ear_roll_sign_{1.0};
   double left_ear_pitch_sign_{1.0};
@@ -1047,12 +1489,15 @@ private:
   bool agent_follow_active_{false};
   bool takeover_in_progress_{false};
   bool startup_alignment_complete_{false};
+  bool startup_alignment_waiting_for_settle_{false};
   bool ear_startup_home_sent_{false};
   std::array<double, 3> agent_target_{};
   std::array<double, 3> takeover_start_{};
   std::array<double, 3> takeover_target_{};
   rclcpp::Time takeover_start_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time takeover_last_update_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time startup_alignment_settle_started_at_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time startup_alignment_deadline_{0, 0, RCL_ROS_TIME};
   EarTarget current_ear_target_;
   std::vector<double> last_external_target_;
   std::ofstream feedback_log_;

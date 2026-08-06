@@ -149,6 +149,9 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
         put_latest(output_queue, neutral_state())
         stop_event.wait()
         return
+    if config["backend"] == "remote_http":
+        stop_event.wait()
+        return
     if config["backend"] != "arecord":
         raise ValueError(f"unsupported audio backend: {config['backend']}")
 

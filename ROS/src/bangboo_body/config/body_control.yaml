@@ -25,7 +25,31 @@ body_control_node:
     agent_takeover_hold_seconds: 0.5
     agent_takeover_transition_seconds: 3.0
     agent_takeover_rate_hz: 100.0
+    # Per-axis values below override these Agent-following fallbacks.
     agent_max_target_velocity: 0.5
+    agent_max_target_acceleration: 1.0
+    # The minimum-jerk trajectory may finish before the loaded mechanism reaches neutral.
+    # Keep holding neutral until every active axis is actually settled, but never push forever.
+    startup_alignment_timeout_seconds: 15.0
+    # Per-axis values below override this startup-alignment fallback.
+    startup_alignment_position_tolerance_rad: 0.05  # about 2.9 degrees
+    startup_alignment_speed_tolerance_rad_s: 0.10
+    startup_alignment_settle_seconds: 0.30
+    # Optional Coulomb-friction feedforward for slow neck motion. Keep disabled
+    # until each axis has been tested with mechanical clearance and an E-stop.
+    # Torque ramps smoothly from zero at deadband to the per-axis value at full_error.
+    friction_feedforward_enabled: true
+    friction_feedforward_deadband: 0.003      # rad, about 0.17 degrees
+    friction_feedforward_full_error: 0.020    # rad, about 1.15 degrees
+    friction_feedforward_max_torque: 0.20     # N*m hard configuration clamp
+    # Angle-based gravity compensation is also active during startup alignment.
+    gravity_feedforward_enabled: true
+    gravity_feedforward_max_torque: 1.0       # N*m hard configuration clamp
+    # Latch and disable all body motors if an axis cannot follow its slew-limited
+    # MIT position command. Recovery requires reset_fault followed by mit_on.
+    tracking_error_protection_enabled: true
+    tracking_error_limit_rad: 0.20            # about 11.5 degrees
+    tracking_error_duration_seconds: 3.0
     ear_target_topic: /ear_servo/target
     # Triggers synchronized ear homing when the body leaves its startup hold.
     ear_command_topic: /ear_servo/command
@@ -46,9 +70,17 @@ body_control_node:
     yaw.mit_position_min: -0.7
     yaw.mit_position_max: 0.7
     yaw.mit_velocity: 0.0
-    yaw.mit_kp: 3.0
-    yaw.mit_kd: 0.2
+    yaw.mit_kp: 6.0
+    yaw.mit_kd: 0.3
     yaw.mit_torque: 0.0
+    yaw.max_target_velocity: 0.4
+    yaw.max_target_acceleration: 1.0
+    # Increased by 0.03 rad from the original 0.05 rad startup tolerance.
+    yaw.startup_alignment_position_tolerance_rad: 0.08
+    yaw.friction_feedforward_torque: 0.20
+    yaw.friction_feedforward_torque_rate: 1.0
+    yaw.gravity_feedforward_rear_torque: 0.0
+    yaw.gravity_feedforward_torque_rate: 1.0
     # Set to -1.0 if the physical yaw motor direction is reversed.
     yaw.position_sign: 1.0
 
@@ -63,9 +95,16 @@ body_control_node:
     roll.mit_position_min: -0.54
     roll.mit_position_max: 0.54
     roll.mit_velocity: 0.0
-    roll.mit_kp: 4.0
-    roll.mit_kd: 0.2
+    roll.mit_kp: 6.0
+    roll.mit_kd: 0.3
     roll.mit_torque: 0.0
+    roll.max_target_velocity: 0.5
+    roll.max_target_acceleration: 1.0
+    roll.startup_alignment_position_tolerance_rad: 0.05
+    roll.friction_feedforward_torque: 0.0
+    roll.friction_feedforward_torque_rate: 1.0
+    roll.gravity_feedforward_rear_torque: 0.0
+    roll.gravity_feedforward_torque_rate: 1.0
     # Set to -1.0 if the physical roll motor direction is reversed.
     roll.position_sign: 1.0
 
@@ -80,9 +119,17 @@ body_control_node:
     pitch.mit_position_min: -0.4
     pitch.mit_position_max: 0.5
     pitch.mit_velocity: 0.0
-    pitch.mit_kp: 4.0
-    pitch.mit_kd: 0.2
+    pitch.mit_kp: 6.0
+    pitch.mit_kd: 0.3
     pitch.mit_torque: 0.0
+    pitch.max_target_velocity: 0.5
+    pitch.max_target_acceleration: 1.0
+    pitch.startup_alignment_position_tolerance_rad: 0.05
+    pitch.friction_feedforward_torque: 0.0
+    pitch.friction_feedforward_torque_rate: 1.0
+    # Apply a constant positive gravity-compensation torque throughout the Pitch range.
+    pitch.gravity_feedforward_constant_torque: 0.7
+    pitch.gravity_feedforward_torque_rate: 1.0
     # Set to -1.0 if the physical pitch motor direction is reversed.
     pitch.position_sign: 1.0
 

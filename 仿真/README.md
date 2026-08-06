@@ -10,6 +10,7 @@
 |---|---|---|
 | 头部3电机 | ROS2 `/body_control/target` | 模型 pitch/roll/yaw |
 | 双耳4电机 | ROS2 `/ear_servo/target` | 左右耳 pitch/roll |
+| 耳舵机实际位置 | ROS2 `/ear_servo/status` | OUTPUT内与Agent下发角度同图对比 |
 | 动态表情 | ROS2 `/esp32/display_command` | PNG 或逐帧 Lottie 面屏贴图和 OUTPUT 预览 |
 | 音频 | ROS2 `/esp32/speaker_command` | 主机扬声器播放；可选浏览器播放 |
 | B线识别画面 | Agent `/api/v1/vision-frame` | 左右镜像后的识别标注画面 |
@@ -23,7 +24,7 @@
 
 ## 目录组成
 
-- `src/simulation_server.py`：四个ROS2输出topic订阅、D线触摸topic发布、Agent只读API代理、MJPEG共享缓存、表情/音频校验和结束接口。
+- `src/simulation_server.py`：四个ROS2输出topic与耳舵机状态topic订阅、D线触摸topic发布、Agent只读API代理、MJPEG共享缓存、表情/音频校验和结束接口。
 - `src/main.js`：五个监控面板、3D触摸热点、50 Hz 状态轮询、视频流、浏览器音频和结束按钮。
 - `src/expression-display.js`：兼容 PNG 的 Lottie Canvas 加载、逐帧定位和预览渲染。
 - `src/face-display.js`：将 PNG 或 Lottie Canvas 同步到机器人面屏的 Three.js CanvasTexture。
@@ -68,11 +69,20 @@ ROS_DOMAIN_ID=77 ./start.sh
 ```bash
 ./start.sh --no-browser       # 不自动打开浏览器
 ./start.sh --no-host-audio    # 禁止主机gst-play播放，仍可在网页手动启用声音
+./start.sh --audio-device plughw:CARD=MAX98357A,DEV=0  # 固定输出到I²S功放
 ./start.sh --port 8891        # 8890被占用时改用其他端口
 ./start.sh --agent-api http://127.0.0.1:8878
 ```
 
 页面“结束仿真”按钮只停止本目录的网页/ROS2仿真服务，不会停止 Agent，也不会发送停止动作。
+
+`../start_all.sh` 默认使用 `plughw:CARD=MAX98357A,DEV=0`；可通过
+`BANGBOO_AUDIO_DEVICE` 覆盖。MAX98357A 使用树莓派标准 I²S 输出：
+BCM GPIO21 接 DIN、GPIO18 接 BCLK、GPIO19 接 LRC。在 Ubuntu 的
+`/boot/firmware/config.txt` 加入 `dtoverlay=max98357a`并重启后，
+`aplay -l` 应能看到 `MAX98357A` 声卡。
+动作切换不会打断当前语音；新动作语音按触发顺序排队，等前一段自然播放完再播放。
+`COMMAND_STOP`、`SAFETY_OVERRIDE` 或程序退出仍会立即停声并清空队列。
 
 ## 页面功能
 
@@ -82,7 +92,7 @@ B线、C线、D线、DECISION、OUTPUT五个监控窗都可以独立缩小和恢
 - **C线**：显示ASR文本、语音情绪、语义意图、VAD/声音电平及线路状态。
 - **D线**：左右侧脸、头顶、左右后脑勺、肚子、左右屁股和左右手，共10个按钮及同位置3D热点。仅肚子使用0–1力度滑杆；其他位置仅提供区域与持续时间。按住期间每100毫秒发送心跳，后端超过0.5秒未收到时自动释放。`M3U0I0E0` 中，左右后脑勺和左右屁股播放后摸变体，其他触摸点播放前摸变体。
 - **DECISION**：显示B/C/D与身份判定证据、感知序号、M判定原因、身份友好度调制、E/U/I数值及分维度氛围/事件来源、本帧刺激、候选动作和最终动作；不重复显示视频。
-- **OUTPUT**：显示7电机输出、动作播放阶段、动态表情和音频状态。
+- **OUTPUT**：显示7电机输出、动作播放阶段、动态表情和音频状态；可切换左右耳 pitch/roll，在12秒滚动时间轴上叠加Agent下发角度与舵机实际角度。
 
 OUTPUT中的“网页声音”默认关闭，需用户点击开启，以符合浏览器自动播放限制。主机声音和网页声音可以同时启用，联调时避免造成重复播放。
 

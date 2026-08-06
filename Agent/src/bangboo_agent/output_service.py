@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -8,6 +9,7 @@ import time
 import numpy as np
 
 from .face_attention import EyeGazeController, FaceAttentionController
+from .ipc import drain_latest, put_latest
 from .motion import (ACTION_PATTERN, RANGE_PATTERN, ActionLibrary, JOINT_NAMES,
                      MotionPlayer, display_frame)
 from .state_io import ChangeAwareWriter, read_json
@@ -19,11 +21,11 @@ BODY_LIMITS = {"yaw": (-0.70, 0.70), "roll": (-0.54, 0.54), "pitch": (-0.40, 0.5
 # measured neutral pose and are clamped to the effective 5-degree safety range.
 EAR_NEUTRALS = {
     "left_roll": 0.09, "left_pitch": -3.31,
-    "right_roll": 4.74, "right_pitch": -5.80,
+    "right_roll": 3.20, "right_pitch": -5.80,
 }
 EAR_LIMITS = {
     "left_roll": (-13.23, 25.09), "left_pitch": (-45.00, 29.02),
-    "right_roll": (-20.26, 11.22), "right_pitch": (-44.91, 29.22),
+    "right_roll": (-30.00, 11.22), "right_pitch": (-44.91, 29.22),
 }
 AUDIO_TIMING_RELATIVE_PATH = Path("网页仿真") / "audio-timing.json"
 AUDIO_RETRIGGER_COOLDOWN_SECONDS = 5.0
@@ -186,6 +188,72 @@ def physical_targets(joints: np.ndarray, ear_transition_seconds: float) -> dict:
             "body_payload": body_payload, "ear_payload": ear_payload}
 
 
+def ear_payload(ears: dict[str, float], transition_seconds: float) -> str:
+    value = " ".join(
+        f"{float(ears[name]):.3f}"
+        for name in ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    )
+    return f"{value} {float(transition_seconds):.2f}"
+
+
+def _percentile(values: deque[float], percentage: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percentage
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return ordered[lower]
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+class EarSendIntervalMonitor:
+    """Collect rolling timing evidence for the independent ear stream."""
+
+    def __init__(self, expected_period: float, window_size: int = 1200):
+        self.expected_period = max(0.001, float(expected_period))
+        self.intervals: deque[float] = deque(maxlen=max(2, int(window_size)))
+        self.send_count = 0
+        self.delayed_interval_count = 0
+        self.missed_deadlines = 0
+        self.last_send_at: float | None = None
+        self.maximum_interval = 0.0
+
+    def record(self, now: float, missed_deadlines: int = 0) -> None:
+        now = float(now)
+        if self.last_send_at is not None:
+            interval = max(0.0, now - self.last_send_at)
+            self.intervals.append(interval)
+            self.maximum_interval = max(self.maximum_interval, interval)
+            if interval > self.expected_period * 1.5:
+                self.delayed_interval_count += 1
+        self.last_send_at = now
+        self.send_count += 1
+        self.missed_deadlines += max(0, int(missed_deadlines))
+
+    def snapshot(self) -> dict:
+        latest = self.intervals[-1] if self.intervals else None
+
+        def milliseconds(value: float | None) -> float | None:
+            return round(value * 1000.0, 3) if value is not None else None
+
+        return {
+            "expected_interval_ms": milliseconds(self.expected_period),
+            "send_count": self.send_count,
+            "sample_count": len(self.intervals),
+            "last_interval_ms": milliseconds(latest),
+            "p50_interval_ms": milliseconds(_percentile(self.intervals, 0.50)),
+            "p95_interval_ms": milliseconds(_percentile(self.intervals, 0.95)),
+            "p99_interval_ms": milliseconds(_percentile(self.intervals, 0.99)),
+            "max_interval_ms": milliseconds(
+                self.maximum_interval if self.intervals else None
+            ),
+            "delayed_interval_count": self.delayed_interval_count,
+            "missed_deadlines": self.missed_deadlines,
+        }
+
+
 def display_command(display: dict | None) -> str | None:
     if not display:
         return None
@@ -238,7 +306,6 @@ class Ros2Publisher:
             "body": self.node.create_publisher(String, config["body_topic"], 10),
             "body_control": self.node.create_publisher(
                 String, config.get("body_control_topic", "/body_control/test_command"), 10),
-            "ears": self.node.create_publisher(String, config["ear_topic"], 10),
             "display": self.node.create_publisher(String, config["display_topic"], 2),
             "gaze": self.node.create_publisher(String, config["gaze_topic"], 2),
             "speaker": self.node.create_publisher(String, config["speaker_topic"], 2),
@@ -260,7 +327,115 @@ class Ros2Publisher:
             self.rclpy.shutdown(context=self.node.context)
 
 
-def output_worker(config: dict, stop_event) -> None:
+class Ros2EarPublisher:
+    def __init__(self, config: dict):
+        import rclpy
+        from rclpy.node import Node
+        from rclpy.signals import SignalHandlerOptions
+        from std_msgs.msg import String
+
+        self.rclpy, self.String = rclpy, String
+        rclpy.init(args=None, signal_handler_options=SignalHandlerOptions.NO)
+        self.node = Node("bangboo_agent_ear_output")
+        self.publisher = self.node.create_publisher(String, config["ear_topic"], 10)
+
+    def send(self, value: str) -> bool:
+        if not self.rclpy.ok(context=self.node.context):
+            return False
+        message = self.String()
+        message.data = value
+        self.publisher.publish(message)
+        return True
+
+    def spin(self) -> None:
+        self.rclpy.spin_once(self.node, timeout_sec=0.0)
+
+    def close(self) -> None:
+        self.node.destroy_node()
+        if self.rclpy.ok(context=self.node.context):
+            self.rclpy.shutdown(context=self.node.context)
+
+
+def ear_output_worker(config: dict, target_queue, stop_event) -> None:
+    """Filter and publish ears on a clock isolated from vision and display work."""
+    output_config = config["output"]
+    publisher = Ros2EarPublisher(output_config) if output_config["enabled"] else None
+    runtime = Path(config["paths"]["runtime"])
+    writer = ChangeAwareWriter(runtime / "ear_output_snapshot.json", 1.0)
+    period = 1.0 / max(1.0, float(output_config["ear_publish_fps"]))
+    transition_seconds = float(output_config["ear_transition_seconds"])
+    filter_seconds = max(0.001, float(output_config["ear_filter_seconds"]))
+    monitor = EarSendIntervalMonitor(period)
+    desired = None
+    filtered = None
+    target_updates = 0
+    target_generated_at = None
+    last_filter_at = time.monotonic()
+    next_publish = last_filter_at
+    next_snapshot = 0.0
+    last_payload = None
+    try:
+        while not stop_event.is_set():
+            now = time.monotonic()
+            latest = drain_latest(target_queue)
+            if latest is not None:
+                desired = dict(latest["ears"])
+                target_generated_at = float(latest.get("generated_at", now))
+                target_updates += 1
+
+            if desired is None:
+                next_publish = now + period
+                stop_event.wait(period)
+                continue
+            if now < next_publish:
+                stop_event.wait(next_publish - now)
+                continue
+
+            missed = max(0, int((now - next_publish) // period))
+            next_publish += (missed + 1) * period
+            dt = max(0.001, min(now - last_filter_at, 0.25))
+            last_filter_at = now
+            alpha = 1.0 - math.exp(-dt / filter_seconds)
+            filtered = dict(desired) if filtered is None else {
+                name: filtered[name] + alpha * (value - filtered[name])
+                for name, value in desired.items()
+            }
+            last_payload = ear_payload(filtered, transition_seconds)
+            if publisher:
+                publisher.send(last_payload)
+                publisher.spin()
+            monitor.record(time.monotonic(), missed)
+
+            if now >= next_snapshot:
+                target_age = (
+                    max(0.0, now - target_generated_at)
+                    if target_generated_at is not None else None
+                )
+                writer.write({
+                    "schema_version": 1,
+                    "instance_id": config.get("_instance", {}).get("instance_id"),
+                    "hardware_enabled": bool(publisher),
+                    "topic": output_config["ear_topic"],
+                    "transition_seconds": transition_seconds,
+                    "filter_seconds": filter_seconds,
+                    "target_updates": target_updates,
+                    "target_update_age_seconds": (
+                        round(target_age, 4) if target_age is not None else None
+                    ),
+                    "desired_ears": desired,
+                    "filtered_ears": filtered,
+                    "payload": last_payload,
+                    "timing": monitor.snapshot(),
+                    "updated_at": time.time(),
+                    "monotonic_at": now,
+                }, now)
+                next_snapshot = now + 0.5
+    finally:
+        if publisher:
+            publisher.close()
+
+
+def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     output_config = config["output"]
     face_tracking_config = config.get("face_tracking", {})
     touch_interaction_config = config.get("touch_interaction", {})
@@ -288,6 +463,11 @@ def output_worker(config: dict, stop_event) -> None:
         stationary_min_seconds=float(output_config.get("stationary_min_seconds", 0.5)),
         stationary_blend_seconds=float(output_config.get("stationary_blend_seconds", 0.2)),
         idle_loop_seam_seconds=float(output_config.get("idle_loop_seam_seconds", 0.2)),
+        motion_amplitude_scale=float(output_config.get("motion_amplitude_scale", 1.0)),
+        idle_dm_motion_amplitude_scale=output_config.get(
+            "idle_dm_motion_amplitude_scale"
+        ),
+        ear_motion_amplitude_scale=output_config.get("ear_motion_amplitude_scale"),
         environment_motion_variation_enabled=bool(
             output_config.get("environment_motion_variation_enabled", False)
         ),
@@ -308,14 +488,12 @@ def output_worker(config: dict, stop_event) -> None:
     runtime = Path(config["paths"]["runtime"])
     decision_path = runtime / "decision_snapshot.json"
     perception_path = runtime / "perception_snapshot.json"
+    ear_output_path = runtime / "ear_output_snapshot.json"
     writer = ChangeAwareWriter(runtime / "output_snapshot.json", 0.5)
     period = 1.0 / float(output_config["update_fps"])
-    ear_period = 1.0 / float(output_config["ear_publish_fps"])
     display_period = 1.0 / float(output_config["display_publish_fps"])
     gaze_period = 1.0 / float(output_config.get("gaze_publish_fps", 30.0))
-    next_ear = next_display = next_gaze = 0.0
-    filtered_ears = None
-    filtered_at = time.monotonic()
+    next_display = next_gaze = 0.0
     last_action = last_display = None
     next_body_arm_retry = 0.0
     decision = {}
@@ -362,16 +540,11 @@ def output_worker(config: dict, stop_event) -> None:
             targets = physical_targets(
                 interaction_joints, float(output_config["ear_transition_seconds"])
             )
-            dt = max(0.001, min(started - filtered_at, 0.1)); filtered_at = started
-            alpha = 1.0 - math.exp(-dt / max(0.001, float(output_config["ear_filter_seconds"])))
-            filtered_ears = dict(targets["ears"]) if filtered_ears is None else {
-                name: filtered_ears[name] + alpha * (value - filtered_ears[name])
-                for name, value in targets["ears"].items()
-            }
-            targets["ears"] = filtered_ears
-            targets["ear_payload"] = " ".join(f"{filtered_ears[name]:.3f}" for name in
-                ("left_roll", "left_pitch", "right_roll", "right_pitch")) + \
-                f" {float(output_config['ear_transition_seconds']):.2f}"
+            put_latest(ear_target_queue, {
+                "ears": targets["ears"],
+                "generated_at": started,
+                "action": sample.get("code"),
+            })
             display = display_frame(library, sample)
             command = display_command(display)
             audio_code = sample.get("audio_code") or sample.get("code")
@@ -389,8 +562,6 @@ def output_worker(config: dict, stop_event) -> None:
                     publisher.send("body_control", "mit_on")
                     next_body_arm_retry = started + float(
                         output_config.get("body_arm_retry_seconds", 0.5))
-                if started >= next_ear:
-                    publisher.send("ears", targets["ear_payload"]); next_ear = started + ear_period
                 if command and started >= next_display and command != last_display:
                     publisher.send("display", command)
                     last_display = command
@@ -445,6 +616,7 @@ def output_worker(config: dict, stop_event) -> None:
                 "updated_at": time.time(), "monotonic_at": started,
             }
             if started >= next_snapshot:
+                snapshot["ear_stream"] = read_json(ear_output_path, {}) or {}
                 writer.write(snapshot, started)
                 next_snapshot = started + 0.2
             stop_event.wait(max(0.0, period - (time.monotonic() - started)))

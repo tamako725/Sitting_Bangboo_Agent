@@ -14,6 +14,7 @@ find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(OpenCV REQUIRED)
+find_package(ALSA REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/BodyMotorCommand.msg"
@@ -43,6 +44,11 @@ ament_target_dependencies(esp32_serial_node rclcpp std_msgs)
 target_include_directories(esp32_serial_node PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(esp32_serial_node ${OpenCV_LIBS})
 
+add_executable(raspi_audio_node src/raspi_audio_node.cpp)
+ament_target_dependencies(raspi_audio_node rclcpp std_msgs)
+target_include_directories(raspi_audio_node PRIVATE ${ALSA_INCLUDE_DIRS})
+target_link_libraries(raspi_audio_node ${ALSA_LIBRARIES})
+
 add_executable(camera_node src/camera_node.cpp)
 ament_target_dependencies(camera_node rclcpp std_msgs sensor_msgs)
 target_include_directories(camera_node PRIVATE ${OpenCV_INCLUDE_DIRS})
@@ -61,6 +67,7 @@ install(TARGETS
   ear_servo_control_node
   body_motion_node
   esp32_serial_node
+  raspi_audio_node
   camera_node
   bangboo_upper_computer_node
   DESTINATION lib/${PROJECT_NAME}

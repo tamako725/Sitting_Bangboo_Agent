@@ -377,7 +377,7 @@ ACTION_DURATIONS = {
     "M2U1I0E1": 3.0,  # 紧张确认来源
     "M2U1I1E0": 3.0,  # 谨慎但想回应
     "M2U1I1E1": 3.0,  # 被cue到的慌张害羞
-    "M3U0I0E0": 3.0,  # 接受触碰
+    "M3U0I0E0": 10.46,  # 接受触碰：251帧 / 约24fps（正面、背面相同）
     "M3U0I0E1": 3.0,  # 被碰确认
     "M3U0I1E0": 3.0,  # 抚摸融化
     "M3U0I1E1": 3.0,  # 享受互动
@@ -1358,6 +1358,67 @@ def build_action_code(m, eui_bits):
     return f"{m}U{eui_bits['U_bit']}I{eui_bits['I_bit']}E{eui_bits['E_bit']}"
 
 
+def hold_touch_action_code(eui_bits):
+    """Map live E/U/I bits to one of the four sustained-touch M3 actions."""
+    u = int(bool(eui_bits["U_bit"]))
+    i = int(bool(eui_bits["I_bit"]))
+    e = int(bool(eui_bits["E_bit"]))
+    if not u:
+        return "M3U0I1E1"  # 享受互动
+    if not i:
+        return "M3U1I0E0"  # 不舒服收缩
+    if not e:
+        return "M3U1I1E0"  # 害羞接受
+    return "M3U1I1E1"      # 慌张被摸
+
+
+class HoldTouchActionSequencer:
+    """Run the initial M3 once, then enter a latched sustained-touch action."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.initial_code = None
+        self.hold_code = None
+        self.phase = "idle"
+
+    def update(self, touch_state, eui_bits, desired_code, current_code,
+               current_started_at, now):
+        detected = bool(touch_state and touch_state.get("touch_detected"))
+        if not detected:
+            self.reset()
+            return desired_code, False
+
+        # Safety/stop always retain their immediate interrupt semantics.
+        if desired_code in URGENT_ACTION_CODES:
+            return desired_code, False
+
+        if self.initial_code is None and desired_code.startswith("M3"):
+            self.initial_code = desired_code
+            self.phase = "initial"
+
+        if touch_state.get("touch_type") == "hold" and self.hold_code is None:
+            self.hold_code = hold_touch_action_code(eui_bits)
+
+        if self.phase == "sustained":
+            return self.hold_code, False
+
+        # Do not let later E/U/I drift replace the first M3 before it finishes.
+        if self.initial_code is not None:
+            elapsed = (
+                now - current_started_at
+                if current_code == self.initial_code and current_started_at is not None
+                else 0.0
+            )
+            if self.hold_code and elapsed >= _duration_of(self.initial_code):
+                self.phase = "sustained"
+                return self.hold_code, True
+            return self.initial_code, False
+
+        return desired_code, False
+
+
 class M4IdleCycler:
     """
     M4期间按权重在八个子状态间轮换。进入M4后的前40秒排除睡眠；之后睡眠
@@ -1668,6 +1729,7 @@ class RuleBasedDecisionEngine:
         self.m4_idle_cycler = M4IdleCycler()
         self.semantic_transition_guard = SemanticTransitionGuard()
         self.action_selector = ActionSelector()
+        self.hold_touch_sequencer = HoldTouchActionSequencer()
         self.speech_attention_gate = SpeechAttentionGate()
         self._prev_eye_contact = False
 
@@ -1738,8 +1800,17 @@ class RuleBasedDecisionEngine:
             now=now,
         )
 
+        final_code, hold_force_switch = self.hold_touch_sequencer.update(
+            touch_state=touch_state,
+            eui_bits=eui_bits,
+            desired_code=final_code,
+            current_code=self.action_selector.current_action_code,
+            current_started_at=self.action_selector.action_started_at,
+            now=now,
+        )
+
         action = self.action_selector.update(
-            final_code, now, force=force_action_switch)
+            final_code, now, force=force_action_switch or hold_force_switch)
 
         return {
             "M": m,
@@ -1752,6 +1823,8 @@ class RuleBasedDecisionEngine:
             # 原样透传，供B.12友好度打分等下游消费方使用，见EUIEngine.update()里
             # fired_stimuli字段的说明。
             "fired_stimuli": eui_bits["fired_stimuli"],
+            "hold_touch_phase": self.hold_touch_sequencer.phase,
+            "hold_touch_action_code": self.hold_touch_sequencer.hold_code,
             "vision_input_suppressed": sleeping,
             **action,
         }
