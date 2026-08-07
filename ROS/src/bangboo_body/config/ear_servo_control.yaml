@@ -14,17 +14,21 @@ ear_servo_control_node:
     command_topic: /ear_servo/test_command
     status_topic: /ear_servo/test_status
     open_control_terminal: false
-    status_period_ms: 10
+    status_period_ms: 20
     print_torque_feedback: true
     torque_report_period_ms: 1000
-    # The Agent target stream runs at 100 Hz; only print a sample twice per second.
-    target_log_period_ms: 500
-    transition_seconds: 1.0
+    # Keep high-rate q/v targets and position status off the INFO path. Aggregate
+    # target evidence is sampled once every two seconds; faults remain immediate.
+    target_log_period_ms: 2000
+    print_positions: false
+    transition_seconds: 0.05
     # Keep Agent and isolated test targets at their commanded amplitude.
     agent_target_amplitude_scale: 1.0
-    # Agent-compatible streaming planner: 100 Hz goals, continuous 50 Hz setpoints.
+    # Agent q/v stream and the hardware loop both run at 50 Hz. New messages
+    # update a moving target without resetting setpoint velocity.
     max_setpoint_velocity_deg_s: 120.0
     max_setpoint_acceleration_deg_s2: 600.0
+    stream_correction_tau_seconds: 0.05
     # Wait for body_control to finish its measured-position hold, then move the
     # ears and DM axes to neutral over the same transition duration.
     startup_home_on_start: false
@@ -35,12 +39,11 @@ ear_servo_control_node:
     startup_home_timeout_seconds: 15.0
     startup_home_position_tolerance_deg: 3.0
     startup_home_speed_tolerance_deg_s: 10.0
-    # Stop applying outward current 5 degrees before each calibrated boundary.
-    limit_margin_deg: 5.0
+    # Stop applying outward current 3 degrees before each calibrated boundary.
+    limit_margin_deg: 3.0
     # Permit up to 10 raw encoder counts beyond calibrated bounds before faulting.
     position_slack: 10
     enable_position_limit_protection: true
-    print_positions: true
     restore_position_mode: true
     # HLS3606 current-mode ceiling. HLS current raw values are interpreted as mA.
     max_current_raw: 350
@@ -61,14 +64,14 @@ ear_servo_control_node:
     left_roll.neutral_deg: 0.09
     # Calibrated 2026-07-29: angle increases outward. Runtime logs on 2026-08-06
     # repeatedly plateaued at +16.62 deg/raw 2482. Treat that as the positive
-    # safe edge; this endpoint is extrapolated 5 degrees farther so the shared
-    # limit_margin_deg clamps outward motion at +16.62 degrees.
+    # safe edge; retain the calibrated endpoint and apply the shared runtime
+    # limit_margin_deg before the boundary.
     left_roll.min_deg: -18.23
     left_roll.max_deg: 21.62
     left_roll.min_position: 2037
     left_roll.max_position: 2546
-    left_roll.kp: 25.0
-    left_roll.kd: 0.80
+    left_roll.kp: 20.0
+    left_roll.kd: 0.70
     left_roll.current_sign: -1
     left_pitch.servo_id: 2
     left_pitch.enabled: true
@@ -79,21 +82,21 @@ ear_servo_control_node:
     left_pitch.min_position: 2994
     left_pitch.max_position: 2051
     left_pitch.kp: 31.0
-    left_pitch.kd: 0.80
+    left_pitch.kd: 0.40
     left_pitch.current_sign: 1
     right_roll.servo_id: 0
     right_roll.enabled: true
-    right_roll.neutral_deg: 3.20
+    right_roll.neutral_deg: 2.20
     # Angle increases inward. Runtime logs on 2026-08-06 repeatedly plateaued
     # at -11.21 deg/raw 1683. Treat that as the negative safe edge; this endpoint
-    # is extrapolated 5 degrees farther so the shared limit_margin_deg clamps
-    # outward motion at -11.21 degrees while preserving the calibrated raw scale.
+    # retains the calibrated raw scale; the shared limit_margin_deg supplies the
+    # runtime boundary margin.
     right_roll.min_deg: -16.21
     right_roll.max_deg: 16.22
     right_roll.min_position: 1618
     right_roll.max_position: 2037
-    right_roll.kp: 35.0
-    right_roll.kd: 0.45
+    right_roll.kp: 25.0
+    right_roll.kd: 0.60
     right_roll.current_sign: -1
     right_pitch.servo_id: 1
     right_pitch.enabled: true
@@ -103,6 +106,6 @@ ear_servo_control_node:
     right_pitch.max_deg: 34.22
     right_pitch.min_position: 1086
     right_pitch.max_position: 2051
-    right_pitch.kp: 25.0
-    right_pitch.kd: 0.45
+    right_pitch.kp: 31.0
+    right_pitch.kd: 0.40
     right_pitch.current_sign: -1

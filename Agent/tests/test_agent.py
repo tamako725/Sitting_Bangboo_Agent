@@ -27,7 +27,8 @@ from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS, MotionPlayer,
                                   display_frame, load_bvh, validate_expression_mapping,
                                   validate_lottie_animation, validate_lottie_catalog)
 from bangboo_agent.output_service import (ActionAudioTrigger, EarSendIntervalMonitor,
-                                          action_frame, ear_payload,
+                                          EarTrajectoryLowPass, action_frame, ear_payload,
+                                          ear_stream_payload,
                                           display_command, display_snapshot,
                                           gaze_command, load_audio_timing,
                                           physical_targets)
@@ -843,10 +844,12 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert checks["ok"] is True
     assert checks["errors"] == []
     assert timing["source_fps"] == 25.0
-    assert math.isclose(timing["motion_fps"], 1.0 / 0.041667)
+    assert 0.0 < timing["motion_fps"] <= 1.0 / 0.041667
     assert timing["effective_fps"] == timing["motion_fps"]
     assert timing["fps_matched"] is False
     assert timing["sync_mode"] == "bvh_frame"
+    assert checks["ear_trajectory"]["ok"] is True
+    assert checks["ear_trajectory"]["maximum_bridged_20ms_step_degrees"] < 2.0
     assert timing["frame_count"] == 141
     assert timing["end_behavior"] == "hold_last"
     assert checks["action_count"] == 32
@@ -896,25 +899,42 @@ def test_physical_output_order_signs_units_and_limits():
     assert math.isclose(result["ears"]["left_pitch"], -3.31 - math.degrees(0.1))
     assert math.isclose(result["ears"]["left_roll"], 0.09 - math.degrees(0.2))
     assert math.isclose(result["ears"]["right_pitch"], -5.80 + math.degrees(0.3))
-    assert math.isclose(result["ears"]["right_roll"], 3.20 - math.degrees(0.2))
+    assert math.isclose(result["ears"]["right_roll"], 2.20 - math.degrees(0.2))
     assert result["ear_payload"].endswith(" 0.08")
     neutral = physical_targets(np.zeros(7), 0.08)
-    assert neutral["ear_payload"] == "0.090 -3.310 3.200 -5.800 0.08"
+    assert neutral["ear_payload"] == "0.090 -3.310 2.200 -5.800 0.08"
     limited = physical_targets(np.array([0, 0, 0, 0, 0, 0, 1.0]), 0.08)
-    assert math.isclose(limited["ears"]["right_roll"], 11.22)
+    assert math.isclose(limited["ears"]["right_roll"], 11.00)
+    limited = physical_targets(np.array([0, 0, 0, 0, 0, 0, -1.0]), 0.08)
+    assert math.isclose(limited["ears"]["right_roll"], -13.00)
+    limited = physical_targets(np.array([0, 0, 0, 0, 1.0, 0, 0]), 0.08)
+    assert math.isclose(limited["ears"]["left_roll"], 17.50)
+    limited = physical_targets(np.array([0, 0, 0, 0, -1.0, 0, 0]), 0.08)
+    assert math.isclose(limited["ears"]["left_roll"], -13.23)
 
 
 def test_ear_stream_has_independent_timing_monitor_and_transition():
     config = load_config(CONFIG)
     output = config["output"]
-    assert output["ear_transition_seconds"] == 0.15
-    assert output["ear_publish_fps"] == 100.0
+    assert output["ear_filter_seconds"] == 0.04
+    assert output["ear_transition_seconds"] == 0.05
+    assert output["ear_publish_fps"] == 50.0
+    assert output["ear_max_velocity_deg_s"] == 120.0
+    assert output["ear_max_acceleration_deg_s2"] == 600.0
     assert ear_payload({
         "left_roll": 0.09,
         "left_pitch": -3.31,
-        "right_roll": 3.20,
+        "right_roll": 2.20,
         "right_pitch": -5.80,
-    }, output["ear_transition_seconds"]).endswith(" 0.15")
+    }, output["ear_transition_seconds"]).endswith(" 0.05")
+
+    axes = {name: 0.0 for name in
+            ("left_roll", "left_pitch", "right_roll", "right_pitch")}
+    payload = ear_stream_payload(
+        axes, axes, axes, axes, 7, 123456, "M4U0I0E1", "loop", 12
+    )
+    assert len(payload.split()) == 22
+    assert payload.startswith("stream 7 123456 M4U0I0E1 loop 12")
 
     monitor = EarSendIntervalMonitor(0.01, window_size=10)
     monitor.record(10.00)
@@ -928,6 +948,24 @@ def test_ear_stream_has_independent_timing_monitor_and_transition():
     assert timing["max_interval_ms"] == 20.0
     assert timing["delayed_interval_count"] == 1
     assert timing["missed_deadlines"] == 1
+
+
+def test_ear_trajectory_low_pass_filters_q_v_a_with_one_time_constant():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    zero = {axis: 0.0 for axis in axes}
+    target = {axis: 10.0 for axis in axes}
+    trajectory_filter = EarTrajectoryLowPass(0.04)
+    trajectory_filter.update(zero, zero, zero, 10.0)
+    position, velocity, acceleration = trajectory_filter.update(
+        target, target, target, 10.04
+    )
+    expected = 10.0 * (1.0 - math.exp(-1.0))
+    assert all(math.isclose(value, expected) for value in position.values())
+    assert all(math.isclose(value, expected) for value in velocity.values())
+    assert all(math.isclose(value, expected) for value in acceleration.values())
+    bypassed = trajectory_filter.update(target, zero, zero, 10.05, bypass=True)
+    assert bypassed[0] == target
+    assert bypassed[1] == zero
 
 
 def test_ear_stream_is_owned_by_a_separate_supervised_process():
@@ -958,7 +996,8 @@ def test_ear_target_log_is_throttled_and_visual_load_is_reduced():
     servo_config = (project_root / "ROS/src/bangboo_body/config/ear_servo_control.yaml").read_text()
     assert "RCLCPP_INFO_THROTTLE(" in source
     assert "target_log_period_ms_" in source
-    assert "target_log_period_ms: 500" in servo_config
+    assert "target_log_period_ms: 2000" in servo_config
+    assert "print_positions: false" in servo_config
 
 
 def test_safety_is_immediate_and_m2_requires_hold():

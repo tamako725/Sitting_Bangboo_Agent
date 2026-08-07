@@ -14,6 +14,7 @@ from .motion import (
     ActionLibrary,
     JOINT_LIMITS,
     LOTTIE_CATALOG_NAME,
+    audit_ear_trajectories,
     validate_expression_mapping,
 )
 from .single_instance import AgentSingleInstance, SingleInstanceError
@@ -21,7 +22,10 @@ from .user_library import UserLibrary
 
 
 def inspect_assets(config: dict, deep: bool = False) -> dict:
-    library = ActionLibrary(config["paths"]["action_library"])
+    library = ActionLibrary(
+        config["paths"]["action_library"],
+        motion_shaping=config.get("output", {}),
+    )
     result = library.summary()
     if deep:
         for code, assets in library.actions.items():
@@ -276,6 +280,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "assets":
         print(json.dumps(report, ensure_ascii=False, indent=2)); return 0
     errors = [f"{code}: {error}" for code, item in report.items() for error in item["errors"]]
+    trajectory_audit = audit_ear_trajectories(ActionLibrary(
+        config["paths"]["action_library"],
+        motion_shaping=config.get("output", {}),
+    ))
+    errors.extend(f"ear trajectory: {error}" for error in trajectory_audit["errors"])
     catalog_path = (
         Path(config["paths"]["action_library"]) / LOTTIE_CATALOG_NAME
     )
@@ -299,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "source_count": len(catalog_payload.get("sources", {})),
         },
+        "ear_trajectory": trajectory_audit,
         "arecord": shutil.which("arecord"), "errors": errors, "ok": not errors,
     }
     if args.json:

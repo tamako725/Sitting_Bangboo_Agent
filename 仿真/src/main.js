@@ -224,8 +224,12 @@ class EarTrackingChart {
     this.context = canvas.getContext('2d');
     this.axis = 'left_pitch';
     this.windowSeconds = 12;
-    this.samples = [];
-    this.lastFeedbackCount = -1;
+    this.rawTargets = [];
+    this.targets = [];
+    this.setpoints = [];
+    this.statuses = [];
+    this.lastTargetSequence = 0;
+    this.lastStatusSequence = 0;
     document.querySelectorAll('[data-ear-axis]').forEach((button) => {
       button.addEventListener('click', () => this.setAxis(button.dataset.earAxis));
     });
@@ -246,22 +250,6 @@ class EarTrackingChart {
     const feedback = state.ear_feedback ?? {};
     const command = state.physical_inputs?.ears_degree ?? {};
     const commandFresh = Boolean(state.channels?.ears?.fresh);
-    if (feedback.received && feedback.count !== this.lastFeedbackCount) {
-      this.lastFeedbackCount = feedback.count;
-      const timestamp = Number(feedback.received_at) || Date.now() / 1000;
-      const actual = feedback.positions_degree ?? {};
-      const commandValues = {};
-      const actualValues = {};
-      Object.keys(EAR_AXES).forEach((axis) => {
-        commandValues[axis] = commandFresh && Number.isFinite(Number(command[axis]))
-          ? Number(command[axis]) : null;
-        actualValues[axis] = Number.isFinite(Number(actual[axis])) ? Number(actual[axis]) : null;
-      });
-      this.samples.push({ timestamp, command: commandValues, actual: actualValues });
-      const cutoff = timestamp - this.windowSeconds;
-      while (this.samples.length > 1 && this.samples[0].timestamp < cutoff) this.samples.shift();
-    }
-
     if (feedback.error) {
       setStatus($('ear-feedback-status'), '反馈格式错误', 'bad');
     } else if (feedback.fresh && !commandFresh) {
@@ -275,10 +263,50 @@ class EarTrackingChart {
     this.draw();
   }
 
+  consume(batch) {
+    const normalize = (record, field) => ({
+      sequence: Number(record.sequence),
+      timestamp: Number(record.steady_timestamp_ns) / 1e9,
+      values: record[field] ?? {},
+      segment: `${record.action ?? 'NONE'}:${record.phase ?? 'none'}`,
+    });
+    (batch.targets ?? []).forEach((record) => {
+      if (Number(record.sequence) > this.lastTargetSequence) {
+        this.rawTargets.push(normalize(record, 'raw_angles_degree'));
+        this.targets.push(normalize(record, 'angles_degree'));
+      }
+    });
+    (batch.statuses ?? []).forEach((record) => {
+      if (Number(record.sequence) > this.lastStatusSequence) {
+        this.setpoints.push(normalize(record, 'target_angles_degree'));
+        this.statuses.push(normalize(record, 'angles_degree'));
+      }
+    });
+    this.lastTargetSequence = Math.max(
+      this.lastTargetSequence, Number(batch.latest_target_sequence) || 0,
+    );
+    this.lastStatusSequence = Math.max(
+      this.lastStatusSequence, Number(batch.latest_status_sequence) || 0,
+    );
+    const latestTime = Math.max(
+      this.targets.at(-1)?.timestamp ?? 0,
+      this.rawTargets.at(-1)?.timestamp ?? 0,
+      this.setpoints.at(-1)?.timestamp ?? 0,
+      this.statuses.at(-1)?.timestamp ?? 0,
+    );
+    const cutoff = latestTime - this.windowSeconds - 1;
+    [this.rawTargets, this.targets, this.setpoints, this.statuses].forEach((samples) => {
+      while (samples.length > 1 && samples[0].timestamp < cutoff) samples.shift();
+    });
+    this.updateValues();
+    this.draw();
+  }
+
   updateValues(command = null, actual = null) {
-    const latest = this.samples.at(-1);
-    const commandValue = command ? Number(command[this.axis]) : latest?.command[this.axis];
-    const actualValue = actual ? Number(actual[this.axis]) : latest?.actual[this.axis];
+    const commandValue = command
+      ? Number(command[this.axis]) : Number(this.targets.at(-1)?.values[this.axis]);
+    const actualValue = actual
+      ? Number(actual[this.axis]) : Number(this.statuses.at(-1)?.values[this.axis]);
     const commandValid = Number.isFinite(commandValue);
     const actualValid = Number.isFinite(actualValue);
     $('ear-command-value').textContent = commandValid ? `${commandValue.toFixed(2)}°` : '—';
@@ -303,16 +331,20 @@ class EarTrackingChart {
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
     context.clearRect(0, 0, width, height);
     const plot = { left: 43, right: width - 12, top: 13, bottom: height - 26 };
-    const values = this.samples.flatMap((sample) => [
-      sample.command[this.axis], sample.actual[this.axis],
-    ]).filter(Number.isFinite);
+    const values = [...this.rawTargets, ...this.targets, ...this.setpoints, ...this.statuses]
+      .map((sample) => Number(sample.values[this.axis])).filter(Number.isFinite);
     let minimum = values.length ? Math.min(...values) : -10;
     let maximum = values.length ? Math.max(...values) : 10;
     const padding = Math.max(3, (maximum - minimum) * 0.18);
     minimum = Math.floor((minimum - padding) / 5) * 5;
     maximum = Math.ceil((maximum + padding) / 5) * 5;
     if (maximum <= minimum) maximum = minimum + 10;
-    const latestTime = this.samples.at(-1)?.timestamp ?? Date.now() / 1000;
+    const latestTime = Math.max(
+      this.targets.at(-1)?.timestamp ?? 0,
+      this.rawTargets.at(-1)?.timestamp ?? 0,
+      this.setpoints.at(-1)?.timestamp ?? 0,
+      this.statuses.at(-1)?.timestamp ?? 0,
+    ) || performance.now() / 1000;
     const startTime = latestTime - this.windowSeconds;
     const x = (timestamp) => plot.left + (timestamp - startTime) / this.windowSeconds * (plot.right - plot.left);
     const y = (value) => plot.bottom - (value - minimum) / (maximum - minimum) * (plot.bottom - plot.top);
@@ -346,26 +378,47 @@ class EarTrackingChart {
       context.fillText(offset === 0 ? '现在' : `${offset}秒`, column, plot.bottom + 8);
     });
 
-    const drawSeries = (field, color, dashed) => {
+    const extremaPreserving = (samples, maximumPoints) => {
+      if (samples.length <= maximumPoints) return samples;
+      const bucketSize = Math.ceil(samples.length / Math.max(1, maximumPoints / 2));
+      const reduced = [];
+      for (let offset = 0; offset < samples.length; offset += bucketSize) {
+        const bucket = samples.slice(offset, offset + bucketSize);
+        const finite = bucket.filter((sample) => Number.isFinite(Number(sample.values[this.axis])));
+        if (!finite.length) continue;
+        const minimumPoint = finite.reduce((a, b) => Number(a.values[this.axis]) <= Number(b.values[this.axis]) ? a : b);
+        const maximumPoint = finite.reduce((a, b) => Number(a.values[this.axis]) >= Number(b.values[this.axis]) ? a : b);
+        reduced.push(...(minimumPoint.timestamp <= maximumPoint.timestamp
+          ? [minimumPoint, maximumPoint] : [maximumPoint, minimumPoint]));
+      }
+      return reduced;
+    };
+    const drawSeries = (samples, color, dash = []) => {
       context.strokeStyle = color;
       context.lineWidth = 2;
       context.lineJoin = 'round';
       context.lineCap = 'round';
-      context.setLineDash(dashed ? [6, 4] : []);
+      context.setLineDash(dash);
       context.beginPath();
       let started = false;
-      this.samples.forEach((sample) => {
-        const value = sample[field][this.axis];
+      let previousSegment = null;
+      extremaPreserving(samples, Math.max(100, Math.floor(width * 2))).forEach((sample) => {
+        const value = Number(sample.values[this.axis]);
         if (!Number.isFinite(value) || sample.timestamp < startTime) return;
         const column = x(sample.timestamp);
         const row = y(value);
-        if (!started) { context.moveTo(column, row); started = true; }
+        if (!started || sample.segment !== previousSegment) {
+          context.moveTo(column, row); started = true;
+        }
         else context.lineTo(column, row);
+        previousSegment = sample.segment;
       });
       if (started) context.stroke();
     };
-    drawSeries('command', '#62d9ef', false);
-    drawSeries('actual', '#ffc86a', true);
+    drawSeries(this.rawTargets, '#7f8b90', [2, 4]);
+    drawSeries(this.targets, '#62d9ef');
+    drawSeries(this.setpoints, '#70d68b');
+    drawSeries(this.statuses, '#ffc86a', [6, 4]);
     context.setLineDash([]);
     if (!values.length) {
       context.fillStyle = '#6f8790';
@@ -817,6 +870,25 @@ async function pollState() {
   }
 }
 
+async function pollEarHistory() {
+  while (!stopped) {
+    const began = performance.now();
+    try {
+      const query = new URLSearchParams({
+        since_target_sequence: String(earTrackingChart.lastTargetSequence),
+        since_status_sequence: String(earTrackingChart.lastStatusSequence),
+      });
+      const response = await fetch(`/api/ear-history?${query}`, { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      earTrackingChart.consume(await response.json());
+    } catch { /* /api/state still drives connection health and latest values */ }
+    await new Promise((resolve) => setTimeout(
+      resolve,
+      Math.max(0, 50 - (performance.now() - began)),
+    ));
+  }
+}
+
 function connectVisionStream() {
   if (stopped) return;
   const image = $('vision-image');
@@ -857,4 +929,5 @@ $('end-simulation').addEventListener('click', async () => {
 
 viewer.load().catch((error) => { $('model-status').textContent = `模型加载失败：${error.message}`; });
 pollState();
+pollEarHistory();
 connectVisionStream();

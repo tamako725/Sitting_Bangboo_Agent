@@ -59,6 +59,7 @@ ros2 launch bangboo_body motor_manual.launch.py
 | `/body_control/test_command` | Test-only fixed/body-motion commands such as `body_target yaw roll pitch` |
 | `/body_control/external_targets` | Agent/external target command: `targets yaw roll pitch left_ear_roll left_ear_pitch right_ear_roll right_ear_pitch` |
 | `/body_motion/ear_target` | 四路耳朵角度 |
+| `/ear_servo/target` | Agent 50 Hz流式耳朵 `q/v/a` 目标及滤波前诊断位置 |
 | `/ear_servo/command` | 耳朵控制命令：`startup_home 秒数`、`stop`、`reset`、`status` |
 | `/ear_servo/status` | 耳朵位置、电流、同步回中和故障锁存状态 |
 | `/esp32/display_command` | RGB565 屏幕命令 |
@@ -80,3 +81,10 @@ ros2 launch bangboo_body motor_manual.launch.py
 Agent 目标不会缩短尚未完成的启动轨迹。同步完成前会忽略 Agent 耳朵目标。任一舵机通信或
 状态错误会锁存 `ERROR` 并关闭全部耳朵力矩；检查硬件后必须显式发送
 `reset`，再由 `startup_home` 重新进入控制，流式 Agent 目标不会自动复位故障。
+
+Agent流式协议为 `stream sequence steady_timestamp_ns action phase frame q[4] v[4] a[4] raw_q[4]`；
+控制器仍兼容只含 `q/v` 的旧流式消息。`a` 和 `raw_q` 用于诊断，控制使用发布后的目标位置与速度。
+节点拒绝过期序号，但允许发送进程重启后建立新序号周期。每条流式消息只更新移动目标，
+不会清零当前设定速度或重启长时间插值；50 Hz控制循环以目标速度前馈加位置误差修正进行
+连续跟踪，位置误差修正时间常数默认50 ms，并继续执行120°/s速度和600°/s²加速度限制。
+旧的 `q[4] duration` 格式仍用于启动归中和隔离测试。

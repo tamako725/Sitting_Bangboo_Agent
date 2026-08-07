@@ -116,9 +116,11 @@ h2 { margin-top: 3px; font-size: 15px; }
 .ear-axis-tabs button { min-width: 0; padding: 6px 3px; color: #8199a2; background: #0b171c; border: 1px solid #263b44; border-radius: 6px; font-size: 8px; cursor: pointer; }
 .ear-axis-tabs button:hover { color: #cbe6eb; border-color: #3f626e; }
 .ear-axis-tabs button.active { color: #071116; background: #62d9ef; border-color: #62d9ef; font-weight: 800; }
-.ear-chart-legend { margin-top: 9px; display: flex; align-items: center; gap: 10px; color: #a9bbc1; font-size: 8px; }
+.ear-chart-legend { margin-top: 9px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: #a9bbc1; font-size: 8px; }
 .ear-chart-legend span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .ear-chart-legend i { width: 15px; height: 2px; display: inline-block; background: #62d9ef; border-radius: 2px; }
+.ear-chart-legend .raw i { height: 0; background: transparent; border-top: 2px dotted #7f8b90; }
+.ear-chart-legend .setpoint i { background: #70d68b; }
 .ear-chart-legend .actual i { height: 0; background: transparent; border-top: 2px dashed #ffc86a; }
 .ear-chart-legend small { margin-left: auto; color: #627b84; font-size: 7px; }
 .ear-chart-wrap { position: relative; height: 210px; margin-top: 7px; overflow: hidden; background: #061014; border: 1px solid #1d333b; border-radius: 8px; }

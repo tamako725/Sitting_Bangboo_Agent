@@ -56,8 +56,18 @@ if (!source.includes("state.target_source === 'agent_api_fallback'")) {
 }
 if (!source.includes('class EarTrackingChart')
     || !source.includes('state.ear_feedback')
-    || !source.includes("drawSeries('command'")
-    || !source.includes("drawSeries('actual'")) {
+    || !source.includes('this.targets')
+    || !source.includes('this.rawTargets')
+    || !source.includes('this.setpoints')
+    || !source.includes('this.statuses')
+    || !source.includes('earTrackingChart.consume')
+    || !source.includes('/api/ear-history?')
+    || !source.includes('since_target_sequence')
+    || !source.includes('since_status_sequence')
+    || !source.includes("drawSeries(this.targets")
+    || !source.includes("drawSeries(this.rawTargets")
+    || !source.includes("drawSeries(this.setpoints")
+    || !source.includes("drawSeries(this.statuses")) {
   throw new Error('耳朵Agent命令与舵机实际位置同图对比逻辑缺失');
 }
 if (!source.includes("friendliness_score_used")
@@ -83,6 +93,13 @@ if (!serverSource.includes('EAR_STATUS_TOPIC = "/ear_servo/status"')
     || !serverSource.includes('parse_ear_status')
     || !serverSource.includes('state.update_ear_status(msg.data)')) {
   throw new Error('耳舵机实际位置ROS2状态接入缺失');
+}
+if (!serverSource.includes('/api/ear-history')
+    || !serverSource.includes('since_target_sequence')
+    || !serverSource.includes('since_status_sequence')
+    || !serverSource.includes('ear_target_history')
+    || !serverSource.includes('ear_status_history')) {
+  throw new Error('耳朵目标/状态独立历史环形缓冲或增量接口缺失');
 }
 if (!serverSource.includes("argument.rpartition(\" \")")
     || !serverSource.includes('"application/json; charset=utf-8"')

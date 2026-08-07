@@ -79,6 +79,21 @@ struct Setpoint
   double acceleration_deg_s2{0.0};
 };
 
+struct TargetCommand
+{
+  std::array<double, 4> positions{};
+  std::array<double, 4> velocities{};
+  std::array<double, 4> accelerations{};
+  std::array<double, 4> raw_positions{};
+  double duration{0.05};
+  bool streaming{false};
+  uint64_t sequence{0};
+  uint64_t source_timestamp_ns{0};
+  std::string action{"NONE"};
+  std::string phase{"none"};
+  int frame{0};
+};
+
 double clamp(double value, double low, double high)
 {
   return std::max(low, std::min(high, value));
@@ -511,13 +526,15 @@ public:
     serial_hold_grace_seconds_ = std::max(
       0.0, declare_parameter<double>("serial_hold_grace_seconds", 0.2));
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 50.0);
-    transition_seconds_ = declare_parameter<double>("transition_seconds", 1.0);
+    transition_seconds_ = declare_parameter<double>("transition_seconds", 0.05);
     agent_target_amplitude_scale_ = std::clamp(declare_parameter<double>(
       "agent_target_amplitude_scale", 1.0), 0.1, 2.0);
     max_setpoint_velocity_deg_s_ = std::max(1.0,
       declare_parameter<double>("max_setpoint_velocity_deg_s", 120.0));
     max_setpoint_acceleration_deg_s2_ = std::max(1.0,
       declare_parameter<double>("max_setpoint_acceleration_deg_s2", 600.0));
+    stream_correction_tau_seconds_ = std::max(
+      0.005, declare_parameter<double>("stream_correction_tau_seconds", 0.05));
     limit_margin_deg_ = declare_parameter<double>("limit_margin_deg", 3.0);
     position_slack_ = declare_parameter<int>("position_slack", 0);
     enable_position_limit_protection_ = declare_parameter<bool>(
@@ -887,16 +904,20 @@ private:
     for (std::size_t i = 0; i < output.size(); ++i) {
       const double error = trajectory_goal_[i].angle_deg - setpoints_[i].angle_deg;
       const double desired_velocity = clamp(
-        error / duration, -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_);
+        streaming_target_active_ ?
+        trajectory_goal_[i].speed_deg_s + error / stream_correction_tau_seconds_ :
+        error / duration,
+        -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_);
       const double maximum_velocity_change = max_setpoint_acceleration_deg_s2_ * dt;
       const double velocity_change = clamp(
         desired_velocity - setpoints_[i].speed_deg_s,
         -maximum_velocity_change, maximum_velocity_change);
       double velocity = setpoints_[i].speed_deg_s + velocity_change;
       double position = setpoints_[i].angle_deg + velocity * dt;
-      if ((error > 0.0 && position >= trajectory_goal_[i].angle_deg) ||
+      if (!streaming_target_active_ &&
+        ((error > 0.0 && position >= trajectory_goal_[i].angle_deg) ||
         (error < 0.0 && position <= trajectory_goal_[i].angle_deg) ||
-        std::abs(error) < 1e-6)
+        std::abs(error) < 1e-6))
       {
         position = trajectory_goal_[i].angle_deg;
         velocity = 0.0;
@@ -1042,6 +1063,8 @@ private:
           const double command_age = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - last_target_at_).count();
           const auto now = std::chrono::steady_clock::now();
+          const bool stream_expired = !startup_homing_.load() &&
+            live_agent_target_received_.load() && command_age > command_timeout_seconds_;
           if (startup_homing_.load()) {
             if (now >= startup_home_until_) {
               log_startup_home_diagnostics("timeout");
@@ -1068,12 +1091,30 @@ private:
               RCLCPP_WARN(get_logger(),
                 "synchronized ear neutral settled; hold neutral until first Agent target");
             }
-          } else if (!startup_homing_.load() && live_agent_target_received_.load() &&
-            command_age > command_timeout_seconds_) {
-            RCLCPP_ERROR(get_logger(),
-              "ear target watchdog expired after %.3fs; disabling all servos", command_age);
-            safe_stop();
+          } else if (stream_expired) {
+            if (!stream_timeout_decelerating_) {
+              {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                for (std::size_t i = 0; i < axes_.size(); ++i) {
+                  trajectory_goal_[i].angle_deg = setpoints_[i].angle_deg;
+                  trajectory_goal_[i].speed_deg_s = 0.0;
+                }
+                streaming_target_active_ = true;
+              }
+              stream_timeout_decelerating_ = true;
+              stream_timeout_started_at_ = now;
+              RCLCPP_ERROR(
+                get_logger(),
+                "ear target watchdog expired after %.3fs; decelerating before torque release",
+                command_age);
+            }
+            control_step();
+            if (std::chrono::duration<double>(now - stream_timeout_started_at_).count() >= 0.5) {
+              RCLCPP_ERROR(get_logger(), "ear target stream remained stale; disabling all servos");
+              safe_stop();
+            }
           } else {
+            stream_timeout_decelerating_ = false;
             control_step();
           }
         }
@@ -1125,26 +1166,77 @@ private:
     }
   }
 
-  std::pair<std::array<double, 4>, double> parse_target(const std::string & text) const
+  TargetCommand parse_target(const std::string & text) const
   {
     std::string normalized = text;
     std::replace(normalized.begin(), normalized.end(), ',', ' ');
     std::istringstream stream(normalized);
+    TargetCommand command;
+    command.duration = transition_seconds_;
     std::string first;
     stream >> first;
+    if (first == "stream") {
+      command.streaming = true;
+      if (!(stream >> command.sequence >> command.source_timestamp_ns >>
+        command.action >> command.phase >> command.frame))
+      {
+        throw std::runtime_error(
+                "expected: stream sequence timestamp action phase frame q1 q2 q3 q4 v1 v2 v3 v4");
+      }
+      for (double & value : command.positions) {
+        if (!(stream >> value)) {
+          throw std::runtime_error("stream target is missing a position");
+        }
+      }
+      for (double & value : command.velocities) {
+        if (!(stream >> value)) {
+          throw std::runtime_error("stream target is missing a velocity");
+        }
+      }
+      std::vector<double> optional_values;
+      double optional_value = 0.0;
+      while (stream >> optional_value) {
+        optional_values.push_back(optional_value);
+      }
+      if (!stream.eof() || (optional_values.size() != 0 && optional_values.size() != 4 &&
+        optional_values.size() != 8))
+      {
+        throw std::runtime_error(
+                "stream target optional fields must be four accelerations and four raw positions");
+      }
+      if (optional_values.size() >= 4) {
+        std::copy_n(optional_values.begin(), 4, command.accelerations.begin());
+      }
+      if (optional_values.size() == 8) {
+        std::copy_n(optional_values.begin() + 4, 4, command.raw_positions.begin());
+      } else {
+        command.raw_positions = command.positions;
+      }
+      const auto all_finite = [](const std::array<double, 4> & values) {
+          return std::all_of(values.begin(), values.end(), [](double value) {
+                     return std::isfinite(value);
+            });
+        };
+      if (!all_finite(command.positions) || !all_finite(command.velocities) ||
+        !all_finite(command.accelerations) || !all_finite(command.raw_positions))
+      {
+        throw std::runtime_error("stream target contains a non-finite value");
+      }
+      command.duration = 1.0 / std::max(1.0, control_rate_hz_);
+      return command;
+    }
     if (first == "target" || first == "servo_target") {
       stream >> first;
     }
-    std::array<double, 4> values{};
-    try {values[0] = std::stod(first);} catch (...) {
+    try {command.positions[0] = std::stod(first);} catch (...) {
       throw std::runtime_error("expected: left_roll left_pitch right_roll right_pitch [seconds]");
     }
-    if (!(stream >> values[1] >> values[2] >> values[3])) {
+    if (!(stream >> command.positions[1] >> command.positions[2] >> command.positions[3])) {
       throw std::runtime_error("expected: left_roll left_pitch right_roll right_pitch [seconds]");
     }
-    double duration = transition_seconds_;
-    stream >> duration;
-    return {values, std::max(0.05, duration)};
+    stream >> command.duration;
+    command.duration = std::max(0.02, command.duration);
+    return command;
   }
 
   std::array<double, 4> scale_and_limit_agent_target(
@@ -1162,7 +1254,9 @@ private:
     return result;
   }
 
-  void accept_target(const std::array<double, 4> & values, double duration)
+  void accept_target(
+    const std::array<double, 4> & values, double duration,
+    const std::array<double, 4> & velocities = {}, bool streaming = false)
   {
     if (fault_latched_.load()) {
       throw std::runtime_error("ear fault is latched; send reset before enabling torque");
@@ -1187,16 +1281,25 @@ private:
             0.0,
             0.0};
         }
-        trajectory_start_[i] = setpoints_[i];
+        if (!streaming || needs_arm || startup_homing_.load()) {
+          trajectory_start_[i] = setpoints_[i];
+        }
         trajectory_goal_[i].angle_deg =
           clamp(values[i], axes_[i].min_deg, axes_[i].max_deg);
+        trajectory_goal_[i].speed_deg_s = streaming ? clamp(
+          velocities[i], -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_) : 0.0;
       }
-      trajectory_started_at_ = std::chrono::steady_clock::now();
-      last_target_at_ = trajectory_started_at_;
+      const auto accepted_at = std::chrono::steady_clock::now();
+      if (!streaming || needs_arm || startup_homing_.load()) {
+        trajectory_started_at_ = accepted_at;
+      }
+      last_target_at_ = accepted_at;
       if (needs_arm) {
-        last_setpoint_update_at_ = trajectory_started_at_;
+        last_setpoint_update_at_ = accepted_at;
       }
       trajectory_duration_ = duration;
+      streaming_target_active_ = streaming;
+      stream_timeout_decelerating_ = false;
       last_error_.clear();
     }
     if (needs_arm) {
@@ -1224,17 +1327,49 @@ private:
         "ignore Agent ear targets until startup homing safety window ends");
       return;
     }
-    std::array<double, 4> values{};
-    double duration = transition_seconds_;
+    TargetCommand command;
     try {
-      std::tie(values, duration) = parse_target(text);
+      command = parse_target(text);
     } catch (const std::exception & error) {
       RCLCPP_WARN(get_logger(), "target rejected: %s", error.what());
       return;
     }
     try {
-      const auto scaled_values = scale_and_limit_agent_target(values);
-      accept_target(scaled_values, duration);
+      const double previous_target_age = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - last_target_at_).count();
+      const bool new_stream_epoch = command.streaming && stream_sequence_received_ &&
+        command.sequence <= last_stream_sequence_ &&
+        command.source_timestamp_ns > last_stream_source_timestamp_ns_ &&
+        previous_target_age > 0.1;
+      if (command.streaming && stream_sequence_received_ &&
+        command.sequence <= last_stream_sequence_ && !new_stream_epoch)
+      {
+        RCLCPP_WARN_STREAM_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "ignore stale ear stream sequence=" << command.sequence <<
+            " last=" << last_stream_sequence_);
+        return;
+      }
+      if (new_stream_epoch) {
+        RCLCPP_WARN_STREAM(
+          get_logger(), "ear target stream restarted; accepting new sequence epoch=" <<
+            command.sequence);
+      }
+      const auto scaled_values = scale_and_limit_agent_target(command.positions);
+      auto scaled_velocities = command.velocities;
+      for (double & velocity : scaled_velocities) {
+        velocity *= agent_target_amplitude_scale_;
+      }
+      accept_target(
+        scaled_values, command.duration, scaled_velocities, command.streaming);
+      if (command.streaming) {
+        last_stream_sequence_ = command.sequence;
+        last_stream_source_timestamp_ns_ = command.source_timestamp_ns;
+        stream_sequence_received_ = true;
+        last_stream_action_ = command.action;
+        last_stream_phase_ = command.phase;
+        last_stream_frame_ = command.frame;
+      }
       const bool first_live_target = !live_agent_target_received_.exchange(true);
       if (first_live_target) {
         RCLCPP_WARN(get_logger(), "first live Agent ear target received; watchdog enabled");
@@ -1243,8 +1378,8 @@ private:
         get_logger(), *get_clock(), target_log_period_ms_,
         "target LRoll=%.2f LPitch=%.2f RRoll=%.2f RPitch=%.2f duration=%.2f "
         "raw_LRoll=%.2f raw_LPitch=%.2f raw_RRoll=%.2f raw_RPitch=%.2f",
-        scaled_values[0], scaled_values[1], scaled_values[2], scaled_values[3], duration,
-        values[0], values[1], values[2], values[3]);
+        scaled_values[0], scaled_values[1], scaled_values[2], scaled_values[3], command.duration,
+        command.positions[0], command.positions[1], command.positions[2], command.positions[3]);
     } catch (const std::exception & error) {
       latch_fault(error.what());
       RCLCPP_ERROR(get_logger(), "target activation failed and fault latched: %s", error.what());
@@ -1347,13 +1482,23 @@ private:
     std_msgs::msg::String message;
     std::ostringstream stream;
     std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto steady_timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
     stream << std::fixed << std::setprecision(2) << "mode=" << mode_ << " port=" << port_ <<
       " armed=" << (armed_.load() ? "true" : "false") <<
       " fault_latched=" << (fault_latched_.load() ? "true" : "false") <<
-      " startup_home_complete=" << (startup_home_complete_.load() ? "true" : "false");
+      " startup_home_complete=" << (startup_home_complete_.load() ? "true" : "false") <<
+      " steady_timestamp_ns=" << steady_timestamp_ns <<
+      " stream_sequence=" << last_stream_sequence_ <<
+      " source_timestamp_ns=" << last_stream_source_timestamp_ns_ <<
+      " action=" << last_stream_action_ << " phase=" << last_stream_phase_ <<
+      " frame=" << last_stream_frame_;
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       if (axes_[i].enabled) {
         stream << " " << axes_[i].name << "_target=" << setpoints_[i].angle_deg <<
+          " " << axes_[i].name << "_target_velocity=" << setpoints_[i].speed_deg_s <<
+          " " << axes_[i].name << "_target_acceleration=" <<
+          setpoints_[i].acceleration_deg_s2 <<
           " " << axes_[i].name << "_position=" << states_[i].angle_deg <<
           " " << axes_[i].name << "_current=" << currents_[i];
       } else {
@@ -1434,10 +1579,11 @@ private:
   int serial_failure_limit_{3};
   double serial_hold_grace_seconds_{0.2};
   double control_rate_hz_{50.0};
-  double transition_seconds_{1.0};
+  double transition_seconds_{0.05};
   double agent_target_amplitude_scale_{1.0};
   double max_setpoint_velocity_deg_s_{120.0};
   double max_setpoint_acceleration_deg_s2_{600.0};
+  double stream_correction_tau_seconds_{0.05};
   double limit_margin_deg_{3.0};
   int position_slack_{0};
   bool enable_position_limit_protection_{true};
@@ -1497,6 +1643,16 @@ private:
     std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point last_target_at_{std::chrono::steady_clock::now()};
   double trajectory_duration_{1.0};
+  bool streaming_target_active_{false};
+  bool stream_timeout_decelerating_{false};
+  bool stream_sequence_received_{false};
+  uint64_t last_stream_sequence_{0};
+  uint64_t last_stream_source_timestamp_ns_{0};
+  std::string last_stream_action_{"NONE"};
+  std::string last_stream_phase_{"none"};
+  int last_stream_frame_{0};
+  std::chrono::steady_clock::time_point stream_timeout_started_at_{
+    std::chrono::steady_clock::now()};
   std::array<int, 4> currents_{};
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr target_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr command_sub_;

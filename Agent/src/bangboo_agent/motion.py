@@ -44,8 +44,8 @@ IDLE_DM_AMPLITUDE_AXES = {
 JOINT_LIMITS = np.array([
     (-0.5235987756, 0.7853981634), (-0.5235987756, 0.5235987756),
     (-0.7853981634, 0.7853981634), (-0.6108652382, 0.8726646260),
-    # Roll limits mirror the ROS effective safety edges after its 5-degree
-    # margin: left [-13.23, +16.62] deg and right [-11.21, +11.22] deg.
+    # Relative roll bounds used while shaping motion. The output layer adds each
+    # calibrated neutral and applies its absolute operational limits afterward.
     (-0.2309070600, 0.2900737217), (-0.8726646260, 0.6108652382),
     (-0.1956514091, 0.1958259421),
 ], dtype=np.float64)
@@ -114,8 +114,9 @@ class EnvironmentMotionVariation:
 class ActionLibrary:
     """Read-only view over the separate action library."""
 
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, motion_shaping: dict | None = None):
         self.root = Path(root).resolve()
+        self.motion_shaping = dict(motion_shaping or {})
         if not self.root.is_dir():
             raise FileNotFoundError(f"action library not found: {self.root}")
         self.catalog_path = self.root / LOTTIE_CATALOG_NAME
@@ -130,7 +131,9 @@ class ActionLibrary:
             raise RuntimeError("M4U0I0E1 idle entry BVH is required as the global rest reference")
         self.reference_path = reference_assets.motions[0]
         self._reference = None
+        self._raw_motion_cache: dict[Path, dict] = {}
         self._motion_cache: dict[Path, dict] = {}
+        self._action_scale_cache: dict[str, np.ndarray] = {}
         self._mapping_cache: dict[Path, dict] = {}
         self._lottie_cache: dict[Path, dict] = {}
         self.catalog_errors = validate_lottie_catalog(self)
@@ -194,7 +197,35 @@ class ActionLibrary:
     def motion(self, path: Path) -> dict:
         if path not in self._motion_cache:
             self._reference = self._reference or _load_reference(self.reference_path)
-            self._motion_cache[path] = load_bvh(path, self._reference)
+            if path not in self._raw_motion_cache:
+                self._raw_motion_cache[path] = load_bvh(path, self._reference)
+            motion = self._raw_motion_cache[path]
+            code = path.parent.parent.name
+            assets = self.actions.get(code)
+            phase = "once"
+            if assets is not None and path in assets.motions:
+                phase = assets.phases[assets.motions.index(path)]
+            uniform_scales = None
+            if bool(self.motion_shaping.get("ear_trajectory_enabled", False)) and assets:
+                if code not in self._action_scale_cache:
+                    raw_clips = []
+                    for candidate in assets.motions:
+                        if candidate not in self._raw_motion_cache:
+                            self._raw_motion_cache[candidate] = load_bvh(
+                                candidate, self._reference
+                            )
+                        raw_clips.append(np.asarray(
+                            self._raw_motion_cache[candidate].get(
+                                "raw_targets", self._raw_motion_cache[candidate]["targets"]
+                            )
+                        ))
+                    self._action_scale_cache[code] = _configured_uniform_scales(
+                        np.concatenate(raw_clips), code, self.motion_shaping
+                    )
+                uniform_scales = self._action_scale_cache[code]
+            self._motion_cache[path] = _shape_motion(
+                motion, code, phase, self.motion_shaping, uniform_scales
+            )
         return self._motion_cache[path]
 
     def mapping(self, path: Path | None) -> dict | None:
@@ -400,9 +431,413 @@ def load_bvh(path: str | Path, reference: dict | None = None) -> dict:
             roll, pitch, _ = _relative_components(_local_rotation(right, frame), reference["right"])
             targets[index, 5:7] = (pitch, -roll)
     clipped = np.clip(targets, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1])
-    return {"targets": clipped, "fps": 1.0 / frame_time,
+    return {"targets": clipped, "raw_targets": targets, "fps": 1.0 / frame_time,
             "duration": len(frames) * frame_time,
             "clipped_frames": int(np.any(clipped != targets, axis=1).sum()), "path": path}
+
+
+def _limited_tangents(values: np.ndarray, cyclic: bool) -> np.ndarray:
+    """Return component-wise PCHIP tangents in units per source frame.
+
+    The harmonic-mean limiter zeros a tangent at a sign change and bounds it
+    beside flat intervals, so cubic sampling cannot overshoot a local BVH
+    extremum.  Cyclic clips use the same neighbour pair on both sides of the
+    seam.
+    """
+    points = np.asarray(values, dtype=np.float64)
+    count = len(points)
+    tangents = np.zeros_like(points)
+    if count < 2:
+        return tangents
+    deltas = np.diff(points, axis=0)
+    if count == 2:
+        tangents[:] = deltas[0]
+        return tangents
+
+    def limited_mean(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        same_direction = left * right > 0.0
+        denominator = left + right
+        result = np.zeros_like(left)
+        valid = same_direction & (np.abs(denominator) > 1e-12)
+        result[valid] = 2.0 * left[valid] * right[valid] / denominator[valid]
+        return result
+
+    tangents[1:-1] = np.asarray([
+        limited_mean(deltas[index - 1], deltas[index])
+        for index in range(1, count - 1)
+    ])
+    if cyclic:
+        seam_delta = points[0] - points[-1]
+        tangents[0] = limited_mean(seam_delta, deltas[0])
+        tangents[-1] = limited_mean(deltas[-1], seam_delta)
+    else:
+        first = (3.0 * deltas[0] - deltas[1]) * 0.5
+        last = (3.0 * deltas[-1] - deltas[-2]) * 0.5
+        for endpoint, adjacent, target in (
+            (first, deltas[0], 0), (last, deltas[-1], -1)
+        ):
+            endpoint = np.where(endpoint * adjacent <= 0.0, 0.0, endpoint)
+            endpoint = np.where(
+                np.abs(endpoint) > 3.0 * np.abs(adjacent), 3.0 * adjacent, endpoint
+            )
+            tangents[target] = endpoint
+    return tangents
+
+
+def _hermite_state(
+    values: np.ndarray,
+    tangents: np.ndarray,
+    position: float,
+    cyclic: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Sample position and first three derivatives per source-frame unit."""
+    points = np.asarray(values, dtype=np.float64)
+    if len(points) == 0:
+        raise ValueError("cannot interpolate an empty sequence")
+    if len(points) == 1:
+        zero = np.zeros_like(points[0])
+        return points[0].copy(), zero, zero, zero
+    if cyclic:
+        position = position % len(points)
+        lower = int(math.floor(position))
+        upper = (lower + 1) % len(points)
+        fraction = position - lower
+    else:
+        position = float(np.clip(position, 0.0, len(points) - 1))
+        if position >= len(points) - 1:
+            lower, upper, fraction = len(points) - 2, len(points) - 1, 1.0
+        else:
+            lower = int(math.floor(position))
+            upper = lower + 1
+            fraction = position - lower
+    q0, q1 = points[lower], points[upper]
+    m0, m1 = tangents[lower], tangents[upper]
+    u, u2, u3 = fraction, fraction * fraction, fraction * fraction * fraction
+    position_value = (
+        (2.0 * u3 - 3.0 * u2 + 1.0) * q0
+        + (u3 - 2.0 * u2 + u) * m0
+        + (-2.0 * u3 + 3.0 * u2) * q1
+        + (u3 - u2) * m1
+    )
+    velocity = (
+        (6.0 * u2 - 6.0 * u) * q0
+        + (3.0 * u2 - 4.0 * u + 1.0) * m0
+        + (-6.0 * u2 + 6.0 * u) * q1
+        + (3.0 * u2 - 2.0 * u) * m1
+    )
+    acceleration = (
+        (12.0 * u - 6.0) * q0
+        + (6.0 * u - 4.0) * m0
+        + (-12.0 * u + 6.0) * q1
+        + (6.0 * u - 2.0) * m1
+    )
+    jerk = 12.0 * q0 + 6.0 * m0 - 12.0 * q1 + 6.0 * m1
+    return position_value, velocity, acceleration, jerk
+
+
+def _close_sleep_loop_seam(
+    targets: np.ndarray, fps: float, seam_seconds: float
+) -> np.ndarray:
+    """Distribute a loop position mismatch over both sides with quintic weights."""
+    result = np.asarray(targets, dtype=np.float64).copy()
+    if len(result) < 4:
+        return result
+    count = min(len(result) // 2, max(2, int(math.ceil(seam_seconds * fps))))
+    seam = 0.5 * (result[0] + result[-1])
+    axes = np.asarray(tuple(index for index, _ in EAR_AMPLITUDE_AXES.values()), dtype=int)
+    for offset in range(count):
+        u = offset / max(1, count - 1)
+        smooth = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+        first_weight = 1.0 - smooth
+        last_weight = smooth
+        result[offset, axes] += (
+            seam[axes] - result[0, axes]
+        ) * first_weight
+        last_index = len(result) - count + offset
+        result[last_index, axes] += (
+            seam[axes] - result[-1, axes]
+        ) * last_weight
+    result[0, axes] = seam[axes]
+    result[-1, axes] = seam[axes]
+    return result
+
+
+def _bounded_uniform_scales(
+    targets: np.ndarray, desired: np.ndarray, margin_radians: np.ndarray
+) -> np.ndarray:
+    scales = np.asarray(desired, dtype=np.float64).copy()
+    for axis in range(targets.shape[1]):
+        lower = JOINT_LIMITS[axis, 0] + margin_radians[axis]
+        upper = JOINT_LIMITS[axis, 1] - margin_radians[axis]
+        positive_peak = max(0.0, float(np.max(targets[:, axis])))
+        negative_peak = min(0.0, float(np.min(targets[:, axis])))
+        if positive_peak > 1e-12:
+            scales[axis] = min(scales[axis], max(0.0, upper) / positive_peak)
+        if negative_peak < -1e-12:
+            scales[axis] = min(scales[axis], abs(min(0.0, lower)) / abs(negative_peak))
+    return np.maximum(scales, 0.0)
+
+
+def _curve_peak_dynamics(
+    targets: np.ndarray, tangents: np.ndarray, fps: float, cyclic: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    velocity = np.zeros(targets.shape[1], dtype=np.float64)
+    acceleration = np.zeros_like(velocity)
+    jerk = np.zeros_like(velocity)
+    segment_count = len(targets) if cyclic else max(0, len(targets) - 1)
+    for segment in range(segment_count):
+        for fraction in np.linspace(0.0, 1.0, 9):
+            _, v, a, j = _hermite_state(
+                targets, tangents, segment + float(fraction), cyclic
+            )
+            velocity = np.maximum(velocity, np.abs(v) * fps)
+            acceleration = np.maximum(acceleration, np.abs(a) * fps * fps)
+            jerk = np.maximum(jerk, np.abs(j) * fps * fps * fps)
+    return velocity, acceleration, jerk
+
+
+def _configured_uniform_scales(
+    source: np.ndarray, code: str, config: dict
+) -> np.ndarray:
+    base_scale = max(0.0, float(config.get("motion_amplitude_scale", 1.0)))
+    desired = np.full(source.shape[1], base_scale, dtype=np.float64)
+    if code == IDLE_MOTION_CODE:
+        for axis, index in IDLE_DM_AMPLITUDE_AXES.items():
+            desired[index] = max(0.0, float(
+                config.get("idle_dm_motion_amplitude_scale", {}).get(axis, base_scale)
+            ))
+    configured_ears = config.get("ear_motion_amplitude_scale", {})
+    for axis, (index, _) in EAR_AMPLITUDE_AXES.items():
+        negative = float(configured_ears.get(f"{axis}_negative", base_scale))
+        positive = float(configured_ears.get(f"{axis}_positive", base_scale))
+        desired[index] = max(0.0, min(negative, positive))
+    margin = np.zeros(source.shape[1], dtype=np.float64)
+    ear_margin = math.radians(max(
+        0.0, float(config.get("ear_trajectory_safety_margin_degrees", 2.0))
+    ))
+    for index, _ in EAR_AMPLITUDE_AXES.values():
+        margin[index] = ear_margin
+    return _bounded_uniform_scales(source, desired, margin)
+
+
+def _shape_motion(
+    motion: dict, code: str, phase: str, config: dict,
+    uniform_scales: np.ndarray | None = None,
+) -> dict:
+    """Prepare one immutable BVH clip for continuous, limit-safe sampling."""
+    result = dict(motion)
+    enabled = bool(config.get("ear_trajectory_enabled", False))
+    source = np.asarray(
+        motion.get("raw_targets", motion["targets"]), dtype=np.float64
+    )
+    if not enabled:
+        targets = np.asarray(motion["targets"], dtype=np.float64)
+        result.update({
+            "targets": targets,
+            "tangents": _limited_tangents(targets, phase == "loop"),
+            "interpolation": "linear",
+            "uniform_scales": np.ones(targets.shape[1]),
+            "source_fps": float(motion["fps"]),
+        })
+        return result
+
+    margin = np.zeros(source.shape[1], dtype=np.float64)
+    ear_margin = math.radians(max(
+        0.0, float(config.get("ear_trajectory_safety_margin_degrees", 2.0))
+    ))
+    for index, _ in EAR_AMPLITUDE_AXES.values():
+        margin[index] = ear_margin
+    scales = (
+        _configured_uniform_scales(source, code, config)
+        if uniform_scales is None else np.asarray(uniform_scales, dtype=np.float64)
+    )
+    targets = source * scales[None, :]
+    cyclic = phase == "loop" and code != "M3U0I0E0"
+    ear_indices = np.asarray(
+        tuple(index for index, _ in EAR_AMPLITUDE_AXES.values()), dtype=int
+    )
+    seam_mismatch = (
+        float(np.max(np.abs(targets[-1, ear_indices] - targets[0, ear_indices])))
+        if cyclic and len(targets) > 1 else 0.0
+    )
+    if cyclic and seam_mismatch > 1e-10:
+        targets = _close_sleep_loop_seam(
+            targets,
+            float(motion["fps"]),
+            float(config.get(
+                "sleep_loop_seam_seconds" if code == SLEEP_MOTION_CODE
+                else "loop_position_seam_seconds",
+                0.4,
+            )),
+        )
+    unclipped_targets = targets.copy()
+    targets = np.clip(targets, JOINT_LIMITS[:, 0] + margin, JOINT_LIMITS[:, 1] - margin)
+    tangents = _limited_tangents(targets, cyclic)
+
+    source_fps = float(motion["fps"])
+    velocity, acceleration, jerk = _curve_peak_dynamics(
+        targets, tangents, source_fps, cyclic
+    )
+    velocity_limit = math.radians(max(
+        1.0, float(config.get("ear_max_velocity_deg_s", 90.0))
+    ))
+    acceleration_limit = math.radians(max(
+        1.0, float(config.get("ear_max_acceleration_deg_s2", 500.0))
+    ))
+    jerk_limit = math.radians(max(
+        1.0, float(config.get("ear_max_jerk_deg_s3", 4000.0))
+    ))
+    time_scale = max(
+        1.0,
+        float(np.max(velocity[ear_indices]) / velocity_limit),
+        math.sqrt(float(np.max(acceleration[ear_indices]) / acceleration_limit)),
+        float(np.max(jerk[ear_indices]) / jerk_limit) ** (1.0 / 3.0),
+    )
+    fps = source_fps / time_scale
+    clipped_frames = int(np.any(np.abs(targets - unclipped_targets) > 1e-8, axis=1).sum())
+    result.update({
+        "targets": targets,
+        "tangents": tangents,
+        "interpolation": "pchip_hermite",
+        "uniform_scales": scales,
+        "source_fps": source_fps,
+        "fps": fps,
+        "duration": len(targets) / fps,
+        "time_scale": time_scale,
+        "peak_velocity_rad_s": velocity / time_scale,
+        "peak_acceleration_rad_s2": acceleration / (time_scale * time_scale),
+        "peak_jerk_rad_s3": jerk / (time_scale * time_scale * time_scale),
+        "clipped_frames": clipped_frames,
+    })
+    return result
+
+
+def audit_ear_trajectories(library: ActionLibrary) -> dict:
+    """Scan every prepared clip and every loop-to-exit bridge before arming."""
+    config = library.motion_shaping
+    ear_indices = np.asarray(
+        tuple(index for index, _ in EAR_AMPLITUDE_AXES.values()), dtype=int
+    )
+    velocity_limit = math.radians(float(config.get("ear_max_velocity_deg_s", 90.0)))
+    acceleration_limit = math.radians(
+        float(config.get("ear_max_acceleration_deg_s2", 500.0))
+    )
+    jerk_limit = math.radians(float(config.get("ear_max_jerk_deg_s3", 4000.0)))
+    minimum = float(config.get("ear_bridge_min_seconds", 0.12))
+    maximum = float(config.get("ear_bridge_max_seconds", 0.8))
+    errors = []
+    clips = {}
+    maximum_bridge_step = 0.0
+    maximum_direct_exit_jump = 0.0
+    for code, assets in library.actions.items():
+        for index, path in enumerate(assets.motions):
+            phase = assets.phases[index]
+            motion = library.motion(path)
+            targets = np.asarray(motion["targets"])
+            tangents = np.asarray(motion.get("tangents", np.zeros_like(targets)))
+            fps = float(motion["fps"])
+            cyclic = phase == "loop" and code != "M3U0I0E0"
+            velocity, acceleration, jerk = _curve_peak_dynamics(
+                targets, tangents, fps, cyclic
+            )
+            position_seam = velocity_seam = None
+            if cyclic:
+                position_seam = float(np.max(np.abs(
+                    targets[-1, ear_indices] - targets[0, ear_indices]
+                )))
+                velocity_seam = float(np.max(np.abs(
+                    (tangents[-1, ear_indices] - tangents[0, ear_indices]) * fps
+                )))
+                if position_seam > math.radians(0.05):
+                    errors.append(f"{code}/{path.name}: loop position seam")
+                if velocity_seam > math.radians(0.5):
+                    errors.append(f"{code}/{path.name}: loop velocity seam")
+            if motion.get("clipped_frames", 0):
+                errors.append(f"{code}/{path.name}: hard-clipped frames")
+            if float(np.max(velocity[ear_indices])) > velocity_limit * 1.001:
+                errors.append(f"{code}/{path.name}: velocity limit")
+            if float(np.max(acceleration[ear_indices])) > acceleration_limit * 1.001:
+                errors.append(f"{code}/{path.name}: acceleration limit")
+            if float(np.max(jerk[ear_indices])) > jerk_limit * 1.001:
+                errors.append(f"{code}/{path.name}: jerk limit")
+            clips[str(path)] = {
+                "code": code,
+                "phase": phase,
+                "frames": len(targets),
+                "fps": fps,
+                "source_fps": float(motion.get("source_fps", fps)),
+                "time_scale": float(motion.get("time_scale", 1.0)),
+                "hard_clipped_frames": int(motion.get("clipped_frames", 0)),
+                "loop_position_seam_degrees": (
+                    math.degrees(position_seam) if position_seam is not None else None
+                ),
+                "loop_velocity_seam_deg_s": (
+                    math.degrees(velocity_seam) if velocity_seam is not None else None
+                ),
+                "peak_velocity_deg_s": math.degrees(float(np.max(velocity[ear_indices]))),
+                "peak_acceleration_deg_s2": math.degrees(
+                    float(np.max(acceleration[ear_indices]))
+                ),
+                "peak_jerk_deg_s3": math.degrees(float(np.max(jerk[ear_indices]))),
+                "uniform_ear_scales": {
+                    axis: float(motion.get("uniform_scales", np.ones(7))[axis_index])
+                    for axis, (axis_index, _) in EAR_AMPLITUDE_AXES.items()
+                },
+            }
+
+        loop_index = next(
+            (index for index, phase in enumerate(assets.phases) if phase == "loop"), None
+        )
+        exit_index = next(
+            (index for index, phase in enumerate(assets.phases) if phase == "exit"), None
+        )
+        if loop_index is None or exit_index is None:
+            continue
+        loop_motion = library.motion(assets.motions[loop_index])
+        exit_motion = library.motion(assets.motions[exit_index])
+        q1, v1, a1, _ = _sample_motion_curve(exit_motion, 0.0, False)
+        loop_count = len(loop_motion["targets"])
+        stride = max(1, loop_count // 64)
+        for frame in range(0, loop_count, stride):
+            q0, v0, a0, _ = _sample_motion_curve(loop_motion, float(frame), True)
+            maximum_direct_exit_jump = max(
+                maximum_direct_exit_jump,
+                math.degrees(float(np.max(np.abs(q1[ear_indices] - q0[ear_indices])))),
+            )
+            bridge = _adaptive_quintic_bridge(
+                q0, v0, a0, q1, v1, a1,
+                started_at=0.0,
+                minimum_seconds=minimum,
+                maximum_seconds=maximum,
+                velocity_limit=velocity_limit,
+                acceleration_limit=acceleration_limit,
+                jerk_limit=jerk_limit,
+                target_path=assets.motions[exit_index],
+                target_phase="exit",
+            )
+            previous = bridge.sample(0.0)[0]
+            for sample_time in np.arange(0.02, bridge.duration + 0.019, 0.02):
+                current = bridge.sample(min(sample_time, bridge.duration))[0]
+                maximum_bridge_step = max(
+                    maximum_bridge_step,
+                    math.degrees(float(np.max(np.abs(
+                        current[ear_indices] - previous[ear_indices]
+                    )))),
+                )
+                previous = current
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "clip_count": len(clips),
+        "clips": clips,
+        "maximum_direct_loop_exit_jump_degrees": maximum_direct_exit_jump,
+        "maximum_bridged_20ms_step_degrees": maximum_bridge_step,
+        "limits": {
+            "velocity_deg_s": math.degrees(velocity_limit),
+            "acceleration_deg_s2": math.degrees(acceleration_limit),
+            "jerk_deg_s3": math.degrees(jerk_limit),
+        },
+    }
 
 
 def _frame_speed_degrees(targets: np.ndarray, fps: float, cyclic: bool) -> np.ndarray:
@@ -514,6 +949,134 @@ def _interpolate(values: np.ndarray, position: float, cyclic: bool) -> np.ndarra
     return values[lower] * (1.0 - fraction) + values[upper] * fraction
 
 
+def _sample_motion_curve(
+    motion: dict, position: float, cyclic: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    targets = np.asarray(motion["targets"], dtype=np.float64)
+    fps = float(motion["fps"])
+    if motion.get("interpolation") == "pchip_hermite":
+        pose, velocity, acceleration, jerk = _hermite_state(
+            targets, np.asarray(motion["tangents"]), position, cyclic
+        )
+        return (
+            pose,
+            velocity * fps,
+            acceleration * fps * fps,
+            jerk * fps * fps * fps,
+        )
+    pose = np.asarray(_interpolate(targets, position, cyclic), dtype=np.float64)
+    if len(targets) < 2:
+        zero = np.zeros_like(pose)
+        return pose, zero, zero, zero
+    normalized = position % len(targets) if cyclic else float(
+        np.clip(position, 0.0, len(targets) - 1)
+    )
+    lower = int(math.floor(normalized))
+    upper = (lower + 1) % len(targets) if cyclic else min(lower + 1, len(targets) - 1)
+    velocity = (targets[upper] - targets[lower]) * fps
+    zero = np.zeros_like(pose)
+    return pose, velocity, zero, zero
+
+
+@dataclass(frozen=True)
+class _QuinticBridge:
+    started_at: float
+    duration: float
+    coefficients: np.ndarray
+    target_path: Path | None
+    target_phase: str
+    emergency: bool = False
+
+    def sample(self, now: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        elapsed = float(np.clip(now - self.started_at, 0.0, self.duration))
+        powers = np.asarray([elapsed ** index for index in range(6)])
+        pose = powers @ self.coefficients
+        velocity = np.asarray([
+            0.0, 1.0, 2.0 * elapsed, 3.0 * elapsed ** 2,
+            4.0 * elapsed ** 3, 5.0 * elapsed ** 4,
+        ]) @ self.coefficients
+        acceleration = np.asarray([
+            0.0, 0.0, 2.0, 6.0 * elapsed,
+            12.0 * elapsed ** 2, 20.0 * elapsed ** 3,
+        ]) @ self.coefficients
+        jerk = np.asarray([
+            0.0, 0.0, 0.0, 6.0,
+            24.0 * elapsed, 60.0 * elapsed ** 2,
+        ]) @ self.coefficients
+        return pose, velocity, acceleration, jerk, elapsed / self.duration
+
+
+def _quintic_coefficients(
+    q0: np.ndarray, v0: np.ndarray, a0: np.ndarray,
+    q1: np.ndarray, v1: np.ndarray, a1: np.ndarray,
+    duration: float,
+) -> np.ndarray:
+    duration = max(1e-6, float(duration))
+    delta = q1 - q0
+    t2, t3 = duration * duration, duration ** 3
+    t4, t5 = duration ** 4, duration ** 5
+    coefficients = np.zeros((6, len(q0)), dtype=np.float64)
+    coefficients[0] = q0
+    coefficients[1] = v0
+    coefficients[2] = 0.5 * a0
+    coefficients[3] = (
+        20.0 * delta - (8.0 * v1 + 12.0 * v0) * duration
+        - (3.0 * a0 - a1) * t2
+    ) / (2.0 * t3)
+    coefficients[4] = (
+        -30.0 * delta + (14.0 * v1 + 16.0 * v0) * duration
+        + (3.0 * a0 - 2.0 * a1) * t2
+    ) / (2.0 * t4)
+    coefficients[5] = (
+        12.0 * delta - (6.0 * v1 + 6.0 * v0) * duration
+        - (a0 - a1) * t2
+    ) / (2.0 * t5)
+    return coefficients
+
+
+def _adaptive_quintic_bridge(
+    q0: np.ndarray, v0: np.ndarray, a0: np.ndarray,
+    q1: np.ndarray, v1: np.ndarray, a1: np.ndarray,
+    *, started_at: float, minimum_seconds: float, maximum_seconds: float,
+    velocity_limit: float, acceleration_limit: float, jerk_limit: float,
+    target_path: Path | None, target_phase: str, emergency: bool = False,
+) -> _QuinticBridge:
+    duration = max(0.02, float(minimum_seconds))
+    maximum = max(duration, float(maximum_seconds))
+    ear_indices = np.asarray(
+        tuple(index for index, _ in EAR_AMPLITUDE_AXES.values()), dtype=int
+    )
+    while True:
+        coefficients = _quintic_coefficients(q0, v0, a0, q1, v1, a1, duration)
+        peak_v = peak_a = peak_j = 0.0
+        for elapsed in np.linspace(0.0, duration, 101):
+            velocity = np.asarray([
+                0.0, 1.0, 2.0 * elapsed, 3.0 * elapsed ** 2,
+                4.0 * elapsed ** 3, 5.0 * elapsed ** 4,
+            ]) @ coefficients
+            acceleration = np.asarray([
+                0.0, 0.0, 2.0, 6.0 * elapsed,
+                12.0 * elapsed ** 2, 20.0 * elapsed ** 3,
+            ]) @ coefficients
+            jerk = np.asarray([
+                0.0, 0.0, 0.0, 6.0,
+                24.0 * elapsed, 60.0 * elapsed ** 2,
+            ]) @ coefficients
+            peak_v = max(peak_v, float(np.max(np.abs(velocity[ear_indices]))))
+            peak_a = max(peak_a, float(np.max(np.abs(acceleration[ear_indices]))))
+            peak_j = max(peak_j, float(np.max(np.abs(jerk[ear_indices]))))
+        if (
+            peak_v <= velocity_limit * (1.0 + 1e-6)
+            and peak_a <= acceleration_limit * (1.0 + 1e-6)
+            and peak_j <= jerk_limit * (1.0 + 1e-6)
+        ) or duration >= maximum - 1e-9:
+            return _QuinticBridge(
+                float(started_at), duration, coefficients, target_path,
+                target_phase, emergency,
+            )
+        duration = min(maximum, duration * 1.15)
+
+
 def _snap_frame_position(position: float) -> float:
     """Remove floating-point fuzz when a timestamp lands on an exact BVH frame."""
     nearest = round(position)
@@ -553,8 +1116,13 @@ class StationaryIdleOverlay:
         idle_index = next((index for index, phase in enumerate(idle_assets.phases)
                            if phase == "loop"), len(idle_assets.motions) - 1)
         idle_motion = library.motion(idle_assets.motions[idle_index])
-        self.idle_targets = _seamless_loop_targets(
-            idle_motion["targets"], idle_motion["fps"], idle_loop_seam_seconds)
+        self.idle_targets = (
+            np.asarray(idle_motion["targets"], dtype=np.float64).copy()
+            if idle_motion.get("interpolation") == "pchip_hermite"
+            else _seamless_loop_targets(
+                idle_motion["targets"], idle_motion["fps"], idle_loop_seam_seconds
+            )
+        )
         self.idle_fps = float(idle_motion["fps"])
 
         for code, assets in library.actions.items():
@@ -632,6 +1200,13 @@ class MotionPlayer:
         environment_yaw_scale_max: float = 1.15,
         environment_yaw_limit_degrees: float = 30.0,
         random_seed: int | None = None,
+        ear_trajectory_enabled: bool = False,
+        ear_bridge_min_seconds: float = 0.12,
+        ear_bridge_max_seconds: float = 0.8,
+        ear_exit_phase_search_seconds: float = 0.15,
+        ear_max_velocity_deg_s: float = 90.0,
+        ear_max_acceleration_deg_s2: float = 500.0,
+        ear_max_jerk_deg_s3: float = 4000.0,
     ):
         self.library = library
         self.blend_seconds = blend_seconds
@@ -703,6 +1278,19 @@ class MotionPlayer:
             min(abs(JOINT_LIMITS[YAW_INDEX, 0]), abs(JOINT_LIMITS[YAW_INDEX, 1]))
         )
         self.environment_yaw_limit_degrees = min(yaw_limit, joint_yaw_limit)
+        self.ear_trajectory_enabled = bool(ear_trajectory_enabled)
+        self.ear_bridge_min_seconds = max(0.02, float(ear_bridge_min_seconds))
+        self.ear_bridge_max_seconds = max(
+            self.ear_bridge_min_seconds, float(ear_bridge_max_seconds)
+        )
+        self.ear_exit_phase_search_seconds = max(
+            0.0, min(0.2, float(ear_exit_phase_search_seconds))
+        )
+        self.ear_velocity_limit = math.radians(max(1.0, float(ear_max_velocity_deg_s)))
+        self.ear_acceleration_limit = math.radians(
+            max(1.0, float(ear_max_acceleration_deg_s2))
+        )
+        self.ear_jerk_limit = math.radians(max(1.0, float(ear_max_jerk_deg_s3)))
         self._rng = np.random.default_rng(random_seed)
         self._environment_instance_id = 0
         self._last_environment_direction: dict[str, int] = {}
@@ -716,8 +1304,14 @@ class MotionPlayer:
         self.segment_index = 0
         self.started_at = 0.0
         self.last_pose = np.zeros(7)
+        self.last_velocity = np.zeros(7)
+        self.last_acceleration = np.zeros(7)
         self.blend_from = np.zeros(7)
         self.blend_at = 0.0
+        self.bridge: _QuinticBridge | None = None
+        self.exit_bridge_due_at: float | None = None
+        self._last_commit_at: float | None = None
+        self._last_committed_pose: np.ndarray | None = None
 
     def _begin_motion_instance(self, code: str) -> None:
         self._environment_instance_id += 1
@@ -766,15 +1360,64 @@ class MotionPlayer:
         return result
 
     def _activate(self, code: str, now: float, variant: str | None = None) -> None:
+        previous_code = self.code
         self._begin_motion_instance(code)
         self.code = code
         _, self.variant = self.library.variant_motion(code, variant)
         self.audio_override_code = None
         self.pending = None
+        self.exit_bridge_due_at = None
         self.segment_index = 0
         self.started_at = now
         self.blend_from = self.last_pose.copy()
         self.blend_at = now
+        if previous_code is not None and self.ear_trajectory_enabled:
+            self._start_bridge(now, emergency=code in {"SAFETY_OVERRIDE", "COMMAND_STOP"})
+
+    def _start_bridge(self, now: float, emergency: bool = False) -> None:
+        path = None
+        phase = "safe" if emergency else "once"
+        if emergency or self.code in {None, "SAFETY_OVERRIDE", "COMMAND_STOP"}:
+            target_pose = np.zeros(7, dtype=np.float64)
+            target_velocity = np.zeros(7, dtype=np.float64)
+            target_acceleration = np.zeros(7, dtype=np.float64)
+        else:
+            assets = self.library.actions.get(self.code)
+            if not assets or not assets.motions:
+                return
+            path = assets.motions[self.segment_index]
+            phase = assets.phases[self.segment_index]
+            motion = self.library.motion(path)
+            target_pose, target_velocity, target_acceleration, _ = _sample_motion_curve(
+                motion, 0.0, cyclic=phase == "loop"
+            )
+            target_pose = self._apply_environment_motion_variation(target_pose)
+            if self._environment_motion.active:
+                yaw_gain = (
+                    self._environment_motion.direction_multiplier
+                    * self._environment_motion.yaw_scale
+                )
+                target_velocity[YAW_INDEX] *= yaw_gain
+                target_acceleration[YAW_INDEX] *= yaw_gain
+        minimum = max(
+            self.ear_bridge_min_seconds,
+            0.0 if emergency else float(self.blend_seconds),
+        )
+        self.bridge = _adaptive_quintic_bridge(
+            self.last_pose.copy(), self.last_velocity.copy(), self.last_acceleration.copy(),
+            np.asarray(target_pose), np.asarray(target_velocity),
+            np.asarray(target_acceleration),
+            started_at=now,
+            minimum_seconds=minimum,
+            maximum_seconds=self.ear_bridge_max_seconds,
+            velocity_limit=self.ear_velocity_limit,
+            acceleration_limit=self.ear_acceleration_limit,
+            jerk_limit=self.ear_jerk_limit,
+            target_path=path,
+            target_phase=phase,
+            emergency=emergency,
+        )
+        self.started_at = now + self.bridge.duration
 
     def _activate_sleep_loop_from_current_pose(self, now: float) -> None:
         """Skip both boundary clips and enter the closest sleep-loop pose."""
@@ -810,6 +1453,11 @@ class MotionPlayer:
         self.started_at = now - (matched_frame + 1e-6) / fps
         self.blend_from = self.last_pose.copy()
         self.blend_at = now
+        if self.ear_trajectory_enabled:
+            # Preserve the matched phase target, but bridge from the current
+            # planned q/v/a before advancing the sleep loop clock.
+            self.started_at = now
+            self._start_bridge(now)
 
     def _activate_half_awake_exit(self, now: float) -> None:
         """Wake from sleep by starting directly at the half-awake exit clip."""
@@ -834,6 +1482,8 @@ class MotionPlayer:
         self.started_at = now
         self.blend_from = self.last_pose.copy()
         self.blend_at = now
+        if self.ear_trajectory_enabled:
+            self._start_bridge(now)
 
     def request(self, code: str, now: float, variant: str | None = None) -> None:
         _, selected_variant = self.library.variant_motion(code, variant)
@@ -855,20 +1505,85 @@ class MotionPlayer:
         current = self.library.actions.get(self.code)
         if current and len(current.motions) >= 3 and self.segment_index < len(current.motions) - 1:
             self.pending = request
-            self.segment_index = len(current.motions) - 1
-            self.started_at = now
+            delay = 0.0
+            if (
+                self.ear_trajectory_enabled
+                and current.phases[self.segment_index] == "loop"
+                and self.ear_exit_phase_search_seconds > 0.0
+            ):
+                loop_motion = self.library.motion(current.motions[self.segment_index])
+                exit_motion = self.library.motion(current.motions[-1])
+                position = max(0.0, now - self.started_at) * float(loop_motion["fps"])
+                maximum_frames = int(math.ceil(
+                    self.ear_exit_phase_search_seconds * float(loop_motion["fps"])
+                ))
+                exit_pose = np.asarray(exit_motion["targets"][0])
+                ear_indices = np.asarray(
+                    tuple(index for index, _ in EAR_AMPLITUDE_AXES.values()), dtype=int
+                )
+                candidates = []
+                for offset in range(maximum_frames + 1):
+                    loop_pose, _, _, _ = _sample_motion_curve(
+                        loop_motion, position + offset, cyclic=True
+                    )
+                    distance = float(np.sum(
+                        (loop_pose[ear_indices] - exit_pose[ear_indices]) ** 2
+                    ))
+                    candidates.append((distance, offset))
+                _, best_offset = min(candidates)
+                delay = best_offset / float(loop_motion["fps"])
+            if delay > 1e-6:
+                self.exit_bridge_due_at = now + delay
+            else:
+                self.segment_index = len(current.motions) - 1
+                self.started_at = now
+                if self.ear_trajectory_enabled:
+                    self._start_bridge(now)
         else:
             self._activate(code, now, selected_variant)
 
     def sample(self, now: float) -> dict:
+        if self.exit_bridge_due_at is not None and now >= self.exit_bridge_due_at:
+            assets = self.library.actions.get(self.code)
+            due_at = self.exit_bridge_due_at
+            self.exit_bridge_due_at = None
+            if assets and len(assets.motions) >= 3:
+                self.segment_index = len(assets.motions) - 1
+                self.started_at = due_at
+                self._start_bridge(due_at)
         terminal_hold_seconds = 0.0
+        motion: dict = {}
         frame_count = 0
         motion_blend_weight = 1.0
+        bridge_duration = 0.0
+        bridge_progress = 1.0
         phase_frame = 0
-        if self.code in {None, "SAFETY_OVERRIDE", "COMMAND_STOP"}:
+        velocity = np.zeros(7, dtype=np.float64)
+        acceleration = np.zeros(7, dtype=np.float64)
+        jerk = np.zeros(7, dtype=np.float64)
+        bridge_active = False
+        if self.bridge is not None and now < self.bridge.started_at + self.bridge.duration:
+            bridge_active = True
+            pose, velocity, acceleration, jerk, bridge_ratio = self.bridge.sample(now)
+            phase = "safety_deceleration" if self.bridge.emergency else "bridge"
+            frame = phase_frame = 0
+            fps = 1.0 / max(self.bridge.duration, 1e-6)
+            path = self.bridge.target_path
+            if path is not None:
+                motion = self.library.motion(path)
+                frame_count = len(motion["targets"])
+            frame_position = 0.0
+            motion_blend_weight = float(bridge_ratio)
+            bridge_duration = self.bridge.duration
+            bridge_progress = float(bridge_ratio)
+        else:
+            if self.bridge is not None:
+                self.started_at = self.bridge.started_at + self.bridge.duration
+                self.bridge = None
+        if not bridge_active and self.code in {None, "SAFETY_OVERRIDE", "COMMAND_STOP"}:
             pose, phase, frame, fps, path = np.zeros(7), "safe", 0, 100.0, None
             frame_position = 0.0
-        else:
+        elif not bridge_active:
             assets = self.library.actions.get(self.code)
             if assets is None or not assets.motions:
                 pose, phase, frame, fps, path = np.zeros(7), "unavailable", 0, 100.0, None
@@ -886,8 +1601,8 @@ class MotionPlayer:
                         0.0, elapsed - (len(motion["targets"]) - 1) / motion["fps"])
                     frame = int(frame_position)
                     phase_frame = frame
-                    pose = _interpolate(
-                        motion["targets"], frame_position, cyclic=False)
+                    pose, velocity, acceleration, jerk = _sample_motion_curve(
+                        motion, frame_position, cyclic=False)
                     phase, fps = selected_variant, motion["fps"]
                 else:
                     while True:
@@ -904,6 +1619,13 @@ class MotionPlayer:
                         if phase_now == "entry" and self.segment_index + 1 < len(assets.motions):
                             self.segment_index += 1
                             self.started_at += motion["duration"]
+                            if self.ear_trajectory_enabled:
+                                # Authored clips do not always share the same boundary
+                                # q/v/a. Bridge from the last pose actually emitted by
+                                # the previous clip to the first state of the next clip
+                                # instead of exposing that discontinuity to the servo.
+                                self._start_bridge(now)
+                                return self.sample(now)
                             continue
                         if phase_now == "loop":
                             phase_frame = frame
@@ -920,32 +1642,55 @@ class MotionPlayer:
                             0.0, elapsed - frame_position / motion["fps"])
                         break
                     phase, fps = assets.phases[self.segment_index], motion["fps"]
-                    pose = _interpolate(
-                        motion["targets"], frame_position, cyclic=phase == "loop")
-        pose = self._apply_environment_motion_variation(pose)
-        pose, overlay = self.idle_overlay.apply(
-            self.code, path, frame_position, pose, now, terminal_hold_seconds)
-        if self.motion_amplitude_scale != 1.0 or any(
+                    pose, velocity, acceleration, jerk = _sample_motion_curve(
+                        motion, frame_position, cyclic=phase == "loop")
+        if bridge_active:
+            overlay = {
+                "idle_overlay_active": False,
+                "idle_mix_weight": 0.0,
+                "idle_frame": None,
+                "source_speed_degrees_per_second": None,
+                "terminal_hold_active": False,
+                "terminal_hold_seconds": 0.0,
+            }
+        else:
+            pose = self._apply_environment_motion_variation(pose)
+            pose, overlay = self.idle_overlay.apply(
+                self.code, path, frame_position, pose, now, terminal_hold_seconds)
+        if not bridge_active and motion.get("interpolation") != "pchip_hermite" and (
+            self.motion_amplitude_scale != 1.0 or any(
             scale != 1.0 for scale in self.ear_motion_amplitude_scale.values()
         ) or (
             self.code == IDLE_MOTION_CODE and any(
                 scale != 1.0
                 for scale in self.idle_dm_motion_amplitude_scale.values()
             )
-        ):
+        )):
             pose = self._apply_motion_amplitude_scale(pose)
-        if now - self.blend_at < self.blend_seconds and self.blend_seconds > 0:
+        if (not self.ear_trajectory_enabled and now - self.blend_at < self.blend_seconds
+                and self.blend_seconds > 0):
             ratio = np.clip((now - self.blend_at) / self.blend_seconds, 0.0, 1.0)
             smooth = ratio * ratio * (3.0 - 2.0 * ratio)
             pose = self.blend_from + smooth * (pose - self.blend_from)
             motion_blend_weight = float(smooth)
         self.last_pose = np.asarray(pose, dtype=np.float64)
+        self.last_velocity = np.asarray(velocity, dtype=np.float64)
+        self.last_acceleration = np.asarray(acceleration, dtype=np.float64)
         return {"code": self.code, "variant": self.variant,
                 "audio_code": self.audio_override_code or self.code, "phase": phase,
                 "frame": int(frame), "frame_count": int(frame_count), "fps": float(fps),
                 "phase_frame": int(phase_frame),
                 "motion_path": str(path) if path else None, "joints": self.last_pose.copy(),
+                "joint_velocity": velocity.copy(),
+                "joint_acceleration": acceleration.copy(),
+                "joint_jerk": jerk.copy(),
                 "motion_blend_weight": motion_blend_weight,
+                "bridge_active": bridge_active,
+                "bridge_duration_seconds": bridge_duration,
+                "bridge_progress": bridge_progress,
+                "exit_phase_waiting": self.exit_bridge_due_at is not None,
+                "trajectory_interpolation": motion.get("interpolation", "linear"),
+                "trajectory_time_scale": float(motion.get("time_scale", 1.0)),
                 "environment_motion": self._environment_motion.as_dict(),
                 **overlay}
 
@@ -963,9 +1708,17 @@ class MotionPlayer:
             scaled[index] = source[index] * self.ear_motion_amplitude_scale[
                 f"{axis}_{direction}"
             ]
-        return np.clip(scaled, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1])
+        # Legacy/unshaped test libraries may intentionally contain values just
+        # outside the production limits. Only clip an axis when this method
+        # actually scales it; production motions are uniformly bounded during
+        # ActionLibrary preparation and always receive the final safety clip.
+        changed = np.abs(scaled - source) > 1e-12
+        scaled[changed] = np.clip(
+            scaled, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1]
+        )[changed]
+        return scaled
 
-    def commit_output_pose(self, pose: np.ndarray) -> None:
+    def commit_output_pose(self, pose: np.ndarray, now: float | None = None) -> None:
         """Remember the actual displayed pose after caller-side overlays.
 
         Action activation uses ``last_pose`` as its blend origin. Committing
@@ -975,7 +1728,17 @@ class MotionPlayer:
         value = np.asarray(pose, dtype=np.float64)
         if value.shape != (len(JOINT_NAMES),) or not np.isfinite(value).all():
             raise ValueError("output pose must contain seven finite joint values")
-        self.last_pose = np.clip(value, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1])
+        clipped = np.clip(value, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1])
+        if (now is not None and self._last_commit_at is not None
+                and self._last_committed_pose is not None):
+            dt = float(now) - self._last_commit_at
+            if 1e-4 <= dt <= 0.1:
+                velocity = (clipped - self._last_committed_pose) / dt
+                self.last_acceleration = (velocity - self.last_velocity) / dt
+                self.last_velocity = velocity
+        self.last_pose = clipped
+        self._last_committed_pose = clipped.copy()
+        self._last_commit_at = float(now) if now is not None else self._last_commit_at
 
 
 def _png_expression_frame(library: ActionLibrary, sample: dict) -> Path | None:

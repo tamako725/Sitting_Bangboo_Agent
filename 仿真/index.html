@@ -221,7 +221,7 @@
               <div class="ear-tracking-heading">
                 <div>
                   <span class="ear-tracking-kicker">EAR TRACKING · DEGREE</span>
-                  <strong id="ear-tracking-title">命令与实际位置对比</strong>
+                  <strong id="ear-tracking-title">四层耳朵轨迹对比</strong>
                 </div>
                 <span id="ear-feedback-status" class="mini-status waiting">等待舵机反馈</span>
               </div>
@@ -232,19 +232,21 @@
                 <button type="button" data-ear-axis="right_pitch">右俯仰</button>
               </div>
               <div class="ear-chart-legend" aria-label="曲线图例">
-                <span class="command"><i></i>Agent下发</span>
+                <span class="raw"><i></i>滤波前</span>
+                <span class="command"><i></i>Agent发布</span>
+                <span class="setpoint"><i></i>控制setpoint</span>
                 <span class="actual"><i></i>舵机实际</span>
                 <small>12秒滚动窗口 · 同一角度坐标</small>
               </div>
               <div class="ear-chart-wrap">
-                <canvas id="ear-tracking-chart" role="img" aria-label="Agent耳朵下发角度与舵机实际角度折线图"></canvas>
+                <canvas id="ear-tracking-chart" role="img" aria-label="耳朵原始目标、发布目标、控制setpoint与实际角度折线图"></canvas>
               </div>
               <div class="ear-tracking-stats">
                 <div><span>Agent命令</span><strong id="ear-command-value">—</strong></div>
                 <div><span>实际位置</span><strong id="ear-actual-value">—</strong></div>
                 <div><span>跟踪误差</span><strong id="ear-error-value">—</strong></div>
               </div>
-              <p class="ear-chart-source">Agent命令 /ear_servo/target · 实际位置 /ear_servo/status</p>
+              <p class="ear-chart-source">原始/发布 /ear_servo/target · setpoint/实际 /ear_servo/status</p>
             </section>
             <div class="media-row">
               <div class="expression-preview">

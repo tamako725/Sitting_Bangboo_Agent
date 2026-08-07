@@ -69,6 +69,54 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(status["servo_targets_degree"]["right_roll"], 3.0)
         self.assertEqual(status["currents_raw"]["right_pitch"], -13.0)
 
+    def test_stream_target_preserves_sequence_timestamp_velocity_and_action_context(self):
+        physical, _, transition, metadata = simulation.parse_ear_target(
+            "stream 42 123456789 M4U0I0E1 loop 17 "
+            "1.0 -2.0 3.0 -4.0 5.0 -6.0 7.0 -8.0 "
+            "9.0 -10.0 11.0 -12.0 0.5 -1.5 2.5 -3.5"
+        )
+        self.assertIsNone(transition)
+        self.assertEqual(physical["right_pitch"], -4.0)
+        self.assertEqual(metadata["source_sequence"], 42)
+        self.assertEqual(metadata["source_timestamp_ns"], 123456789)
+        self.assertEqual(metadata["action"], "M4U0I0E1")
+        self.assertEqual(metadata["phase"], "loop")
+        self.assertEqual(metadata["frame"], 17)
+        self.assertEqual(metadata["velocities_degree_s"]["left_pitch"], -6.0)
+        self.assertEqual(metadata["accelerations_degree_s2"]["right_roll"], 11.0)
+        self.assertEqual(metadata["raw_angles_degree"]["left_pitch"], -1.5)
+
+    def test_ear_history_returns_every_target_and_status_after_since_sequence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            for sequence in range(1, 4):
+                state.update_ears(
+                    f"stream {sequence} {1000 + sequence} M4U0I0E1 loop {sequence} "
+                    f"{sequence}.0 -2.0 3.0 -4.0 0.0 0.0 0.0 0.0"
+                )
+            for sequence in range(1, 3):
+                state.update_ear_status(
+                    "mode=agent armed=true fault_latched=false startup_home_complete=true "
+                    f"steady_timestamp_ns={2000 + sequence} stream_sequence={sequence} "
+                    f"source_timestamp_ns={1000 + sequence} action=M4U0I0E1 phase=loop frame={sequence} "
+                    "left_roll_target=1 left_roll_target_velocity=0 left_roll_position=1 left_roll_current=0 "
+                    "left_pitch_target=-2 left_pitch_target_velocity=0 left_pitch_position=-2 left_pitch_current=0 "
+                    "right_roll_target=3 right_roll_target_velocity=0 right_roll_position=3 right_roll_current=0 "
+                    "right_pitch_target=-4 right_pitch_target_velocity=0 right_pitch_position=-4 right_pitch_current=0"
+                )
+            history = state.ear_history(since_target=1, since_status=0)
+            self.assertEqual([item["sequence"] for item in history["targets"]], [2, 3])
+            self.assertEqual([item["sequence"] for item in history["statuses"]], [1, 2])
+            self.assertEqual(history["targets"][-1]["source_sequence"], 3)
+            self.assertEqual(history["statuses"][-1]["stream_sequence"], 2)
+            self.assertEqual(
+                history["targets"][-1]["raw_angles_degree"]["left_roll"], 3.0
+            )
+            self.assertEqual(
+                history["statuses"][-1]["target_angles_degree"]["right_roll"], 3.0
+            )
+
     def test_snapshot_pairs_agent_ear_command_with_servo_feedback(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(

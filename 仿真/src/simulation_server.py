@@ -13,7 +13,7 @@ import subprocess
 import threading
 from collections import deque
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 import webbrowser
 
@@ -102,6 +102,49 @@ def ears_to_model(payload: str) -> tuple[dict, dict, float | None]:
     return physical, model, transition
 
 
+def parse_ear_target(payload: str) -> tuple[dict, dict, float | None, dict]:
+    tokens = payload.replace(",", " ").split()
+    if not tokens or tokens[0] != "stream":
+        physical, model, transition = ears_to_model(payload)
+        return physical, model, transition, {
+            "source_sequence": None,
+            "source_timestamp_ns": None,
+            "action": None,
+            "phase": None,
+            "frame": None,
+            "velocities_degree_s": {axis: 0.0 for axis in EAR_AXES},
+            "accelerations_degree_s2": {axis: 0.0 for axis in EAR_AXES},
+            "raw_angles_degree": dict(physical),
+        }
+    if len(tokens) not in {14, 18, 22}:
+        raise ValueError(
+            "stream target must contain q/v and optional four accelerations and raw positions"
+        )
+    source_sequence = int(tokens[1])
+    source_timestamp_ns = int(tokens[2])
+    action, phase, frame = tokens[3], tokens[4], int(tokens[5])
+    positions = [float(value) for value in tokens[6:10]]
+    velocities = [float(value) for value in tokens[10:14]]
+    accelerations = ([float(value) for value in tokens[14:18]]
+                     if len(tokens) >= 18 else [0.0] * 4)
+    raw_positions = ([float(value) for value in tokens[18:22]]
+                     if len(tokens) == 22 else list(positions))
+    if not all(math.isfinite(value) for value in
+               (*positions, *velocities, *accelerations, *raw_positions)):
+        raise ValueError("stream target contains a non-finite number")
+    physical, model, _ = ears_to_model(" ".join(map(str, positions)))
+    return physical, model, None, {
+        "source_sequence": source_sequence,
+        "source_timestamp_ns": source_timestamp_ns,
+        "action": action,
+        "phase": phase,
+        "frame": frame,
+        "velocities_degree_s": dict(zip(EAR_AXES, velocities)),
+        "accelerations_degree_s2": dict(zip(EAR_AXES, accelerations)),
+        "raw_angles_degree": dict(zip(EAR_AXES, raw_positions)),
+    }
+
+
 def parse_ear_status(payload: str) -> dict:
     """Parse the ear controller's key=value status without depending on log text."""
     values = {}
@@ -131,6 +174,21 @@ def parse_ear_status(payload: str) -> dict:
         "positions_degree": positions,
         "servo_targets_degree": servo_targets,
         "currents_raw": {axis: finite(f"{axis}_current") for axis in EAR_AXES},
+        "target_velocities_degree_s": {
+            axis: finite(f"{axis}_target_velocity") for axis in EAR_AXES
+        },
+        "target_accelerations_degree_s2": {
+            axis: finite(f"{axis}_target_acceleration") for axis in EAR_AXES
+        },
+        "steady_timestamp_ns": int(values["steady_timestamp_ns"])
+        if values.get("steady_timestamp_ns") else None,
+        "source_timestamp_ns": int(values["source_timestamp_ns"])
+        if values.get("source_timestamp_ns") else None,
+        "stream_sequence": int(values["stream_sequence"])
+        if values.get("stream_sequence") else None,
+        "action": values.get("action"),
+        "phase": values.get("phase"),
+        "frame": int(values["frame"]) if values.get("frame") else None,
     }
 
 
@@ -272,6 +330,10 @@ class SimulationState:
         self.ears_physical = {name: 0.0 for name in
                               ("left_roll", "left_pitch", "right_roll", "right_pitch")}
         self.ear_transition_seconds = None
+        self.ear_target_history = deque(maxlen=12000)
+        self.ear_status_history = deque(maxlen=12000)
+        self.ear_target_history_sequence = 0
+        self.ear_status_history_sequence = 0
         self.ear_feedback = {
             "received": False, "count": 0, "monotonic_at": None,
             "received_at": None, "payload": None, "error": None,
@@ -390,10 +452,25 @@ class SimulationState:
 
     def update_ears(self, payload: str) -> None:
         try:
-            physical, model, transition = ears_to_model(payload)
+            physical, model, transition, metadata = parse_ear_target(payload)
+            steady_timestamp_ns = time.monotonic_ns()
             with self.lock:
                 self.ears_physical = physical; self.joints.update(model)
                 self.ear_transition_seconds = transition; self._channel("ears", payload)
+                self.ear_target_history_sequence += 1
+                self.ear_target_history.append({
+                    "sequence": self.ear_target_history_sequence,
+                    "steady_timestamp_ns": steady_timestamp_ns,
+                    "source_timestamp_ns": metadata["source_timestamp_ns"],
+                    "source_sequence": metadata["source_sequence"],
+                    "angles_degree": dict(physical),
+                    "velocities_degree_s": metadata["velocities_degree_s"],
+                    "accelerations_degree_s2": metadata["accelerations_degree_s2"],
+                    "raw_angles_degree": metadata["raw_angles_degree"],
+                    "action": metadata["action"],
+                    "phase": metadata["phase"],
+                    "frame": metadata["frame"],
+                })
         except Exception as error:
             with self.lock:
                 self._channel("ears", payload, f"{type(error).__name__}: {error}")
@@ -401,6 +478,7 @@ class SimulationState:
     def update_ear_status(self, payload: str) -> None:
         try:
             status = parse_ear_status(payload)
+            received_ns = time.monotonic_ns()
             with self.lock:
                 self.ear_feedback.update(status)
                 self.ear_feedback.update({
@@ -411,6 +489,24 @@ class SimulationState:
                     "payload": payload,
                     "error": None,
                 })
+                self.ear_status_history_sequence += 1
+                self.ear_status_history.append({
+                    "sequence": self.ear_status_history_sequence,
+                    "steady_timestamp_ns": status.get("steady_timestamp_ns") or received_ns,
+                    "source_timestamp_ns": status.get("source_timestamp_ns"),
+                    "stream_sequence": status.get("stream_sequence"),
+                    "angles_degree": dict(status["positions_degree"]),
+                    "target_angles_degree": dict(status["servo_targets_degree"]),
+                    "target_velocities_degree_s": dict(
+                        status["target_velocities_degree_s"]
+                    ),
+                    "target_accelerations_degree_s2": dict(
+                        status["target_accelerations_degree_s2"]
+                    ),
+                    "action": status.get("action"),
+                    "phase": status.get("phase"),
+                    "frame": status.get("frame"),
+                })
         except Exception as error:
             with self.lock:
                 self.ear_feedback.update({
@@ -420,6 +516,34 @@ class SimulationState:
                     "payload": payload,
                     "error": f"{type(error).__name__}: {error}",
                 })
+
+    def ear_history(self, since_target: int = 0, since_status: int = 0) -> dict:
+        with self.lock:
+            targets = [
+                dict(item) for item in self.ear_target_history
+                if item["sequence"] > since_target
+            ]
+            statuses = [
+                dict(item) for item in self.ear_status_history
+                if item["sequence"] > since_status
+            ]
+            oldest_target = (
+                self.ear_target_history[0]["sequence"]
+                if self.ear_target_history else self.ear_target_history_sequence + 1
+            )
+            oldest_status = (
+                self.ear_status_history[0]["sequence"]
+                if self.ear_status_history else self.ear_status_history_sequence + 1
+            )
+            return {
+                "schema_version": 1,
+                "targets": targets,
+                "statuses": statuses,
+                "latest_target_sequence": self.ear_target_history_sequence,
+                "latest_status_sequence": self.ear_status_history_sequence,
+                "target_history_truncated": since_target > 0 and since_target < oldest_target - 1,
+                "status_history_truncated": since_status > 0 and since_status < oldest_status - 1,
+            }
 
     def update_display(self, payload: str) -> None:
         try:
@@ -887,7 +1011,7 @@ class SimulationHandler(SimpleHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/state", "/api/vision-stream"}:
+        if path not in {"/api/state", "/api/ear-history", "/api/vision-stream"}:
             super().log_message(format, *args)
 
     @property
@@ -978,9 +1102,21 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             previous = captured_at
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path == "/api/state":
             self._json(HTTPStatus.OK, self.context.state.snapshot()); return
+        if path == "/api/ear-history":
+            query = parse_qs(parsed.query)
+            try:
+                since_target = max(0, int(query.get("since_target_sequence", ["0"])[0]))
+                since_status = max(0, int(query.get("since_status_sequence", ["0"])[0]))
+            except ValueError:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_since_sequence"}); return
+            self._json(
+                HTTPStatus.OK,
+                self.context.state.ear_history(since_target, since_status),
+            ); return
         if path == "/healthz":
             state = self.context.state.snapshot()
             fresh = state["channels"]["body"]["fresh"] and state["channels"]["ears"]["fresh"]

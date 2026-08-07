@@ -166,13 +166,28 @@ recent_touch_seconds = 5.0
 # mechanical clearance, zero positions, CAN, serial devices and emergency stop.
 enabled = false
 update_fps = 100.0
-ear_publish_fps = 100.0
+# The hardware ear loop is 50 Hz. Publish one state-continuous target per
+# control tick instead of making the controller re-plan twice per tick.
+ear_publish_fps = 50.0
 # Lottie is BVH-frame locked (about 24 FPS); 30 Hz avoids dropping integer frames.
 display_publish_fps = 30.0
 gaze_publish_fps = 30.0
-ear_filter_seconds = 0.10
-ear_transition_seconds = 0.15
+# Keep a short first-order guard after the continuous trajectory layer. It is
+# applied to q/v/a together, so the controller receives matching feed-forward.
+ear_filter_seconds = 0.04
+# Legacy/discrete pose commands use this once. Streaming points do not restart it.
+ear_transition_seconds = 0.05
 motion_blend_seconds = 0.35
+ear_trajectory_enabled = true
+ear_trajectory_safety_margin_degrees = 2.0
+ear_bridge_min_seconds = 0.12
+ear_bridge_max_seconds = 0.80
+ear_exit_phase_search_seconds = 0.15
+ear_max_velocity_deg_s = 120.0
+ear_max_acceleration_deg_s2 = 600.0
+ear_max_jerk_deg_s3 = 4000.0
+sleep_loop_seam_seconds = 0.40
+loop_position_seam_seconds = 0.40
 # Uniformly enlarge authored head motion. Ear axes override this below.
 motion_amplitude_scale = 1.2
 # Each activation of a confirmed environment/source-observation action gets
@@ -211,14 +226,14 @@ yaw = 1.60
 # Absolute ear-motion scales, split by physical axis direction. Values retain
 # 5-10% headroom from the configured safe range across the complete BVH library.
 [output.ear_motion_amplitude_scale]
-left_roll_negative = 0.78
+left_roll_negative = 1.00
 left_roll_positive = 1.20
-left_pitch_negative = 1.20
-left_pitch_positive = 1.00
+left_pitch_negative = 1.40
+left_pitch_positive = 1.40
 right_roll_negative = 1.20
-right_roll_positive = 0.52
-right_pitch_negative = 1.20
-right_pitch_positive = 1.05
+right_roll_positive = 1.00
+right_pitch_negative = 1.40
+right_pitch_positive = 1.40
 
 [api]
 enabled = true
