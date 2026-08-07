@@ -23,13 +23,12 @@
         两者都独立于VAD说话状态机运行(巨响/音乐不属于"说话"范畴)。
     C.5 语义意图分类(semantic_intent)
         用bge-small-zh-v1.5做embedding相似度匹配(最近邻检索)，
-        输出12类枚举之一：unknown/greeting/praise/question/command/
-        command_stop/goodbye/comfort_seeking/emotional_disclosure/
+        输出11类枚举之一：unknown/greeting/praise/question/command/
+        goodbye/comfort_seeking/emotional_disclosure/
         touch_affection/teasing/environmental_play。
-        方案的核心优点：输出空间结构上就是这12个类别，不需要额外写校验/兜底逻辑，
-        跟command_stop这种直接接safety_state的安全关键类别搭配起来风险更低。
-        这5大类的分组信息(安全直达/行为指令/情绪修饰/环境线索/无信息)只是给
-        decision_engine接入时参考，本文件只负责产出12类标签本身，不做分组路由。
+        方案的核心优点：输出空间结构上就是这11个类别，不需要额外写校验/兜底逻辑。
+        这4大类的分组信息(行为指令/情绪修饰/环境线索/无信息)只是给
+        decision_engine接入时参考，本文件只负责产出11类标签本身，不做分组路由。
 
 ========== 已知问题清单(阶段性收尾，暂不继续深挖，后续按需回来处理) ==========
 
@@ -54,9 +53,7 @@
 
     5. C.5语义意图分类的ANCHOR_EXAMPLES(每类的锚点例句)和MIN_SIMILARITY_THRESHOLD
        都是占位版本，例句是按类别语义直觉写的，没有用真实用户语料校准过。
-       另外"question"这一类在之前讨论5大分组时被漏掉了，没有归到"安全直达/
-       行为指令/情绪修饰/环境线索/无信息"这5组里的任何一组——这不影响这次先把
-       12类分类器本身做出来，但接入decision_engine前需要单独确认question该归哪组。
+       "question"目前按情绪修饰类接入，由decision_engine当作用户尝试互动处理。
 
 运行方式：
     pip install sounddevice numpy silero-vad torch funasr librosa
@@ -596,13 +593,9 @@ def transcribe_audio(asr_model, audio_segment):
 
 # ---------- C.5 语义意图分类配置区(embedding相似度匹配) ----------
 #
-# 12类枚举，归成5大类，分组依据是"decision_engine应该怎么处理这类intent"，
+# 11类枚举，归成4大类，分组依据是"decision_engine应该怎么处理这类intent"，
 # 不是纯语义分类——这样接入decision_engine时，同一组内的intent处理方式是一致的。
 #
-#   安全直达类：command_stop
-#       用户明确要求停止/中断。跳过EUI，直接接safety_state，借用安全打断机制，
-#       不能走慢速追赶。这是12类里唯一一个"分类错了会有安全后果"的类别，
-#       实测阶段要重点验证这一类的召回率(宁可误报也不能漏报)。
 #   行为指令类：command
 #       用户提出具体行为要求("过来""开灯")，不是情绪表达。可能需要影响M判断本身
 #       (比如触发特定的M2子状态)，不是简单查EUI映射表，这块留给decision_engine接入时细化。
@@ -638,9 +631,6 @@ ANCHOR_EXAMPLES = {
     ],
     "command": [
         "过来", "去客厅", "跟我走", "把灯打开", "转个圈",
-    ],
-    "command_stop": [
-        "停下", "别动了", "住手", "停", "不要再动了",
     ],
     "goodbye": [
         "再见", "我走了", "晚安", "拜拜", "先这样吧",
@@ -687,8 +677,7 @@ class IntentClassifier:
     (最近邻检索，1-NN)。
 
     这个方案的关键优点：输出空间结构上就是ANCHOR_EXAMPLES里定义的这些类别，
-    不可能输出集合外的词——对command_stop这种直接接safety_state的类别，
-    这个"结构上就安全"的保证，比生成式(小LLM)方案更重要，不需要额外写输出校验。
+    不可能输出集合外的词，不需要额外写输出校验。
 
     unknown不是一个真正的锚点类别，是最高相似度低于MIN_SIMILARITY_THRESHOLD时
     的兜底结果，低置信度诚实输出unknown，不勉强凑一个可能不对的类别。
@@ -700,7 +689,7 @@ class IntentClassifier:
                .encode(texts, normalize_embeddings=True)接口的对象，
                自测时可以传入假模型，不需要真实bge权重)
         anchor_examples: 不传则用模块级的ANCHOR_EXAMPLES；自测时可以传入
-               一个更小的假样本表，跟真实的12类配置解耦，方便单元测试
+               一个更小的假样本表，跟真实的11类配置解耦，方便单元测试
         """
         self.model = model
         self._min_similarity_threshold = min_similarity_threshold
@@ -720,7 +709,7 @@ class IntentClassifier:
     def classify(self, text):
         """
         返回 (intent_label, confidence)：
-            intent_label: 12类枚举之一(ANCHOR_EXAMPLES里的类别 + "unknown"兜底)
+            intent_label: 11类枚举之一(ANCHOR_EXAMPLES里的类别 + "unknown"兜底)
             confidence: 最相似锚点例句的余弦相似度(0~1)，方便调试/后续校准阈值
 
         空文本直接返回("unknown", 0.0)，不浪费一次模型推理。
@@ -762,15 +751,15 @@ def _self_test():
             return [self._table.get(t, self._fallback_vector) for t in texts]
 
     vec_greeting = [1.0, 0.0]
-    vec_command_stop = [0.0, 1.0]
+    vec_command = [0.0, 1.0]
     vec_unrelated = [-1.0, 0.0]  # 跟两个锚点的余弦相似度都<=0，必定落入unknown兜底
 
     fake_anchor_examples = {
         "greeting": ["你好呀"],
-        "command_stop": ["停下"],
+        "command": ["过来"],
     }
     fake_model = _FakeEncoder(
-        vector_table={"你好呀": vec_greeting, "停下": vec_command_stop,
+        vector_table={"你好呀": vec_greeting, "过来": vec_command,
                       "完全不相关的输入": vec_unrelated},
         fallback_vector=vec_unrelated,
     )
@@ -780,8 +769,8 @@ def _self_test():
     label, sim = classifier.classify("你好呀")
     assert label == "greeting" and sim > 0.99, f"自测失败(精确匹配greeting): {label}, {sim}"
 
-    label, sim = classifier.classify("停下")
-    assert label == "command_stop" and sim > 0.99, f"自测失败(精确匹配command_stop): {label}, {sim}"
+    label, sim = classifier.classify("过来")
+    assert label == "command" and sim > 0.99, f"自测失败(精确匹配command): {label}, {sim}"
 
     label, sim = classifier.classify("完全不相关的输入")
     assert label == "unknown", f"自测失败(应落入低置信度兜底): {label}, {sim}"

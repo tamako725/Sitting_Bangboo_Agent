@@ -136,6 +136,7 @@ def test_dedicated_http_receiver_authenticates_and_feeds_c_line(tmp_path, monkey
         assert received["state"]["asr_text"] == "邦布，过来"
         assert received["state"]["asr_status"] == "ready"
         assert received["event_counters"]["loud_noise"] == 3
+        assert "command_stop_just_detected" not in received["event_counters"]
         assert received["meta"]["source"] == "orin"
         assert received["meta"]["transport"] == "ethernet_http"
         assert received["meta"]["remote_monotonic_at"] == 456.789

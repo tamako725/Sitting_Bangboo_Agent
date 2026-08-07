@@ -16,8 +16,12 @@ from bangboo_agent.decision_engine import (
     EUI_RISE_HALF_LIFE_SECONDS,
     I_AMBIENT_FALL_HALF_LIFE_SECONDS,
     I_AMBIENT_RISE_HALF_LIFE_SECONDS,
+    PRIMARY_USER_INTERACTION_FADE_END_SECONDS,
+    PRIMARY_USER_INTERACTION_HOLD_SECONDS,
+    RuleBasedDecisionEngine,
     STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES,
     STIMULUS_RECOVERY_HALF_LIFE_SECONDS,
+    THUMBS_DOWN_FEEDBACK_ACTION_CODE,
     U_AMBIENT_FALL_HALF_LIFE_SECONDS,
     U_AMBIENT_RISE_HALF_LIFE_SECONDS,
     EUIEngine,
@@ -167,13 +171,15 @@ def test_all_ambient_and_event_rise_half_lives_are_unified_at_1_6_seconds():
     assert EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS == EUI_RISE_HALF_LIFE_SECONDS
 
 
-def test_all_ambient_and_event_fall_half_lives_are_unified_at_18_seconds():
+def test_default_fall_half_life_is_18_seconds_with_a_thumbs_down_12_second_override():
     assert EUI_FALL_HALF_LIFE_SECONDS == 18.0
     assert E_AMBIENT_FALL_HALF_LIFE_SECONDS == EUI_FALL_HALF_LIFE_SECONDS
     assert U_AMBIENT_FALL_HALF_LIFE_SECONDS == EUI_FALL_HALF_LIFE_SECONDS
     assert I_AMBIENT_FALL_HALF_LIFE_SECONDS == EUI_FALL_HALF_LIFE_SECONDS
     assert STIMULUS_RECOVERY_HALF_LIFE_SECONDS == EUI_FALL_HALF_LIFE_SECONDS
-    assert STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES == {}
+    assert STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES == {
+        "gesture:thumbs_down": 12.0,
+    }
 
 
 def test_ambient_signals_cover_half_the_target_gap_after_1_6_seconds():
@@ -197,6 +203,65 @@ def test_primary_user_interest_target_is_ten():
     halfway = engine.update(vision, {}, {}, now=1.6, touch_state={})
 
     assert halfway["I"] == pytest.approx(45.0, abs=0.1)
+
+
+def test_primary_user_interest_holds_then_fades_without_interaction():
+    engine = EUIEngine()
+    vision = {"primary_user_detected": True}
+
+    engine.update(vision, {}, {}, now=0.0, touch_state={})
+    engine.update(vision, {}, {}, now=15.0, touch_state={})
+    assert engine._primary_user_interest_bonus(15.0) == 10.0
+
+    engine.update(vision, {}, {}, now=30.0, touch_state={})
+    assert engine._primary_user_interest_bonus(30.0) == pytest.approx(5.0)
+    contributions = engine._ambient_contributions(vision, {}, {}, now=30.0)
+    assert ("primary_user_detected", 0.0, 0.0, 5.0) in contributions
+
+    engine.update(vision, {}, {}, now=45.0, touch_state={})
+    assert engine._primary_user_interest_bonus(45.0) == 0.0
+    contributions = engine._ambient_contributions(vision, {}, {}, now=45.0)
+    assert not any(label == "primary_user_detected" for label, *_ in contributions)
+
+
+def test_real_interaction_refreshes_primary_user_interest_timeout():
+    engine = EUIEngine()
+    vision = {"primary_user_detected": True}
+
+    engine.update(vision, {}, {}, now=0.0, touch_state={})
+    engine.update(
+        vision,
+        {},
+        {},
+        now=30.0,
+        touch_state={"touch_detected": True},
+    )
+    assert engine._last_primary_user_interaction_at == 30.0
+    assert engine._primary_user_interest_bonus(45.0) == 10.0
+    assert engine._primary_user_interest_bonus(60.0) == pytest.approx(5.0)
+    assert engine._primary_user_interest_bonus(75.0) == 0.0
+
+
+def test_inactive_primary_user_eventually_allows_interest_bit_to_clear():
+    engine = EUIEngine()
+    approaching = {
+        "primary_user_detected": True,
+        "distance_trend": "approaching",
+    }
+
+    engine.update(approaching, {}, {}, now=0.0, touch_state={})
+    raised = engine.update(approaching, {}, {}, now=3.2, touch_state={})
+    assert raised["I_bit"] == 1
+
+    inactive = {"primary_user_detected": True, "distance_trend": "stable"}
+    cleared = engine.update(inactive, {}, {}, now=100.0, touch_state={})
+    assert cleared["I"] < 45.0
+    assert cleared["I_bit"] == 0
+
+
+def test_primary_user_interaction_timeout_constants_match_product_policy():
+    assert PRIMARY_USER_INTERACTION_HOLD_SECONDS == 15.0
+    assert PRIMARY_USER_INTERACTION_FADE_END_SECONDS == 45.0
 
 
 def test_touch_interest_starts_at_six_and_saturates_at_eight():
@@ -260,6 +325,95 @@ def test_legacy_wave_gesture_reaches_updated_hand_gesture_path():
     assert held["channel"] == "M2"
     assert held["action_code"].startswith("M2")
     assert held["m_reason"] == "hand_gesture=open_palm"
+
+
+def _thumbs_down_vision():
+    return {
+        "primary_user_detected": True,
+        "face_emotion": "neutral",
+        "eye_contact": True,
+        "gesture": "none",
+        "hand_gesture": "thumbs_down",
+        "distance_trend": "stable",
+        "distance_level": "mid",
+    }
+
+
+def test_thumbs_down_forces_an_immediate_fixed_negative_feedback_response():
+    engine = RuleBasedDecisionEngine()
+    eui = engine.eui_engine
+    eui._ambient_signal_states["preexisting_high"] = {
+        "E": 24.0, "U": 0.0, "I": 20.0,
+    }
+    eui.E_ambient, eui.U_ambient, eui.I_ambient = 60.0, 15.0, 60.0
+    eui.E_bit, eui.U_bit, eui.I_bit = 1, 0, 1
+    engine.action_selector.current_action_code = "M2U0I1E1"
+    engine.action_selector.action_started_at = 0.0
+
+    result = engine.update(_thumbs_down_vision(), {}, events={}, now=10.0)
+
+    assert (result["E"], result["U"], result["I"]) == (42.0, 47.0, 40.0)
+    assert (result["E_bit"], result["U_bit"], result["I_bit"]) == (0, 1, 0)
+    assert result["M"] == "M2"
+    assert result["action_code"] == THUMBS_DOWN_FEEDBACK_ACTION_CODE
+    assert result["m_reason"] == \
+        "hand_gesture=thumbs_down(direct_negative_feedback)"
+    assert "gesture:thumbs_down" in result["fired_stimuli"]
+    stimulus = eui._impulse_categories["gesture:thumbs_down"]
+    assert stimulus["E"] == stimulus["_target_E"] == pytest.approx(-18.0)
+    assert stimulus["U"] == stimulus["_target_U"] == pytest.approx(32.0)
+    assert stimulus["I"] == stimulus["_target_I"] == pytest.approx(-20.0)
+    assert engine.action_selector.action_started_at == 10.0
+
+
+def test_thumbs_down_response_uses_an_exact_twelve_second_recovery_half_life():
+    eui = EUIEngine()
+    vision = _thumbs_down_vision()
+
+    eui.update(
+        vision, {}, {}, now=0.0, touch_state={}, friendliness_score=1.0,
+    )
+    initial = eui._impulse_categories["gesture:thumbs_down"]
+    assert (initial["E"], initial["U"], initial["I"]) == (-18.0, 32.0, -20.0)
+
+    eui.update(
+        {**vision, "hand_gesture": "none"},
+        {},
+        {},
+        now=12.0,
+        touch_state={},
+        friendliness_score=1.0,
+    )
+    recovered = eui._impulse_categories["gesture:thumbs_down"]
+    assert recovered["E"] == recovered["_target_E"] == pytest.approx(-9.0)
+    assert recovered["U"] == recovered["_target_U"] == pytest.approx(16.0)
+    assert recovered["I"] == recovered["_target_I"] == pytest.approx(-10.0)
+
+
+@pytest.mark.parametrize(
+    ("touch_state", "safety_state", "events", "expected_action"),
+    [
+        ({"touch_detected": True, "touch_type": "tap"}, {}, {}, "M3U1I0E0"),
+        ({}, {"is_triggered": True}, {}, "SAFETY_OVERRIDE"),
+        ({}, {}, {"command_stop_just_detected": True}, THUMBS_DOWN_FEEDBACK_ACTION_CODE),
+    ],
+)
+def test_thumbs_down_keeps_m3_and_safety_precedence_while_retired_voice_stop_is_ignored(
+    touch_state, safety_state, events, expected_action,
+):
+    engine = RuleBasedDecisionEngine()
+
+    result = engine.update(
+        _thumbs_down_vision(),
+        {},
+        touch_state=touch_state,
+        safety_state=safety_state,
+        events=events,
+        now=10.0,
+    )
+
+    assert result["action_code"] == expected_action
+    assert "gesture:thumbs_down" in result["fired_stimuli"]
 
 
 def test_recognized_fresh_friendliness_is_used_without_leaking_private_fields():

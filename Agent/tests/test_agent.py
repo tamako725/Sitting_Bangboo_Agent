@@ -120,7 +120,9 @@ def test_agent_loads_the_web_reviewers_audio_timing_as_its_single_source():
     }
     assert rules["M4U0I1E0"]["start_frame"] == 287
     assert rules["M2U1I1E0"]["enabled"] is False
-    assert rules["M2U1I0E0"]["enabled"] is False
+    assert rules["M2U1I0E0"] == {
+        "enabled": True, "start_frame": 0, "timing_specified": True,
+    }
     assert rules["M1U1I1E1"] == {
         "enabled": False, "start_frame": 0, "timing_specified": False,
     }
@@ -171,12 +173,33 @@ def test_agent_audio_trigger_keeps_undocumented_audio_immediate_and_disabled_rul
     command, state = trigger.update(silent, Path("must-not-play.mp3"))
     assert command == "stop"
     assert state["status"] == "silent"
-    assert state["document_enabled"] is False
 
     command, state = trigger.update(
         {**sample, "code": "COMMAND_STOP"}, None)
     assert command == "stop"
     assert state["status"] == "silent"
+
+
+def test_angry_m2_audio_starts_with_the_thumbs_down_action():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M2U1I0E0"]
+    assert [path.name for path in assets.music] == ["11.mp3"]
+    assert action_code_to_audio_id(assets.code) == 11
+
+    trigger = ActionAudioTrigger(load_audio_timing(library.root))
+    sample = {
+        "code": assets.code,
+        "variant": None,
+        "frame": 0,
+        "motion_path": str(assets.motions[0]),
+    }
+    command, state = trigger.update(sample, assets.music[0], now=100.0)
+
+    assert command == f"play {assets.music[0]}"
+    assert state["status"] == "triggered"
+    assert state["start_frame"] == 0
+    assert state["triggered"] is True
+    assert state["document_enabled"] is True
 
 
 def test_agent_audio_trigger_cools_down_each_audio_for_five_seconds_without_delayed_replay():
@@ -964,7 +987,7 @@ def test_check_json_reports_independent_native_lottie_clock(capsys):
     assert checks["action_count"] == 32
     assert checks["bvh_count"] == 62
     assert checks["emote_count"] == 32
-    assert checks["music_count"] == 27
+    assert checks["music_count"] == 28
     assert checks["lottie_catalog"]["action_count"] == 22
     assert checks["lottie_catalog"]["source_count"] == 7
     assert checks["lottie_timing"]["M3U1I1E0"]["frame_count"] == 193
@@ -1397,7 +1420,7 @@ def test_asr_metadata_and_utterance_segmentation():
     raw = "<|zh|><|HAPPY|><|Speech|><|woitn|>你好邦布"
     assert extract_emotion(raw) == "happy"
     assert detect_keyword("你好，邦布") == "bangboo"
-    assert classify_intent("请停止", "stop") == ("command_stop", 0.99)
+    assert classify_intent("请停止", "stop") == ("none", 0.0)
 
     segmenter = UtteranceSegmenter(16000, 20, 40, 0.04, 1.0)
     silence = np.zeros(320, dtype="<i2").tobytes()

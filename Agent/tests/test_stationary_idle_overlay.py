@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
+import time
 
 import numpy as np
 
@@ -10,10 +12,12 @@ from bangboo_agent.motion import (
     _seamless_loop_targets,
     _stationary_profile,
 )
+from bangboo_agent.output_service import _ActionLibraryPreheater
 
 
 class FakeLibrary:
     def __init__(self):
+        self._catalog = None
         self.idle_path = Path("idle-loop.bvh")
         self.action_path = Path("action.bvh")
         self.m1_loop_path = Path("m1-loop.bvh")
@@ -49,6 +53,9 @@ class FakeLibrary:
     def variant_motion(self, code: str, variant: str | None):
         return None, None
 
+    def catalog_source_ids(self, code: str | None = None):
+        return ()
+
 
 def _player(library: FakeLibrary) -> MotionPlayer:
     return MotionPlayer(
@@ -58,6 +65,57 @@ def _player(library: FakeLibrary) -> MotionPlayer:
         stationary_min_seconds=0.5, stationary_blend_seconds=0.2,
         idle_loop_seam_seconds=0.2,
     )
+
+
+def test_player_initialization_only_loads_the_idle_loop_profile_source():
+    library = FakeLibrary()
+    calls = []
+    original_motion = library.motion
+
+    def recorded_motion(path: Path) -> dict:
+        calls.append(path)
+        return original_motion(path)
+
+    library.motion = recorded_motion
+    player = _player(library)
+
+    assert calls == [library.idle_path]
+    player.idle_overlay.preload_action("M1U0I0E0")
+    assert calls == [library.idle_path, library.action_path]
+
+
+def test_background_preheater_prioritizes_requests_and_completes_all_actions():
+    library = FakeLibrary()
+    player = _player(library)
+    calls = []
+    statistics = []
+    original_motion = library.motion
+
+    def recorded_motion(path: Path) -> dict:
+        calls.append(path)
+        return original_motion(path)
+
+    library.motion = recorded_motion
+    preheater = _ActionLibraryPreheater(
+        library,
+        player,
+        threading.Event(),
+        on_complete=statistics.append,
+        initial_delay_seconds=0.0,
+    )
+    preheater.prioritize("M2U0I0E0")
+    preheater.start()
+    deadline = time.monotonic() + 1.0
+    while preheater.snapshot()["status"] != "complete" and time.monotonic() < deadline:
+        time.sleep(0.001)
+    snapshot = preheater.snapshot()
+    preheater.close()
+
+    assert calls[0] == library.moving_path
+    assert snapshot["status"] == "complete"
+    assert snapshot["ready_actions"] == snapshot["total_actions"]
+    assert snapshot["errors"] == {}
+    assert statistics
 
 
 def test_stationary_profile_requires_half_second_and_caps_weight_at_half():

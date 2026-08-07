@@ -10,7 +10,6 @@ from .legacy_decision import action_code_to_audio_id
 _EVENT_KEYS = (
     "loud_noise",
     "keyword_just_detected",
-    "command_stop_just_detected",
     "environmental_play_just_detected",
 )
 _TOUCH_AREAS = {

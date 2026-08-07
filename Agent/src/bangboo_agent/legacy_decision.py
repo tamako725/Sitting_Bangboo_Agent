@@ -233,6 +233,7 @@ ACTION_AUDIO_ID_MAP = {
     "M2U0I0E1": 12,
     "M2U0I1E0": 1,
     "M2U0I1E1": 2,
+    "M2U1I0E0": 11,
     "M2U1I0E1": 15,
     "M2U1I1E1": 9,
     "M3U0I0E0": 10,

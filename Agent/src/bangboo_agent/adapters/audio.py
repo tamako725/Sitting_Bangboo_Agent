@@ -24,7 +24,7 @@ def neutral_state(status: str = "disabled", error: str | None = None, counters: 
         },
         "event_counters": counters or {
             "loud_noise": 0, "keyword_just_detected": 0,
-            "command_stop_just_detected": 0, "environmental_play_just_detected": 0,
+            "environmental_play_just_detected": 0,
         },
         "meta": {"line": "C", "status": status, "error": error,
                  "captured_at": time.time(), "monotonic_at": time.monotonic()},
@@ -44,7 +44,7 @@ class AdaptiveAudioFeatures:
         self.clipping_ratio_limit = clipping_ratio_limit
         self.counters = {
             "loud_noise": 0, "keyword_just_detected": 0,
-            "command_stop_just_detected": 0, "environmental_play_just_detected": 0,
+            "environmental_play_just_detected": 0,
         }
 
     def update(self, pcm: bytes) -> dict:
@@ -173,7 +173,6 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
     counters = {
         "loud_noise": 0,
         "keyword_just_detected": 0,
-        "command_stop_just_detected": 0,
         "environmental_play_just_detected": 0,
     }
     continuous = {
@@ -281,8 +280,6 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                                 })
                                 if result["keyword"] != "none":
                                     counters["keyword_just_detected"] += 1
-                                if result["intent"] == "command_stop":
-                                    counters["command_stop_just_detected"] += 1
                                 if result["intent"] == "environmental_play":
                                     counters["environmental_play_just_detected"] += 1
 

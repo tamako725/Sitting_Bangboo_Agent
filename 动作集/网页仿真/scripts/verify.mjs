@@ -74,8 +74,8 @@ assert.deepEqual(library.summary, {
   actionCount: 32,
   clipCount: 62,
   emoteActionCount: 32,
-  audioActionCount: 27,
-  timedAudioActionCount: 22,
+  audioActionCount: 28,
+  timedAudioActionCount: 23,
   documentedAudioRuleCount: 26,
   lottieProfileActionCount: 22,
 }, '动作库存基线不一致');

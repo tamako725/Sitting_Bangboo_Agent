@@ -3,7 +3,7 @@
 
 输入：线路B的VisionState + 线路C的AudioState（含C.5语义意图semantic_intent）
      + 线路D的TouchState/PhysicalState/SafetyState
-输出：M行为通道(M1-M4，另有SAFETY_OVERRIDE/COMMAND_STOP两个不参与EUI的特殊通道)
+输出：M行为通道(M1-M4，另有SAFETY_OVERRIDE这个不参与EUI的特殊通道)
      + E/U/I连续值与离散位 + 最终动作编码(如"M2U0I1E1") + 动作中文名
 
 六阶段设计：
@@ -55,12 +55,7 @@
     旧版实现完整备份在 decision_engine_legacy.py。
 =====================================================================
 
-C.5语义意图(12类)接入方式(按"这个分组在decision_engine里该怎么处理"分成5组)：
-    安全直达(command_stop) -> 新增COMMAND_STOP通道，优先级仅次于物理安全事件，
-        跳过EUI直接打断，见events["command_stop_just_detected"]和PRIORITY常量。
-        没有直接复用safety_state：两者物理来源不同(一个是硬件安全信号，一个是
-        用户语音)，分开更方便各自独立调试/加日志，但打断行为(立即抢占+短暂锁定)
-        是同一套机制。
+C.5语义意图(11类)接入方式(按"这个分组在decision_engine里该怎么处理"分组)：
     行为指令(command) -> 不解析具体内容，只当成M2的强信号，复用keyword/gesture
         那套"强信号跳过eye_contact要求"机制，见MResolver._is_M2()。
     情绪修饰(greeting/praise/question/comfort_seeking/emotional_disclosure/
@@ -80,7 +75,8 @@ C.5语义意图(12类)接入方式(按"这个分组在decision_engine里该怎�
     - 安全反射层(safety_state)是占位参数，等线路D接入后补上真实触发逻辑
     - 事件层里各刺激类型的ceiling数值都是按类别语义直觉写的占位版本，没有用真实
       交互数据校准过；氛围层的目标值贡献、半衰期参数同样是占位版本。
-    - M2的强/弱信号需要连续满足M2_CONFIRM_SECONDS(0.5秒)才真正触发，避免手势/关键词
+    - 除thumbs_down直达负反馈动作外，M2的强/弱信号需要连续满足
+      M2_CONFIRM_SECONDS(0.5秒)才真正触发，避免手势/关键词
       刚检测到那一帧就立刻抢断当前动作(M2优先级高于M1/M4，会被ActionSelector立即
       放行，不经过正常的切换确认延迟，所以这道确认延迟只能在MResolver这一层自己加)
     - M3内部的手指触摸、抱起/晃动和持续遮挡三个来源不分优先级、不分强弱。
@@ -115,12 +111,19 @@ I_AMBIENT_FALL_HALF_LIFE_SECONDS = EUI_FALL_HALF_LIFE_SECONDS
 
 # 氛围层各信号对target的贡献幅度(占位值，未实测校准)：
 # eye_contact本身仍然不贡献EUI(纯感知信号，只参与M判定)。
-AMBIENT_I_PRIMARY_USER = 10.0      # 检测到主要用户
+AMBIENT_I_PRIMARY_USER = 10.0      # 主用户刚出现/近期互动时的兴趣加成上限
 AMBIENT_I_APPROACHING = 15.0       # 用户正在靠近
 AMBIENT_U_TOO_CLOSE = 25.0         # 距离过近
 # 2026-07更新：持续被抱着不再影响U，只保留I的贡献；"持续被晃着"这个氛围贡献
 # 整体删除(剧烈晃动改到事件层的shaking_intense，见下方STIMULUS_CEILINGS)。
 AMBIENT_I_BEING_CARRIED_HOLD = 4.0     # 持续被抱着(不含刚抱起那一下的跳变，那个走事件层)
+
+# 主用户在场不等于一直在互动：用户刚出现或刚产生有效互动后，
+# I+10保持15秒；随后30秒内线性降到0；45秒后主用户在场本身不再提高I目标。
+# 只有边沿或正在发生的真实互动会刷新计时；每帧持续为True的
+# primary_user_detected不会刷新，否则超时永远无法生效。
+PRIMARY_USER_INTERACTION_HOLD_SECONDS = 15.0
+PRIMARY_USER_INTERACTION_FADE_END_SECONDS = 45.0
 
 # 2026-07新增：主用户在场但一直不看机器人(眼神接触持续为False)超过
 # NO_EYE_CONTACT_MIN_SECONDS，判定为"被冷落/无视"，U缓慢升高，目标叠加
@@ -155,8 +158,10 @@ EVENT_STIMULUS_STEP_RATIO = 0.6   # 每次触发朝ceiling"迈出"的比例：0.
                                    # 再推剩余40%的60%；可见EUI再按1.6秒半衰期追向该目标。
 EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS = EUI_RISE_HALF_LIFE_SECONDS
 STIMULUS_RECOVERY_HALF_LIFE_SECONDS = EUI_FALL_HALF_LIFE_SECONDS
-# 所有事件使用统一的18秒基础恢复半衰期，不再按类型单独覆盖。
-STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES = {}
+# 默认事件使用18秒恢复半衰期；倒拇指的负反馈需要更快平复。
+STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES = {
+    "gesture:thumbs_down": 12.0,
+}
 
 # 幅度分级，方便统一口径地给每个刺激类型定ceiling，而不是各写各的随意数字：
 CEILING_STRONG = 30.0
@@ -172,17 +177,17 @@ STIMULUS_CEILINGS = {
     # 静态手型(线路B.9, vision_state["hand_gesture"])，"刚出现"边沿触发一次。
     # fist/pointing_up含义模糊，暂不接入EUI，只作为识别结果输出。
     # 2026-07更新：thumbs_up/victory/love_you/open_palm这4个"友好"手势的E/U幅度
-    # 统一对齐(E+15/U-5)；thumbs_down单独加大到U+40/I-10，E维持原值不变。这5个手势
+    # 统一对齐(E+15/U-5)；thumbs_down使用E-18/U+40/I-20的专属上限。这5个手势
     # 现在也都能触发M2(见MResolver._is_M2())。再更新：thumbs_up/victory/love_you/
     # open_palm这4个不再影响I(原来各自16/16/28/22，现在都改成0)。
     "gesture:thumbs_up": (15.0, -5.0, 0.0),       # 点赞：友好
     "gesture:victory": (15.0, -5.0, 0.0),         # 比耶：友好
     "gesture:love_you": (15.0, -5.0, 0.0),        # 爱心手势：强烈友好
-    "gesture:thumbs_down": (-16.0, 40.0, -10.0),  # 倒竖大拇指：不友好
+    "gesture:thumbs_down": (-18.0, 40.0, -20.0),  # 倒竖大拇指：不友好
     "gesture:open_palm": (15.0, -5.0, 0.0),       # 张开手掌：承担原挥手/伸手互动信号角色
 
     # 语义意图(线路C.5)"情绪修饰类"8个intent，语义变化(含从别的intent切回来)边沿触发一次。
-    # command/command_stop不走这里(直接接M2强信号/COMMAND_STOP)，environmental_play/
+    # command不走这里(直接接M2强信号)，environmental_play/
     # unknown不产生贡献。
     "intent:greeting": (0.0, 0.0, 14.0),
     "intent:praise": (20.0, -10.0, 30.0),  # 2026-07更新：E/I幅度调大(原16/22)
@@ -243,6 +248,13 @@ STIMULUS_CEILINGS = {
 # 仍使用EVENT_STIMULUS_STEP_RATIO。触摸的I首次目标为+6，反复触摸后最多饱和到+8。
 STIMULUS_FIRST_TARGET_OVERRIDES = {
     "touch": (None, None, 6.0),
+}
+
+# 倒拇指不走通用1.6秒上升追赶：每次新的稳定手势边沿都立即把
+# 可见贡献和积分目标同时写入E-18、U+32（U+40饱和上限的80%）、I-20。
+# 这组精确数值不受好感度幅度/半衰期调制，只按上面专属的12秒半衰期恢复。
+STIMULUS_INSTANT_RESPONSE_OVERRIDES = {
+    "gesture:thumbs_down": (-18.0, 32.0, -20.0),
 }
 
 # ---------- B.13(可选)：好感度对事件层刺激响应的调制 ----------
@@ -327,6 +339,12 @@ EMOTIVE_EMOTIONS = {"happy", "surprise", "sad", "angry", "fear", "disgust"}
 # 含义模糊，不在此列，跟它们不接入EUI的处理一致。
 M2_STRONG_GESTURES = {"open_palm", "thumbs_up", "victory", "love_you", "thumbs_down"}
 
+# 倒拇指的语义比普通M2手势更明确：识别器已经经过0.6置信度门槛和0.5秒多数投票，
+# 稳定输出后直接选择固定的负反馈动作，不再等待通用M2确认或EUI位跨阈值。
+# EUIEngine仍照常触发gesture:thumbs_down刺激；这里只覆盖动作选择。
+THUMBS_DOWN_GESTURE = "thumbs_down"
+THUMBS_DOWN_FEEDBACK_ACTION_CODE = "M2U1I0E0"
+
 # 离散化(0/1)的双阈值迟滞，E/U/I分别独立，一共6个参数，沿用旧版数值(离散化机制
 # 本身这次没有改动，只是输入的连续值来自新的EUIEngine)。
 E_HYSTERESIS_UP = 55.0
@@ -351,7 +369,7 @@ SHAKING_RATIO_THRESHOLD = 0.6          # 窗口内"命中晃动"的拍数占比�
 
 # 动作切换保护参数
 ACTION_SWITCH_CONFIRM_SECONDS = 0.6   # 同/低优先级动作，duration播完之后，新状态还要再稳定这么久才确认切换
-M2_CONFIRM_SECONDS = 0.5   # M2的强/弱信号必须连续满足这么久，才真正判定进入M2
+M2_CONFIRM_SECONDS = 0.5   # 普通M2强/弱信号确认时间；thumbs_down稳定识别后单独直达
 M1_MAX_DURATION_SECONDS = 20.0   # M1连续主动注意窗口；M2/M3会把窗口刷新到当前时刻
 
 # 每个动作的执行时长(秒)。大部分仍是占位值3秒；已有明确动画时长的动作可在这里
@@ -394,8 +412,7 @@ ACTION_DURATIONS = {
 }
 SAFETY_OVERRIDE_DURATION = 0.5   # 安全反射层不是"动画"，给个很短的最短锁定时间，
                                   # 只为避免安全信号本身闪烁导致跳变，不应该卡在这里太久
-COMMAND_STOP_OVERRIDE_DURATION = 0.5   # 语音"停止"指令的最短锁定时间，跟SAFETY_OVERRIDE
-                                  # 初始值一样，但独立配置，方便后续分别调优
+COMMAND_STOP_OVERRIDE_DURATION = 0.5   # 保留给Output决策过期等非语音失效保护
 DEFAULT_ACTION_DURATION = 3.0    # 兜底默认值，理论上不会用到(32个动作都在表里)
 
 # 优先级(数字越小优先级越高)，高优先级可以立即打断低优先级正在播的动作
@@ -609,10 +626,7 @@ class SpeechAttentionGate:
       speech_emotion跳变，全部需要speech_counts为True才会真正触发；
       face_emotion(表情)是视觉信号，不受这条规则约束。
 
-    例外：COMMAND_STOP(用户语音明确喊停)是安全相关信号，不走这条规则——用户即使
-    没有看着机器人，喊停也应该立刻生效(比如机器人正要从桌上摔下去，用户当下没空
-    转头看它)，见MResolver.resolve()里COMMAND_STOP的判断顺序(在_is_M2()之前，
-    完全独立)。environmental_play(环境声音/音乐线索)也不算"用户对机器人说的话"，
+    例外：environmental_play(环境声音/音乐线索)不算"用户对机器人说的话"，
     同样不受这条规则约束(且按已有测试设计，允许在完全无人时也能触发M1)。
     """
 
@@ -710,6 +724,13 @@ class EUIEngine:
         self._prev_touch_detected = False  # 2026-07新增，见update()里touch_state的处理
         self._long_touch_soothing_applied = False
 
+        # 主用户的I加成改为“近期互动”驱动。用户刚出现时建立计时，
+        # 之后只有有效互动刷新；单纯持续检测到主用户不刷新。
+        self._last_primary_user_interaction_at = None
+        self._prev_primary_user_detected = False
+        self._prev_interest_eye_contact = False
+        self._prev_interest_distance_trend = None
+
         # 2026-07新增："主用户在场但一直不看机器人"计时起点，None表示当前没有在计时
         # (要么没有主用户，要么刚有过眼神接触)，见_update_no_eye_contact_timer()。
         self._no_eye_contact_since = None
@@ -743,6 +764,117 @@ class EUIEngine:
         elif self._no_eye_contact_since is None:
             self._no_eye_contact_since = now
 
+    def _update_primary_user_interaction_timer(
+        self,
+        vision_state,
+        audio_state,
+        events,
+        physical_state,
+        touch_state,
+        speech_counts,
+        now,
+    ):
+        """更新主用户最近一次有效互动时间。
+
+        主用户刚出现、眼神接触刚开始、开始靠近、有效语音、新的已接入手势/
+        语义/表情、正在触摸，以及刚被抱起/晃动都算互动。持续不变的人脸、
+        眼神、手势或靠近状态不重复刷新；持续语音和持续触摸则视为互动仍在进行。
+        """
+        primary_present = bool(vision_state.get("primary_user_detected", False))
+        eye_contact = bool(vision_state.get("eye_contact", False))
+        distance_trend = vision_state.get("distance_trend")
+
+        appeared = primary_present and not self._prev_primary_user_detected
+        eye_contact_started = (
+            primary_present and eye_contact and not self._prev_interest_eye_contact
+        )
+        approaching_started = (
+            primary_present
+            and distance_trend == "approaching"
+            and self._prev_interest_distance_trend != "approaching"
+        )
+
+        hand_gesture = vision_state.get("hand_gesture")
+        hand_gesture_started = (
+            primary_present
+            and hand_gesture != self._prev_hand_gesture
+            and f"gesture:{hand_gesture}" in STIMULUS_CEILINGS
+        )
+        semantic_intent = audio_state.get("semantic_intent")
+        semantic_started = (
+            primary_present
+            and speech_counts
+            and semantic_intent in EMOTIVE_INTENTS
+            and semantic_intent != self._prev_semantic_intent
+        )
+        speech_emotion = audio_state.get("speech_emotion")
+        speech_emotion_started = (
+            primary_present
+            and speech_counts
+            and speech_emotion in EMOTIVE_EMOTIONS
+            and speech_emotion != self._prev_speech_emotion
+        )
+        face_emotion = vision_state.get("face_emotion")
+        face_emotion_started = (
+            primary_present
+            and face_emotion in EMOTIVE_EMOTIONS
+            and face_emotion != self._prev_face_emotion
+        )
+        keyword_started = (
+            primary_present and speech_counts and events.get("keyword_just_detected")
+        )
+        speech_active = (
+            primary_present and speech_counts and audio_state.get("speech_detected", False)
+        )
+        touch_active = (
+            primary_present and bool(touch_state and touch_state.get("touch_detected"))
+        )
+        physical_label = physical_state.get("physical_state") if physical_state else None
+        physical_started = (
+            primary_present
+            and physical_label in ("being_carried", "shaking")
+            and physical_label != self._prev_physical_label
+        )
+
+        if not primary_present:
+            self._last_primary_user_interaction_at = None
+        elif any((
+            appeared,
+            eye_contact_started,
+            approaching_started,
+            hand_gesture_started,
+            semantic_started,
+            speech_emotion_started,
+            face_emotion_started,
+            keyword_started,
+            speech_active,
+            touch_active,
+            physical_started,
+        )):
+            self._last_primary_user_interaction_at = now
+
+        self._prev_primary_user_detected = primary_present
+        self._prev_interest_eye_contact = eye_contact
+        self._prev_interest_distance_trend = distance_trend
+
+    def _primary_user_interest_bonus(self, now):
+        """按最近互动时间返回主用户对I target的当前加成。"""
+        if self._last_primary_user_interaction_at is None:
+            return 0.0
+        idle_seconds = max(0.0, now - self._last_primary_user_interaction_at)
+        if idle_seconds <= PRIMARY_USER_INTERACTION_HOLD_SECONDS:
+            return AMBIENT_I_PRIMARY_USER
+        if idle_seconds >= PRIMARY_USER_INTERACTION_FADE_END_SECONDS:
+            return 0.0
+        fade_duration = (
+            PRIMARY_USER_INTERACTION_FADE_END_SECONDS
+            - PRIMARY_USER_INTERACTION_HOLD_SECONDS
+        )
+        remaining = (
+            PRIMARY_USER_INTERACTION_FADE_END_SECONDS - idle_seconds
+        ) / fade_duration
+        return AMBIENT_I_PRIMARY_USER * remaining
+
     def _ambient_contributions(self, vision_state, audio_state, physical_state, now):
         """
         持续/状态型信号(不含离散事件/边沿触发型，那些走_fire_stimulus())对ambient
@@ -758,10 +890,13 @@ class EUIEngine:
         contributions = []
 
         # --- I：社交互动兴趣 ---
-        # primary_user_detected贡献I(+10)；eye_contact仍然不贡献
-        # 任何EUI(纯感知信号)。
+        # 主用户刚出现/近期互动贡献最多I+10；0~15秒保持，
+        # 15~45秒线性降到0。eye_contact本身仍不直接贡献EUI，只有它的
+        # 刚开始边沿会刷新“最近互动”计时。
         if vision_state.get("primary_user_detected"):
-            contributions.append(("primary_user_detected", 0.0, 0.0, AMBIENT_I_PRIMARY_USER))
+            primary_interest = self._primary_user_interest_bonus(now)
+            if primary_interest > 0.0:
+                contributions.append(("primary_user_detected", 0.0, 0.0, primary_interest))
         if vision_state.get("distance_trend") == "approaching":
             contributions.append(("distance_trend=approaching", 0.0, 0.0, AMBIENT_I_APPROACHING))
 
@@ -837,7 +972,8 @@ class EUIEngine:
         触发一次key对应的刺激：已消耗额度目标t_c朝ceiling迈出
         EVENT_STIMULUS_STEP_RATIO比例的一步。t_c离ceiling的差距每次触发都缩小
         固定比例，永远不会越过ceiling；对外可见的s_c再用统一的1.6秒
-        上升半衰期追向t_c，避免瞬时跳变。
+        上升半衰期追向t_c，避免瞬时跳变。列入
+        STIMULUS_INSTANT_RESPONSE_OVERRIDES的刺激例外，会同帧直接写入目标和可见值。
         key不在STIMULUS_CEILINGS表里时直接忽略(容错，不报错)。
 
         friendliness_score：B.13(可选)——触发这个刺激的人当前的好感度分数
@@ -861,6 +997,13 @@ class EUIEngine:
             "E": 0.0, "U": 0.0, "I": 0.0,
             "_target_E": 0.0, "_target_U": 0.0, "_target_I": 0.0,
         })
+        instant_response = STIMULUS_INSTANT_RESPONSE_OVERRIDES.get(key)
+        if instant_response is not None:
+            for dim, value in zip(("E", "U", "I"), instant_response):
+                state[dim] = value
+                state[f"_target_{dim}"] = value
+            return
+
         first_targets = STIMULUS_FIRST_TARGET_OVERRIDES.get(key, (None, None, None))
         for dim, base_ceiling, first_target in zip(("E", "U", "I"), ceiling, first_targets):
             amp_rising, amp_falling, _, _ = _friendliness_scale_factors(friendliness_score, dim)
@@ -893,8 +1036,12 @@ class EUIEngine:
             base_half_life = STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES.get(key, STIMULUS_RECOVERY_HALF_LIFE_SECONDS)
             ceiling = STIMULUS_CEILINGS.get(key, (0.0, 0.0, 0.0))
             for dim, base_ceiling in zip(("E", "U", "I"), ceiling):
-                _, _, hl_rising, hl_falling = _friendliness_scale_factors(friendliness_score, dim)
-                hl_scale = hl_rising if base_ceiling >= 0 else hl_falling
+                if key in STIMULUS_INSTANT_RESPONSE_OVERRIDES:
+                    hl_scale = 1.0
+                else:
+                    _, _, hl_rising, hl_falling = _friendliness_scale_factors(
+                        friendliness_score, dim)
+                    hl_scale = hl_rising if base_ceiling >= 0 else hl_falling
                 effective_half_life = base_half_life * hl_scale
                 target_key = f"_target_{dim}"
                 state[dim], state[target_key] = _pursue_decaying_target(
@@ -941,8 +1088,8 @@ class EUIEngine:
         physical_state: 线路D.3的物理状态字典，不传则等同于没有D线数据，不产生任何EUI贡献
         events: dict，事件型信号，只在触发的那一帧为True，例如：
             {"loud_noise": bool, "keyword_just_detected": bool,
-             "command_stop_just_detected": bool, "environmental_play_just_detected": bool}
-            (后两个只在MResolver里用来判断M，不在EUIEngine这里产生任何数值贡献)
+             "environmental_play_just_detected": bool}
+            (environmental_play事件只在MResolver里用来判断M，不在EUIEngine这里产生数值贡献)
         now: 当前时间戳(秒)，不传则用time.time()。由调用方(RuleBasedDecisionEngine.update())
             统一传入，保证跟M层用的是同一个时间基准。
         speech_counts: 由调用方的SpeechAttentionGate算出，"用户没面对机器人时，
@@ -973,6 +1120,15 @@ class EUIEngine:
         self._fired_stimuli_this_frame = []  # 每帧重新统计，见__init__里的字段说明
 
         # ---- 氛围层：每个信号独立朝自己的目标追赶(见_update_ambient_signal_states()) ----
+        self._update_primary_user_interaction_timer(
+            vision_state,
+            audio_state,
+            events,
+            physical_state,
+            touch_state,
+            speech_counts,
+            now,
+        )
         self._update_no_eye_contact_timer(vision_state, now)
         ambient_contributions = self._ambient_contributions(vision_state, audio_state, physical_state, now)
         self._update_ambient_signal_states(ambient_contributions, dt)
@@ -1223,7 +1379,7 @@ class EUIEngine:
 class MResolver:
     """
     M行为通道判断。
-    优先级：SAFETY_OVERRIDE > COMMAND_STOP(语音停止) > M3(接触反馈) > M2(非接触反馈)
+    优先级：SAFETY_OVERRIDE > M3(接触反馈) > M2(非接触反馈)
            > M1(主动注意) > M4(休息，默认兜底)
     M3由touch_state(D.2手指触摸) 或 physical_state(D.3抱起/晃动) 或 vision_state
     (持续遮挡摄像头够久)任一触发。
@@ -1240,9 +1396,7 @@ class MResolver:
         """
         speech_counts: 由调用方的SpeechAttentionGate算出，"用户没面对机器人时，
             speech不算数"这条规则是否生效，传给_is_M2()决定keyword/semantic_intent
-            =="command"/speech_detected这几个"语音相关"信号算不算数。COMMAND_STOP
-            (下面紧接着的判断)是安全相关信号，刻意不受这个参数影响，即使用户没有
-            看着机器人，喊停也应该立刻生效。
+            =="command"/speech_detected这几个"语音相关"信号算不算数。
 
         2026-07新增：返回值从单纯的M字符串改成(m, reason)二元组，reason是一句
         人类可读的文本，说明具体是哪个信号触发了这个M判定，供调试/可视化展示用
@@ -1251,12 +1405,6 @@ class MResolver:
         """
         if safety_state and safety_state.get("is_triggered"):
             return "SAFETY_OVERRIDE", "safety_state.is_triggered"
-
-        # 用户语音明确要求停止，跳过EUI直接打断，优先级仅次于物理安全事件。
-        # 注意：这里不检查speech_counts——喊停是安全相关信号，不应该因为用户此刻
-        # 没有看着机器人就被忽略。
-        if events.get("command_stop_just_detected"):
-            return "COMMAND_STOP", "command_stop_just_detected"
 
         # 遮挡摄像头需要连续满足COVER_CAMERA_M3_MIN_SECONDS才算数，避免手滑一晃而过
         # 摄像头就立刻触发M3。
@@ -1284,7 +1432,8 @@ class MResolver:
                 m3_reason = "cover_camera(持续遮挡)"
             return "M3", m3_reason
 
-        # M2需要强/弱信号连续满足M2_CONFIRM_SECONDS才真正触发。
+        # 普通M2需要强/弱信号连续满足M2_CONFIRM_SECONDS才真正触发。
+        # thumbs_down的固定负反馈直达由整合层在保留这里的优先级结果后处理。
         is_m2_signal = self._is_M2(vision_state, audio_state, speech_counts)
         if is_m2_signal:
             if self.m2_candidate_since is None:
@@ -1828,8 +1977,6 @@ class RuleBasedDecisionEngine:
         if sleeping:
             if safety_state and safety_state.get("is_triggered"):
                 m, m_reason = "SAFETY_OVERRIDE", "safety_state.is_triggered"
-            elif decision_events.get("command_stop_just_detected"):
-                m, m_reason = "COMMAND_STOP", "command_stop_just_detected"
             elif touch_state and touch_state.get("touch_detected"):
                 m = "M3"
                 m_reason = f"touch_detected({touch_state.get('touch_type', '?')};sleep_wake)"
@@ -1842,10 +1989,24 @@ class RuleBasedDecisionEngine:
                 vision_state, audio_state, touch_state, safety_state, events, now,
                 physical_state, speech_counts=speech_counts)
 
+        # 安全/停止/M3仍优先。其余状态下，稳定识别到倒拇指就直接进入固定的
+        # M2负反馈动作；EUI刺激已在上面的eui_engine.update()中照常触发。
+        thumbs_down_feedback = (
+            not sleeping
+            and bool(decision_vision_state.get("primary_user_detected"))
+            and decision_vision_state.get("hand_gesture") == THUMBS_DOWN_GESTURE
+            and m not in {"SAFETY_OVERRIDE", "COMMAND_STOP", "M3"}
+        )
+        if thumbs_down_feedback:
+            m = "M2"
+            m_reason = "hand_gesture=thumbs_down(direct_negative_feedback)"
+
         m, m_reason, force_action_switch = self.m1_duration_limiter.update(
             m, m_reason, now, rearm_on_m4=not sleeping,
             rearm_on_eye_contact=eye_contact_just_started)
         natural_code = build_action_code(m, eui_bits)
+        if thumbs_down_feedback:
+            natural_code = THUMBS_DOWN_FEEDBACK_ACTION_CODE
         final_code = self.m4_idle_cycler.update(
             m, natural_code, now,
             active_code=self.action_selector.current_action_code,
@@ -1869,7 +2030,14 @@ class RuleBasedDecisionEngine:
         )
 
         action = self.action_selector.update(
-            final_code, now, force=force_action_switch or hold_force_switch)
+            final_code,
+            now,
+            force=(
+                force_action_switch
+                or hold_force_switch
+                or thumbs_down_feedback
+            ),
+        )
 
         return {
             "M": m,

@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import re
+import threading
 import time
 
 import numpy as np
@@ -153,7 +154,13 @@ class EnvironmentMotionVariation:
 class ActionLibrary:
     """Read-only view over the separate action library."""
 
-    def __init__(self, root: str | Path, motion_shaping: dict | None = None):
+    def __init__(
+        self,
+        root: str | Path,
+        motion_shaping: dict | None = None,
+        *,
+        validate_catalog: bool = True,
+    ):
         self.root = Path(root).resolve()
         self.motion_shaping = dict(motion_shaping or {})
         if not self.root.is_dir():
@@ -175,7 +182,7 @@ class ActionLibrary:
         self._action_scale_cache: dict[str, np.ndarray] = {}
         self._mapping_cache: dict[Path, dict] = {}
         self._lottie_cache: dict[Path, dict] = {}
-        self.catalog_errors = validate_lottie_catalog(self)
+        self.catalog_errors = validate_lottie_catalog(self) if validate_catalog else []
         if self.catalog_errors:
             raise ValueError(
                 f"{LOTTIE_CATALOG_NAME}: " + "; ".join(self.catalog_errors)
@@ -1760,9 +1767,13 @@ class StationaryIdleOverlay:
     ):
         self.enabled = bool(enabled)
         self.mix_ratio = float(np.clip(mix_ratio, 0.0, 1.0))
+        self.library = library
+        self.enter_threshold_degrees = float(enter_threshold_degrees)
+        self.exit_threshold_degrees = float(exit_threshold_degrees)
         self.minimum_seconds = max(0.0, float(minimum_seconds))
         self.blend_seconds = max(0.0, float(blend_seconds))
         self.profiles: dict[Path, tuple[np.ndarray, np.ndarray, bool]] = {}
+        self._profile_lock = threading.Lock()
         self.idle_targets = np.zeros((1, 7), dtype=np.float64)
         self.idle_fps = 1.0
         if not self.enabled:
@@ -1784,17 +1795,29 @@ class StationaryIdleOverlay:
         )
         self.idle_fps = float(idle_motion["fps"])
 
-        for code, assets in library.actions.items():
-            if code in self.BYPASS_CODES:
+    def preload_action(self, code: str | None) -> None:
+        """Build one action's overlay profiles without scanning the whole library."""
+        if not self.enabled or code in self.BYPASS_CODES:
+            return
+        assets = self.library.actions.get(code)
+        if not assets:
+            return
+        pending = []
+        with self._profile_lock:
+            known_paths = set(self.profiles)
+        for index, path in enumerate(assets.motions):
+            if path in known_paths:
                 continue
-            for index, path in enumerate(assets.motions):
-                motion = library.motion(path)
-                cyclic = code != "M3U0I0E0" and assets.phases[index] == "loop"
-                weights, speeds = _stationary_profile(
-                    motion["targets"], float(motion["fps"]), cyclic,
-                    enter_threshold_degrees, exit_threshold_degrees,
-                    minimum_seconds, blend_seconds, self.mix_ratio)
-                self.profiles[path] = (weights, speeds, cyclic)
+            motion = self.library.motion(path)
+            cyclic = code != "M3U0I0E0" and assets.phases[index] == "loop"
+            weights, speeds = _stationary_profile(
+                motion["targets"], float(motion["fps"]), cyclic,
+                self.enter_threshold_degrees, self.exit_threshold_degrees,
+                self.minimum_seconds, self.blend_seconds, self.mix_ratio)
+            pending.append((path, (weights, speeds, cyclic)))
+        if pending:
+            with self._profile_lock:
+                self.profiles.update(pending)
 
     def apply(self, code: str | None, path: Path | None, frame_position: float,
               pose: np.ndarray, now: float,
@@ -1807,9 +1830,20 @@ class StationaryIdleOverlay:
             "terminal_hold_active": False,
             "terminal_hold_seconds": max(0.0, float(terminal_hold_seconds)),
         }
-        if not self.enabled or code in self.BYPASS_CODES or path not in self.profiles:
+        if not self.enabled or code in self.BYPASS_CODES or path is None:
             return pose, diagnostics
-        weights, speeds, cyclic = self.profiles[path]
+        with self._profile_lock:
+            profile = self.profiles.get(path)
+        if profile is None:
+            # Direct MotionPlayer users retain lazy first-use behavior. The
+            # physical output worker preloads this profile before declaring an
+            # action ready, so its real-time loop never performs this work.
+            self.preload_action(code)
+            with self._profile_lock:
+                profile = self.profiles.get(path)
+        if profile is None:
+            return pose, diagnostics
+        weights, speeds, cyclic = profile
         weight = float(_interpolate(weights, frame_position, cyclic))
         source_speed = float(_interpolate(speeds, frame_position, cyclic))
         if terminal_hold_seconds >= self.minimum_seconds:

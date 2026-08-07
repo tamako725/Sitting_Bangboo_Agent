@@ -15,6 +15,7 @@ from .head_pose_history import ActualHeadPoseHistory
 from .ipc import drain_latest, put_latest
 from .motion import (
     ACTION_PATTERN,
+    IDLE_MOTION_CODE,
     RANGE_PATTERN,
     ActionLibrary,
     HeadAngularVelocityLimiter,
@@ -22,6 +23,7 @@ from .motion import (
     MotionPlayer,
     authored_head_angular_speed_statistics,
     display_frame,
+    validate_lottie_catalog,
 )
 from .state_io import ChangeAwareWriter, read_json
 from .touch_interaction import TouchInteractionController
@@ -775,25 +777,214 @@ def ear_output_worker(config: dict, target_queue, stop_event) -> None:
             publisher.close()
 
 
+def _preload_action_assets(library: ActionLibrary, code: str) -> int:
+    """Load and shape every runtime asset needed to play one action."""
+    assets = library.actions.get(code)
+    if assets is None:
+        return 0
+    for source_id in library.catalog_source_ids(code):
+        library.catalog_source(source_id)
+    for path in assets.motions:
+        library.motion(path)
+    if assets.emote_mapping and not assets.emote_catalog:
+        library.mapping(assets.emote_mapping)
+    if assets.emote_lottie:
+        library.lottie(assets.emote_lottie)
+    return len(assets.motions)
+
+
+class _ActionLibraryPreheater:
+    """Warm non-idle actions after physical output has entered its live loop."""
+
+    IMMEDIATE_CODES = frozenset({
+        IDLE_MOTION_CODE, "COMMAND_STOP", "SAFETY_OVERRIDE",
+    })
+
+    def __init__(
+        self,
+        library: ActionLibrary,
+        player: MotionPlayer,
+        stop_event,
+        *,
+        on_complete=None,
+        initial_delay_seconds: float = 0.25,
+    ):
+        self.library = library
+        self.player = player
+        self.stop_event = stop_event
+        self.on_complete = on_complete
+        self.initial_delay_seconds = max(0.0, float(initial_delay_seconds))
+        self._normal = deque(
+            code for code in sorted(library.actions) if code != IDLE_MOTION_CODE
+        )
+        self._priority: deque[str] = deque()
+        self._priority_queued: set[str] = set()
+        self._ready = {IDLE_MOTION_CODE}
+        self._errors: dict[str, str] = {}
+        self._active: str | None = None
+        self._started_at: float | None = None
+        self._finished_at: float | None = None
+        self._lock = threading.Lock()
+        self._local_stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="action-preheater",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def close(self) -> None:
+        self._local_stop.set()
+        self._thread.join(timeout=0.2)
+
+    def is_ready(self, code: str | None) -> bool:
+        if code in self.IMMEDIATE_CODES or code not in self.library.actions:
+            return True
+        with self._lock:
+            return code in self._ready
+
+    def prioritize(self, code: str | None) -> None:
+        if code in self.IMMEDIATE_CODES or code not in self.library.actions:
+            return
+        with self._lock:
+            if (code in self._ready or code in self._errors
+                    or code == self._active or code in self._priority_queued):
+                return
+            self._priority.append(code)
+            self._priority_queued.add(code)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            total = len(self.library.actions)
+            ready = len(self._ready)
+            return {
+                "status": (
+                    "complete" if self._finished_at is not None
+                    else "warming" if self._started_at is not None
+                    else "pending"
+                ),
+                "ready_actions": ready,
+                "total_actions": total,
+                "active_action": self._active,
+                "errors": dict(self._errors),
+                "elapsed_seconds": round(
+                    max(0.0, (self._finished_at or time.monotonic()) - self._started_at),
+                    3,
+                ) if self._started_at is not None else 0.0,
+            }
+
+    def _stopping(self) -> bool:
+        return self._local_stop.is_set() or self.stop_event.is_set()
+
+    def _next_code(self) -> str | None:
+        with self._lock:
+            while self._priority:
+                code = self._priority.popleft()
+                self._priority_queued.discard(code)
+                if code not in self._ready and code not in self._errors:
+                    self._active = code
+                    return code
+            while self._normal:
+                code = self._normal.popleft()
+                if code not in self._ready and code not in self._errors:
+                    self._active = code
+                    return code
+            self._active = None
+            return None
+
+    def _run(self) -> None:
+        if self._local_stop.wait(self.initial_delay_seconds) or self.stop_event.is_set():
+            return
+        began = time.monotonic()
+        with self._lock:
+            self._started_at = began
+        print(
+            f"[physical-output] background action preheat started "
+            f"remaining={max(0, len(self.library.actions) - 1)}",
+            flush=True,
+        )
+        while not self._stopping():
+            code = self._next_code()
+            if code is None:
+                break
+            action_started = time.monotonic()
+            try:
+                motion_count = _preload_action_assets(self.library, code)
+                self.player.idle_overlay.preload_action(code)
+            except Exception as error:
+                message = f"{type(error).__name__}: {error}"
+                with self._lock:
+                    self._errors[code] = message
+                    self._active = None
+                print(
+                    f"[physical-output] background action preheat failed "
+                    f"action={code}: {message}",
+                    flush=True,
+                )
+                continue
+            with self._lock:
+                self._ready.add(code)
+                self._active = None
+            print(
+                f"[physical-output] background action ready action={code} "
+                f"motions={motion_count} seconds={time.monotonic() - action_started:.3f}",
+                flush=True,
+            )
+        if self._stopping():
+            return
+        try:
+            catalog_errors = validate_lottie_catalog(self.library)
+            if catalog_errors:
+                message = "; ".join(catalog_errors)
+                with self._lock:
+                    self._errors["lottie_catalog"] = message
+                print(
+                    f"[physical-output] background Lottie catalog validation failed: "
+                    f"{message}",
+                    flush=True,
+                )
+            statistics = authored_head_angular_speed_statistics(self.library)
+            if self.on_complete is not None:
+                self.on_complete(statistics)
+        except Exception as error:
+            print(
+                f"[physical-output] background authored-motion statistics failed: "
+                f"{type(error).__name__}: {error}",
+                flush=True,
+            )
+        finished = time.monotonic()
+        with self._lock:
+            self._finished_at = finished
+        print(
+            f"[physical-output] background action preheat complete "
+            f"ready={len(self._ready)}/{len(self.library.actions)} "
+            f"seconds={finished - began:.3f}",
+            flush=True,
+        )
+
+
 def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     output_config = config["output"]
     face_tracking_config = config.get("face_tracking", {})
     touch_interaction_config = config.get("touch_interaction", {})
     library = ActionLibrary(
-        config["paths"]["action_library"], motion_shaping=output_config
+        config["paths"]["action_library"],
+        motion_shaping=output_config,
+        # Deep catalog validation samples many BVHs. All of those assets are
+        # checked after the non-idle background preheat instead.
+        validate_catalog=False,
     )
     audio_trigger = ActionAudioTrigger(load_audio_timing(library.root))
-    # Pay parsing cost once before the real-time loop; action switches then only
-    # change array indices and cannot stall a 100 Hz motor stream.
-    for source_id in library.catalog_source_ids():
-        library.catalog_source(source_id)
-    for assets in library.actions.values():
-        for path in assets.motions:
-            library.motion(path)
-        if assets.emote_mapping and not assets.emote_catalog:
-            library.mapping(assets.emote_mapping)
-        if assets.emote_lottie:
-            library.lottie(assets.emote_lottie)
+    preload_started = time.monotonic()
+    idle_motion_count = _preload_action_assets(library, IDLE_MOTION_CODE)
+    print(
+        f"[physical-output] synchronous idle action ready "
+        f"action={IDLE_MOTION_CODE} motions={idle_motion_count} "
+        f"seconds={time.monotonic() - preload_started:.3f}",
+        flush=True,
+    )
     player = MotionPlayer(
         library, float(output_config["motion_blend_seconds"]),
         idle_overlay_enabled=bool(output_config.get("idle_overlay_enabled", False)),
@@ -862,7 +1053,9 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
         max_step_seconds=float(
             output_config["head_velocity_limit_max_step_seconds"]
         ),
-        authored_statistics=authored_head_angular_speed_statistics(library),
+        # Full-library authored statistics are diagnostic only. Populate them
+        # when background preheating completes instead of blocking ROS startup.
+        authored_statistics=None,
     )
     face_attention = FaceAttentionController(face_tracking_config)
     eye_gaze = EyeGazeController(face_tracking_config)
@@ -902,6 +1095,15 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     next_body_arm_retry = 0.0
     next_snapshot = 0.0
     next_deadline = time.monotonic()
+    preheater = _ActionLibraryPreheater(
+        library,
+        player,
+        stop_event,
+        on_complete=lambda statistics: setattr(
+            head_velocity_limiter, "authored_statistics", statistics
+        ),
+    )
+    preheater.start()
     try:
         while not stop_event.is_set():
             started = time.monotonic()
@@ -921,7 +1123,13 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
             if decision_age > float(output_config["stale_decision_seconds"]):
                 requested = "COMMAND_STOP"
                 requested_variant = None
-            player.request(requested, started, requested_variant)
+            requested_ready = preheater.is_ready(requested)
+            if requested_ready:
+                player.request(requested, started, requested_variant)
+            else:
+                preheater.prioritize(requested)
+                if player.code is None:
+                    player.request(IDLE_MOTION_CODE, started)
             sample = player.sample(started)
             attended_joints, face_tracking_state = face_attention.apply(
                 sample["joints"],
@@ -987,8 +1195,8 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                 publisher.send("body", targets["body_payload"])
                 # The default idle action is streamed immediately at startup; it
                 # must not arm the motors. A real Agent action explicitly arms once.
-                if requested not in {
-                    "M4U0I0E1", "COMMAND_STOP", "SAFETY_OVERRIDE"
+                if sample.get("code") not in {
+                    IDLE_MOTION_CODE, "COMMAND_STOP", "SAFETY_OVERRIDE"
                 } and started >= next_body_arm_retry:
                     publisher.send("body_control", "mit_on")
                     next_body_arm_retry = started + float(
@@ -1015,6 +1223,8 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                 "instance_id": config.get("_instance", {}).get("instance_id"),
                 "hardware_enabled": bool(publisher),
                 "requested_action": requested, "active_action": sample.get("code"),
+                "requested_action_ready": requested_ready,
+                "action_preheat": preheater.snapshot(),
                 "requested_variant": requested_variant, "active_variant": sample.get("variant"),
                 "phase": sample["phase"], "frame": sample["frame"], "fps": sample["fps"],
                 "motion_path": sample["motion_path"], "expression_path": legacy_expression,
@@ -1088,6 +1298,7 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                 next_deadline = completed_at
             stop_event.wait(max(0.0, next_deadline - completed_at))
     finally:
+        preheater.close()
         decision_reader.close()
         perception_reader.close()
         ear_snapshot_reader.close()

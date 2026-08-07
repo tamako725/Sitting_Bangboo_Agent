@@ -8,7 +8,7 @@
     "M2U0I0E1": { "start_frame": 87 },
     "M2U0I1E0": { "start_frame": 69 },
     "M2U0I1E1": { "start_frame": 20 },
-    "M2U1I0E0": { "enabled": false },
+    "M2U1I0E0": { "start_frame": 0 },
     "M2U1I0E1": { "start_frame": 51 },
     "M2U1I1E0": { "enabled": false },
     "M2U1I1E1": { "start_frame": 88 },

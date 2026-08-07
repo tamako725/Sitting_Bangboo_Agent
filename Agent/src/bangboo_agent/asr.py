@@ -115,8 +115,6 @@ def classify_intent(text: str, keyword: str | None = None) -> tuple[str, float]:
     compact = re.sub(r"\s+", "", text or "")
     if not compact:
         return "none", 0.0
-    if keyword == "stop":
-        return "command_stop", 0.99
     if keyword == "hello" or any(word in compact for word in ("早上好", "下午好", "晚上好")):
         return "greeting", 0.95
     if keyword == "goodbye":

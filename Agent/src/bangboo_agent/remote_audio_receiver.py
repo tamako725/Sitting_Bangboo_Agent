@@ -33,9 +33,12 @@ _TOP_LEVEL_FIELDS = {
 _COUNTER_FIELDS = {
     "loud_noise",
     "keyword_just_detected",
-    "command_stop_just_detected",
     "environmental_play_just_detected",
 }
+# Older Orin senders may still include this retired field. Accept it during
+# rolling deployment, but deliberately discard it so speech cannot recreate
+# the removed COMMAND_STOP decision path.
+_RETIRED_COUNTER_FIELDS = {"command_stop_just_detected"}
 _STRING_STATE_FIELDS = {
     "asr_text",
     "speech_emotion",
@@ -177,7 +180,7 @@ def _sanitize_counters(value: Any) -> dict:
         value = {}
     if not isinstance(value, dict):
         raise RemoteAudioError(400, "invalid_field", field="event_counters")
-    unknown = sorted(set(value) - _COUNTER_FIELDS)
+    unknown = sorted(set(value) - _COUNTER_FIELDS - _RETIRED_COUNTER_FIELDS)
     if unknown:
         raise RemoteAudioError(
             400, "unknown_field", field=f"event_counters.{unknown[0]}"
