@@ -1,0 +1,179 @@
+body_control_node:
+  ros__parameters:
+    # Main tuning points for the three body axes are the axis.mit_* values below.
+    # dm_motors_node below owns the single SocketCAN connection for all three axes.
+    feedback_log_path: /tmp/body_axis_feedback.log
+    open_feedback_terminal: true
+    control_topic: body_control/test_command
+    test_control_topic: body_control/test_command
+    external_target_topic: /body_control/target
+    motor_command_topic: /body_motors/command
+    motor_control_topic: /body_motors/control
+    motor_state_topic: /body_motors/state
+    # Enable with zero gain first. body_control then holds measured positions,
+    # aligns to physical neutral, discards pre-alignment body targets, and only
+    # accepts live Agent targets received after neutral alignment.
+    wait_for_external_target_before_enable: false
+    startup_check_period_ms: 100
+    enable_retry_period_ms: 200
+    offline_timeout_ms: 3000
+    disable_period_ms: 10
+    recovery_min_hz: 80.0
+    print_period_ms: 100
+    # Bumpless Agent takeover: hold measured positions first, then use a minimum-jerk move.
+    # Later Agent targets remain protected by a per-axis slew-rate limit.
+    agent_takeover_hold_seconds: 0.5
+    agent_takeover_transition_seconds: 3.0
+    agent_takeover_rate_hz: 100.0
+    agent_max_target_velocity: 0.5
+    ear_target_topic: /ear_servo/target
+    # Triggers synchronized ear homing when the body leaves its startup hold.
+    ear_command_topic: /ear_servo/command
+    # Set any sign to -1.0 if that servo channel moves in the opposite direction.
+    left_ear_roll_sign: 1.0
+    left_ear_pitch_sign: 1.0
+    right_ear_roll_sign: 1.0
+    right_ear_pitch_sign: 1.0
+
+    # === Axis tuning: yaw ===
+    yaw.active: true
+    # Tune these first: yaw.mit_kp, yaw.mit_kd and yaw.mit_position_min/max.
+    yaw.motor_can_id: 3
+    yaw.master_id: 19
+    yaw.mit_position: 0.0
+    # Absolute motor feedback coordinate corresponding to logical Agent yaw=0.
+    yaw.neutral_position: -0.6245
+    yaw.mit_position_min: -0.7
+    yaw.mit_position_max: 0.7
+    yaw.mit_velocity: 0.0
+    yaw.mit_kp: 3.0
+    yaw.mit_kd: 0.2
+    yaw.mit_torque: 0.0
+    # Set to -1.0 if the physical yaw motor direction is reversed.
+    yaw.position_sign: 1.0
+
+    # === Axis tuning: roll ===
+    roll.active: true
+    # Tune these first: roll.mit_kp, roll.mit_kd and roll.mit_position_min/max.
+    roll.motor_can_id: 2
+    roll.master_id: 18
+    roll.mit_position: 0.0
+    # Absolute motor feedback coordinate corresponding to logical Agent roll=0.
+    roll.neutral_position: 2.0741
+    roll.mit_position_min: -0.54
+    roll.mit_position_max: 0.54
+    roll.mit_velocity: 0.0
+    roll.mit_kp: 4.0
+    roll.mit_kd: 0.2
+    roll.mit_torque: 0.0
+    # Set to -1.0 if the physical roll motor direction is reversed.
+    roll.position_sign: 1.0
+
+    # === Axis tuning: pitch ===
+    pitch.active: true
+    # Tune these first: pitch.mit_kp, pitch.mit_kd and pitch.mit_position_min/max.
+    pitch.motor_can_id: 1
+    pitch.master_id: 17  # 0x11
+    pitch.mit_position: 0.0
+    # Absolute motor feedback coordinate corresponding to logical Agent pitch=0.
+    pitch.neutral_position: -1.1188
+    pitch.mit_position_min: -0.4
+    pitch.mit_position_max: 0.5
+    pitch.mit_velocity: 0.0
+    pitch.mit_kp: 4.0
+    pitch.mit_kd: 0.2
+    pitch.mit_torque: 0.0
+    # Set to -1.0 if the physical pitch motor direction is reversed.
+    pitch.position_sign: 1.0
+
+dm_motors_node:
+  ros__parameters:
+    can_interface: can0
+    control_rate_hz: 200.0
+    socket_buffer_bytes: 1048576
+    command_topic: /body_motors/command
+    control_topic: /body_motors/control
+    state_topic: /body_motors/state
+    feedback_timeout_ms: 1000
+    startup_probe_wait_ms: 200
+    yaw.motor_model: DM3507
+    yaw.motor_can_id: 3
+    yaw.master_id: 19
+    roll.motor_model: DM3507
+    roll.motor_can_id: 2
+    roll.master_id: 18
+    pitch.motor_model: DM3507
+    pitch.motor_can_id: 1
+    pitch.master_id: 17
+
+body_motion_node:
+  ros__parameters:
+    body_control_topic: body_control/test_command
+    motion_command_topic: body_motion/keyboard
+    status_topic: body_motion/status
+    open_control_terminal: true
+    calibration_bvh_path: ""
+    motion_root: "/home/onana/Desktop/test_workspacce/测试动画"
+    idle_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M4-U0-I0-E1 常态待机循环"
+    sleepy_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M4-U0-I0-E0犯困睡觉"
+    alert_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M2-U1-I1-E0戒备偷看"
+    protest_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M2-U1-I0-E1受到惊吓、生气抗议"
+    happy_motion_directory: "/home/onana/Desktop/test_workspacce/测试动画/M2-U0-I1-E1开心撒娇、热烈欢迎"
+    idle_loop_count: 3
+    expressive_loop_count: 1
+    playback_rate_hz: 100.0
+    status_period_ms: 100
+    motor_state_topic: /body_motors/state
+    yaw_min: -0.7
+    yaw_max: 0.7
+    roll_min: -0.54
+    roll_max: 0.54
+    pitch_min: -0.4
+    pitch_max: 0.5
+    yaw_scale: 1.0
+    roll_scale: 1.0
+    pitch_scale: 1.0
+    ear_target_topic: /ear_servo/target
+    # BVH channels are 1-based. Bone.002 is Y+ side, Bone.003 is Y- side.
+    # Default mapping uses local Xrotation as roll and Yrotation as pitch.
+    left_ear_pitch_channel: 11
+    left_ear_roll_channel: 10
+    right_ear_pitch_channel: 20
+    right_ear_roll_channel: 19
+    left_ear_pitch_scale: 1.0
+    left_ear_roll_scale: 1.0
+    right_ear_pitch_scale: 1.0
+    right_ear_roll_scale: 1.0
+    left_ear_pitch_offset: 0.0
+    left_ear_roll_offset: 0.0
+    right_ear_pitch_offset: 0.0
+    right_ear_roll_offset: 0.0
+    ear_pitch_min: -90.0
+    ear_pitch_max: 90.0
+    ear_roll_min: -90.0
+    ear_roll_max: 90.0
+
+
+camera_node:
+  ros__parameters:
+    # Use rpicam for Raspberry Pi CSI/libcamera cameras; use v4l2 for USB UVC cameras.
+    source_type: rpicam
+    camera_index: 0
+    device_path: ""
+    gstreamer_pipeline: ""
+    rpicam_command: rpicam-vid
+    rpicam_extra_args: "--denoise cdn_off"
+    # OpenCV backend for source_type=v4l2. 200 is cv::CAP_V4L2; use 0 for cv::CAP_ANY.
+    api_preference: 200
+    frame_id: bangboo_camera
+    image_topic: camera/image_raw
+    camera_info_topic: camera/camera_info
+    image_info_topic: camera/image_info
+    frame_width: 640
+    frame_height: 480
+    fps: 30.0
+    show_window: false
+    window_name: Bangboo Camera Raw
+    reconnect_period_ms: 1000
+    max_empty_frames: 30
+    publish_image_info: false

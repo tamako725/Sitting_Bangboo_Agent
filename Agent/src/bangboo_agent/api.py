@@ -26,7 +26,10 @@ class StateApiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
@@ -77,6 +80,8 @@ class StateApiHandler(BaseHTTPRequestHandler):
             with lock:
                 frame = getattr(self.server, "video_frame", None)
                 captured_at = getattr(self.server, "video_captured_at", None)
+                sequence = getattr(self.server, "video_sequence", None)
+                received_monotonic = getattr(self.server, "video_received_monotonic", None)
             if frame is None:
                 self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "video_not_ready"})
                 return
@@ -84,10 +89,23 @@ class StateApiHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(frame)))
             self.send_header("Cache-Control", "no-store, max-age=0")
+            age = (
+                max(0.0, time.monotonic() - received_monotonic)
+                if received_monotonic is not None else None
+            )
+            stale = age is not None and age > getattr(self.server, "video_stale_seconds", 2.0)
             if captured_at is not None:
                 self.send_header("X-Bangboo-Captured-At", f"{captured_at:.6f}")
+            if sequence is not None:
+                self.send_header("X-Bangboo-Frame-Sequence", str(sequence))
+            if age is not None:
+                self.send_header("X-Bangboo-Frame-Age", f"{age:.3f}")
+            self.send_header("X-Bangboo-Frame-Stale", "true" if stale else "false")
             self.end_headers()
-            self.wfile.write(frame)
+            try:
+                self.wfile.write(frame)
+            except (BrokenPipeError, ConnectionResetError):
+                return
             return
         endpoints = {
             "/api/v1/perception": "perception_snapshot.json",
@@ -116,17 +134,33 @@ def api_worker(config: dict, stop_event, video_queue=None) -> None:
     server.video_lock = threading.Lock()
     server.video_frame = None
     server.video_captured_at = None
+    server.video_sequence = None
+    server.video_received_monotonic = None
+    server.video_performance = None
+    server.video_stale_seconds = max(0.1, float(api.get("video_stale_seconds", 2.0)))
     try:
         while not stop_event.is_set():
             if video_queue is not None:
                 while True:
                     try:
-                        captured_at, frame = video_queue.get_nowait()
+                        packet = video_queue.get_nowait()
                     except Empty:
                         break
+                    if isinstance(packet, dict):
+                        captured_at = packet.get("captured_at")
+                        frame = packet.get("frame")
+                        sequence = packet.get("sequence")
+                        performance = packet.get("performance")
+                    else:
+                        captured_at, frame = packet
+                        sequence = None
+                        performance = None
                     with server.video_lock:
                         server.video_captured_at = float(captured_at)
                         server.video_frame = frame
+                        server.video_sequence = sequence
+                        server.video_performance = performance
+                        server.video_received_monotonic = time.monotonic()
             server.handle_request()
     finally:
         server.server_close()

@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 from pathlib import Path
 from queue import Queue
+import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,6 +13,8 @@ from bangboo_agent import legacy_vision as vision
 from bangboo_agent.adapters.camera import (
     FaceRecognitionTrigger,
     OpenCVCameraAdapter,
+    RosImageCapture,
+    VisionPerformance,
     face_target_screen,
     neutral_state,
 )
@@ -359,3 +363,50 @@ def test_embedding_message_is_not_immediately_replaced_by_empty_heartbeat():
     preserved = adapter.identity_queue.get_nowait()
     assert preserved["embedding"] == [0.25, 0.75]
     assert adapter.identity_sequence == 1
+
+
+def test_ros_image_capture_waits_for_a_strictly_new_sequence():
+    capture = object.__new__(RosImageCapture)
+    capture.timeout_seconds = 0.5
+    capture.condition = threading.Condition()
+    capture.frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    capture.frame_sequence = 1
+    capture.frame_received_at = 100.0
+    capture.frame_received_monotonic = 10.0
+    capture.last_read_sequence = 0
+    capture.closed = False
+
+    ok, first = capture.read()
+    assert ok is True
+    assert first.shape == (2, 2, 3)
+    assert capture.last_read_sequence == 1
+
+    result = []
+    reader = threading.Thread(target=lambda: result.append(capture.read()))
+    reader.start()
+    time.sleep(0.03)
+    assert reader.is_alive(), "read must not return the cached frame again"
+    with capture.condition:
+        capture.frame = np.ones((2, 2, 3), dtype=np.uint8)
+        capture.frame_sequence = 2
+        capture.condition.notify_all()
+    reader.join(timeout=0.5)
+    assert result[0][0] is True
+    assert np.all(result[0][1] == 1)
+
+
+def test_vision_performance_reports_independent_rates_age_and_drops():
+    performance = VisionPerformance(window_seconds=3.0)
+    base = time.monotonic()
+    performance.event("capture", base, 1)
+    performance.event("capture", base + 0.1, 3)
+    performance.event("inference", base)
+    performance.event("inference", base + 0.2)
+    performance.latency("vision_total", 0.125)
+    snapshot = performance.snapshot(source_monotonic=time.monotonic() - 0.05)
+
+    assert snapshot["capture_fps"] == 10.0
+    assert snapshot["inference_fps"] == 5.0
+    assert snapshot["dropped_capture_frames"] == 1
+    assert snapshot["vision_total_ms"] == 125.0
+    assert 0.0 <= snapshot["frame_age_ms"] < 500.0

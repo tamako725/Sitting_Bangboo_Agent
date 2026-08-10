@@ -1,0 +1,33 @@
+esp32_serial_node:
+  ros__parameters:
+    port: auto
+    baud_rate: 115200
+    dtr: true
+    rts: true
+
+    # Uplink microphone stream from ESP32 USB Serial/JTAG.
+    enable_audio: true
+    audio_topic: esp32_audio/pcm_s16le
+    audio_info_topic: esp32_audio/info
+    audio_log_path: /tmp/esp32_audio_packets.log
+    open_audio_terminal: false
+    show_audio_window: false
+    audio_window_name: ESP32 Microphone Waveform
+    audio_window_samples: 1600
+    audio_window_period_ms: 33
+    max_audio_payload_bytes: 4096
+
+    status_topic: esp32_serial/status
+
+    # Host-to-device output stream. These commands are independent from microphone upload.
+    display_command_topic: esp32/display_command
+    speaker_command_topic: esp32/speaker_command
+    test_image_path: ""
+    test_audio_path: ""
+    panel_width: 96
+    panel_height: 48
+    default_brightness: 50
+    default_volume: 60
+    speaker_audio_chunk_bytes: 2048
+    realtime_audio_stream: true
+    apply_startup_output_settings: true

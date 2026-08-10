@@ -15,9 +15,15 @@ from .touch_interaction import TouchInteractionController
 
 
 BODY_LIMITS = {"yaw": (-0.70, 0.70), "roll": (-0.54, 0.54), "pitch": (-0.40, 0.50)}
+# Calibrated HLS3606 logical angles. Agent motion values are relative to the
+# measured neutral pose and are clamped to the effective 5-degree safety range.
+EAR_NEUTRALS = {
+    "left_roll": 0.09, "left_pitch": -3.31,
+    "right_roll": 4.74, "right_pitch": -5.80,
+}
 EAR_LIMITS = {
-    "left_roll": (-19.775391, 77.343750), "left_pitch": (-48.779297, 34.101562),
-    "right_roll": (-82.441406, 19.775391), "right_pitch": (-49.218750, 34.453125),
+    "left_roll": (-13.23, 25.09), "left_pitch": (-45.00, 29.02),
+    "right_roll": (-20.26, 11.22), "right_pitch": (-44.91, 29.22),
 }
 AUDIO_TIMING_RELATIVE_PATH = Path("网页仿真") / "audio-timing.json"
 AUDIO_RETRIGGER_COOLDOWN_SECONDS = 5.0
@@ -162,17 +168,21 @@ def physical_targets(joints: np.ndarray, ear_transition_seconds: float) -> dict:
         "roll": _clamp(-raw["roll_link"], BODY_LIMITS["roll"]),
         "pitch": _clamp(-raw["pitch_link"], BODY_LIMITS["pitch"]),
     }
+    ear_offsets = {
+        "left_roll": math.degrees(raw["leftear_roll_link"]),
+        "left_pitch": -math.degrees(raw["leftear_pitch_link"]),
+        "right_roll": math.degrees(raw["rightear_roll_link"]),
+        "right_pitch": math.degrees(raw["rightear_pitch_link"]),
+    }
     ears = {
-        "left_roll": _clamp(math.degrees(raw["leftear_roll_link"]), EAR_LIMITS["left_roll"]),
-        "left_pitch": _clamp(-math.degrees(raw["leftear_pitch_link"]), EAR_LIMITS["left_pitch"]),
-        "right_roll": _clamp(math.degrees(raw["rightear_roll_link"]), EAR_LIMITS["right_roll"]),
-        "right_pitch": _clamp(math.degrees(raw["rightear_pitch_link"]), EAR_LIMITS["right_pitch"]),
+        name: _clamp(EAR_NEUTRALS[name] + ear_offsets[name], EAR_LIMITS[name])
+        for name in ("left_roll", "left_pitch", "right_roll", "right_pitch")
     }
     body_payload = f"{body['yaw']:.6f} {body['roll']:.6f} {body['pitch']:.6f}"
     ear_payload = " ".join(f"{ears[name]:.3f}" for name in
                            ("left_roll", "left_pitch", "right_roll", "right_pitch"))
     ear_payload += f" {ear_transition_seconds:.2f}"
-    return {"raw_joints_rad": raw, "body": body, "ears": ears,
+    return {"raw_joints_rad": raw, "body": body, "ear_offsets": ear_offsets, "ears": ears,
             "body_payload": body_payload, "ear_payload": ear_payload}
 
 
@@ -226,6 +236,8 @@ class Ros2Publisher:
         self.node = Node("bangboo_agent_physical_output")
         self.publishers = {
             "body": self.node.create_publisher(String, config["body_topic"], 10),
+            "body_control": self.node.create_publisher(
+                String, config.get("body_control_topic", "/body_control/test_command"), 10),
             "ears": self.node.create_publisher(String, config["ear_topic"], 10),
             "display": self.node.create_publisher(String, config["display_topic"], 2),
             "gaze": self.node.create_publisher(String, config["gaze_topic"], 2),
@@ -276,6 +288,14 @@ def output_worker(config: dict, stop_event) -> None:
         stationary_min_seconds=float(output_config.get("stationary_min_seconds", 0.5)),
         stationary_blend_seconds=float(output_config.get("stationary_blend_seconds", 0.2)),
         idle_loop_seam_seconds=float(output_config.get("idle_loop_seam_seconds", 0.2)),
+        environment_motion_variation_enabled=bool(
+            output_config.get("environment_motion_variation_enabled", False)),
+        environment_yaw_scale_min=float(
+            output_config.get("environment_yaw_scale_min", 0.85)),
+        environment_yaw_scale_max=float(
+            output_config.get("environment_yaw_scale_max", 1.15)),
+        environment_yaw_limit_degrees=float(
+            output_config.get("environment_yaw_limit_degrees", 30.0)),
     )
     face_attention = FaceAttentionController(face_tracking_config)
     eye_gaze = EyeGazeController(face_tracking_config)
@@ -293,6 +313,7 @@ def output_worker(config: dict, stop_event) -> None:
     filtered_ears = None
     filtered_at = time.monotonic()
     last_action = last_display = None
+    next_body_arm_retry = 0.0
     decision = {}
     perception = {}
     next_decision_read = 0.0
@@ -355,6 +376,14 @@ def output_worker(config: dict, stop_event) -> None:
 
             if publisher:
                 publisher.send("body", targets["body_payload"])
+                # The default idle action is streamed immediately at startup; it
+                # must not arm the motors. A real Agent action explicitly arms once.
+                if requested not in {
+                    "M4U0I0E1", "COMMAND_STOP", "SAFETY_OVERRIDE"
+                } and started >= next_body_arm_retry:
+                    publisher.send("body_control", "mit_on")
+                    next_body_arm_retry = started + float(
+                        output_config.get("body_arm_retry_seconds", 0.5))
                 if started >= next_ear:
                     publisher.send("ears", targets["ear_payload"]); next_ear = started + ear_period
                 if command and started >= next_display and command != last_display:
@@ -389,6 +418,7 @@ def output_worker(config: dict, stop_event) -> None:
                 "display": display_value,
                 "audio_path": str(audio) if audio else None,
                 "audio_timing": audio_timing,
+                "environment_motion": sample["environment_motion"],
                 "idle_overlay": {
                     "active": sample["idle_overlay_active"],
                     "mix_weight": round(float(sample["idle_mix_weight"]), 6),

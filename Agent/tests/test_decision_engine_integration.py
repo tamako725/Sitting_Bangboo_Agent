@@ -37,7 +37,7 @@ def test_updated_engine_fields_keep_audio_id_compatibility():
         "touch_state": {
             "touch_detected": True,
             "touch_type": "stroke",
-            "touch_area": "head_front",
+            "touch_area": "head_top",
             "force": 0.0,
         },
         "physical_state": {"physical_state": "neutral"},

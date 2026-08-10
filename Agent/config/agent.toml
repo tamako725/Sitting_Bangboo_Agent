@@ -7,7 +7,9 @@ user_library = "private/user_library"
 
 [camera]
 enabled = true
-backend = "opencv"
+backend = "ros2_image"
+topic = "/camera/image_raw"
+frame_timeout_seconds = 3.0
 device = "auto"
 # USB YUY2 enters NVMM through the Jetson VIC, then NVIDIA's GPU converter
 # produces the BGR frame consumed by the TensorRT/CUDA perception chain.
@@ -40,6 +42,21 @@ gesture_classifier_engine = "models/legacy_vision/mediapipe_trt/canned_gesture_c
 hsemotion_model = "models/legacy_vision/enet_b2_7_fp16.engine"
 share_annotated_frames = true
 jpeg_quality = 78
+# Decouple 30 FPS acquisition, 15 FPS preview and lower-rate CPU inference.
+preview_fps = 15.0
+vision_state_fps = 10.0
+yolo_fps = 8.0
+candidate_face_fps = 5.0
+face_landmark_fps = 10.0
+gesture_fps = 5.0
+emotion_fps = 2.0
+overlay_ttl_seconds = 0.5
+performance_window_seconds = 3.0
+single_frame_error_limit = 5
+# Preserve CPU capacity for ROS control, API and camera callbacks.
+opencv_threads = 1
+yolo_threads = 2
+openblas_threads = 1
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
 
@@ -52,7 +69,7 @@ chunk_ms = 20
 publish_fps = 10.0
 calibration_seconds = 1.0
 clipping_ratio_limit = 0.05
-asr_enabled = true
+asr_enabled = false
 asr_model = "models/SenseVoiceSmall"
 asr_tensorrt_engine = "models/SenseVoiceSmall/sensevoice_fp16.engine"
 asr_tensorrt_enabled = true
@@ -153,13 +170,17 @@ recent_touch_seconds = 5.0
 # mechanical clearance, zero positions, CAN, serial devices and emergency stop.
 enabled = false
 update_fps = 100.0
-ear_publish_fps = 10.0
+ear_publish_fps = 20.0
 # Lottie is BVH-frame locked (about 24 FPS); 30 Hz avoids dropping integer frames.
 display_publish_fps = 30.0
 gaze_publish_fps = 30.0
 ear_filter_seconds = 0.10
 ear_transition_seconds = 0.08
 motion_blend_seconds = 0.35
+environment_motion_variation_enabled = true
+environment_yaw_scale_min = 0.85
+environment_yaw_scale_max = 1.15
+environment_yaw_limit_degrees = 30.0
 # Runtime-only: detect low-speed spans on native BVH frames, then mix the
 # original pose with the continuous M4U0I0E1 idle loop. Source BVHs stay unchanged.
 idle_overlay_enabled = true
@@ -170,7 +191,10 @@ stationary_min_seconds = 0.5
 stationary_blend_seconds = 0.2
 idle_loop_seam_seconds = 0.2
 stale_decision_seconds = 2.0
+# Retry motion authorization because ROS 2 volatile messages can be lost during startup.
+body_arm_retry_seconds = 0.5
 body_topic = "/body_control/target"
+body_control_topic = "/body_control/test_command"
 ear_topic = "/ear_servo/target"
 display_topic = "/esp32/display_command"
 gaze_topic = "/esp32/gaze_command"
@@ -178,8 +202,9 @@ speaker_topic = "/esp32/speaker_command"
 
 [api]
 enabled = true
-host = "127.0.0.1"
+host = "0.0.0.0"
 port = 8878
+video_stale_seconds = 2.0
 
 [supervisor]
 restart_min_seconds = 0.5

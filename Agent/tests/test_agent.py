@@ -59,7 +59,7 @@ def test_all_bvh_and_expression_assets_are_valid():
     # One of the 32 logical labels has no assets, so Git does not materialize
     # its directory in a clean checkout.
     assert len(library.actions) == 31
-    assert sum(len(item.motions) for item in library.actions.values()) == 55
+    assert sum(len(item.motions) for item in library.actions.values()) == 61
     assert library.catalog_errors == []
     assert library.catalog_source_ids() == (
         "aggrieved", "dizzy", "excited", "happy", "normal", "serious", "sleepy",
@@ -78,6 +78,8 @@ def test_all_bvh_and_expression_assets_are_valid():
             assert np.isfinite(motion["targets"]).all()
             assert np.all(motion["targets"] >= JOINT_LIMITS[:, 0])
             assert np.all(motion["targets"] <= JOINT_LIMITS[:, 1])
+            if assets.code in {"M1U0I0E1", "M1U1I0E0", "M1U1I0E1", "M1U1I1E0"}:
+                assert motion["clipped_frames"] == 0
         if assets.emote_mapping:
             assert validate_expression_mapping(assets, library.mapping(assets.emote_mapping)) == []
         if assets.emote_lottie:
@@ -369,6 +371,30 @@ def test_direct_lottie_clamps_exclusive_out_point_to_the_final_frame():
     assert last["end_behavior"] == "hold_last"
 
 
+def test_new_m1_motion_assets_are_scanned_in_playback_order():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    expected = {
+        "M1U0I0E1": (("once",), (251,), ("主动发现感",)),
+        "M1U1I0E0": (("once",), (251,), ("谨慎环境确认",)),
+        "M1U1I0E1": (
+            ("entry", "loop", "exit"), (63, 33, 26),
+            ("渐入0~62", "循环62~94", "渐出94~119"),
+        ),
+        "M1U1I1E0": (("once",), (251,), ("害羞偷看",)),
+    }
+
+    for code, (phases, frame_counts, name_parts) in expected.items():
+        assets = library.actions[code]
+        assert assets.phases == phases
+        assert assets.emote_catalog is True
+        assert all(part in path.name for part, path in zip(name_parts, assets.motions))
+        motions = tuple(library.motion(path) for path in assets.motions)
+        assert tuple(len(motion["targets"]) for motion in motions) == frame_counts
+        assert all(motion["clipped_frames"] == 0 for motion in motions)
+        if code in {"M1U0I0E1", "M1U1I0E0", "M1U1I1E0"}:
+            assert round(motions[0]["duration"], 2) == 10.46
+
+
 def test_direct_lottie_loop_clip_keeps_its_global_frame_offset():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
     assets = library.actions["M4U0I0E1"]
@@ -470,7 +496,10 @@ def test_display_commands_keep_png_compatibility_and_seek_lottie_by_frame():
 
     source = inspect.getsource(output_service.output_worker)
     assert 'publisher.send("display", "clear")' in source
-    assert load_config(CONFIG)["output"]["display_publish_fps"] == 30.0
+    config = load_config(CONFIG)["output"]
+    assert config["display_publish_fps"] == 30.0
+    assert config["body_arm_retry_seconds"] == 0.5
+    assert "started >= next_body_arm_retry" in source
 
 
 def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
@@ -551,7 +580,11 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert timing["sync_mode"] == "bvh_frame"
     assert timing["frame_count"] == 141
     assert timing["end_behavior"] == "hold_last"
-    assert checks["lottie_catalog"]["action_count"] == 17
+    assert checks["action_count"] == 31
+    assert checks["bvh_count"] == 61
+    assert checks["emote_count"] == 31
+    assert checks["music_count"] == 27
+    assert checks["lottie_catalog"]["action_count"] == 21
     assert checks["lottie_catalog"]["source_count"] == 7
     assert checks["lottie_timing"]["M3U1I1E0"]["frame_count"] == 193
     assert checks["lottie_timing"]["M3U1I1E1"]["frame_count"] == 271
@@ -591,13 +624,15 @@ def test_physical_output_order_signs_units_and_limits():
     joints = np.array([0.2, -0.3, 0.4, 0.1, -0.2, 0.3, -0.2])
     result = physical_targets(joints, 0.08)
     assert result["body_payload"] == "-0.400000 0.300000 -0.200000"
-    assert math.isclose(result["ears"]["left_pitch"], -math.degrees(0.1))
-    assert math.isclose(result["ears"]["left_roll"], -math.degrees(0.2))
-    assert math.isclose(result["ears"]["right_pitch"], math.degrees(0.3))
-    assert math.isclose(result["ears"]["right_roll"], -math.degrees(0.2))
+    assert math.isclose(result["ears"]["left_pitch"], -3.31 - math.degrees(0.1))
+    assert math.isclose(result["ears"]["left_roll"], 0.09 - math.degrees(0.2))
+    assert math.isclose(result["ears"]["right_pitch"], -5.80 + math.degrees(0.3))
+    assert math.isclose(result["ears"]["right_roll"], 4.74 - math.degrees(0.2))
     assert result["ear_payload"].endswith(" 0.08")
+    neutral = physical_targets(np.zeros(7), 0.08)
+    assert neutral["ear_payload"] == "0.090 -3.310 4.740 -5.800 0.08"
     limited = physical_targets(np.array([0, 0, 0, 0, 0, 0, 1.0]), 0.08)
-    assert math.isclose(limited["ears"]["right_roll"], 19.775391)
+    assert math.isclose(limited["ears"]["right_roll"], 11.22)
 
 
 def test_safety_is_immediate_and_m2_requires_hold():
@@ -629,18 +664,18 @@ def test_simulated_touch_reaches_m3_and_latches_selected_side_until_action_chang
     engine = RuleEngine(load_config(CONFIG)["decision"])
     front_touch = {
         "touch_state": {"touch_detected": True, "touch_type": "stroke",
-                        "touch_area": "head_front", "duration_ms": 100, "force": 0.0},
+                        "touch_area": "head_top", "duration_ms": 100, "force": 0.0},
         "physical_state": {"physical_state": "neutral"},
         "safety_state": {"is_triggered": False},
     }
     front = engine.update(_snapshot(physical=front_touch), 10.0)
     assert front["action_code"] == "M3U0I0E0"
-    assert front["touch_area"] == "head_front" and front["motion_variant"] == "front"
+    assert front["touch_area"] == "head_top" and front["motion_variant"] == "front"
 
     back_touch = {**front_touch, "touch_state": {**front_touch["touch_state"],
-                                                   "touch_area": "head_back", "force": 0.65}}
+                                                   "touch_area": "head_back_left"}}
     back = engine.update(_snapshot(physical=back_touch), 10.1)
-    assert back["touch_area"] == "head_back" and back["touch_force"] == 0.65
+    assert back["touch_area"] == "head_back_left" and back["touch_force"] == 0.0
     assert back["motion_variant"] == "back"
     released = engine.update(_snapshot(), 10.2)
     assert released["touch_area"] == "none"
@@ -716,6 +751,9 @@ def test_read_only_state_api(tmp_path):
     server.video_lock = threading.Lock()
     server.video_frame = b"\xff\xd8test\xff\xd9"
     server.video_captured_at = time.time()
+    server.video_sequence = 42
+    server.video_received_monotonic = time.monotonic()
+    server.video_stale_seconds = 2.0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -725,6 +763,9 @@ def test_read_only_state_api(tmp_path):
             assert json.load(response)["actions"]["M4U0I0E0"]["playable"] is True
         with urlopen(f"http://127.0.0.1:{server.server_port}/api/v1/vision-frame", timeout=2) as response:
             assert response.headers.get_content_type() == "image/jpeg"
+            assert response.headers["X-Bangboo-Frame-Stale"] == "false"
+            assert response.headers["X-Bangboo-Frame-Sequence"] == "42"
+            assert float(response.headers["X-Bangboo-Frame-Age"]) < 1.0
             assert response.read().startswith(b"\xff\xd8")
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=2)

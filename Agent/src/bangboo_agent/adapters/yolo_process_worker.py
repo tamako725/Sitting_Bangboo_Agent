@@ -65,6 +65,12 @@ def run(model_name: str, confidence: float, inference_imgsz: int) -> None:
 
     from ultralytics import YOLO
 
+    torch.set_num_threads(max(1, int(cpu_threads)))
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+
     model = YOLO(model_name)
     while True:
         frame = _read_message(sys.stdin.buffer)
@@ -88,8 +94,13 @@ def run(model_name: str, confidence: float, inference_imgsz: int) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in {4, 5}:
         raise SystemExit(
-            "usage: yolo_process_worker.py MODEL CONFIDENCE INFERENCE_IMGSZ"
+            "usage: yolo_process_worker.py MODEL CONFIDENCE INFERENCE_IMGSZ [CPU_THREADS]"
         )
-    run(sys.argv[1], float(sys.argv[2]), int(sys.argv[3]))
+    run(
+        sys.argv[1],
+        float(sys.argv[2]),
+        int(sys.argv[3]),
+        int(sys.argv[4]) if len(sys.argv) == 5 else 2,
+    )

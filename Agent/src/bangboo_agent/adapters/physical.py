@@ -8,10 +8,11 @@ from ..ipc import put_latest
 
 
 TOUCH_AREAS = (
-    "head_front", "cheek_left", "cheek_right", "head_top", "head_back",
+    "cheek_left", "cheek_right", "head_left", "head_right", "head_top",
+    "head_back_left", "head_back_right",
     "belly", "butt_left", "butt_right", "hand_left", "hand_right",
 )
-FORCE_TOUCH_AREAS = {"head_top", "head_back", "belly"}
+FORCE_TOUCH_AREAS = {"belly"}
 SIMULATION_BACKEND = "ros2_simulation"
 
 
@@ -53,7 +54,7 @@ def simulation_payload_to_state(payload: dict, *, captured_at: float | None = No
         raise ValueError("touch.force must be between 0 and 1")
     force_supported = detected and area in FORCE_TOUCH_AREAS
     if force and not force_supported:
-        raise ValueError("touch.force is only available for head_top, head_back and belly")
+        raise ValueError("touch.force is only available for belly")
     imu = payload.get("imu", [0.0] * 6)
     if not isinstance(imu, list) or len(imu) != 6:
         raise ValueError("imu must contain six numbers")
