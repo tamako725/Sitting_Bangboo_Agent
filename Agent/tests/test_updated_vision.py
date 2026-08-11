@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from bangboo_agent import legacy_vision as vision
+from bangboo_agent.config import load_config
 from bangboo_agent.adapters.camera import (
     FaceRecognitionTrigger,
     OpenCVCameraAdapter,
@@ -27,6 +28,28 @@ def _person(bbox, *, body=0.2, face=0.0, confidence=0.9):
         "face_area_ratio": face,
         "conf": confidence,
     }
+
+
+def test_default_vision_configuration_requires_fp16_tensorrt_engines():
+    camera = load_config()["camera"]
+
+    assert camera["accelerator"] == "tensorrt"
+    assert camera["tensorrt_required"] is True
+    assert camera["face_backend"] == "tensorrt"
+    assert camera["gesture_backend"] == "tensorrt"
+    for name in (
+        "yolo_model",
+        "face_detector_model",
+        "face_landmarker_engine",
+        "hand_detector_engine",
+        "hand_landmarker_engine",
+        "gesture_embedder_engine",
+        "gesture_classifier_engine",
+        "hsemotion_model",
+    ):
+        path = Path(camera[name])
+        assert path.suffix == ".engine"
+        assert path.is_file(), name
 
 
 def test_primary_user_selection_and_distance_use_face_area():

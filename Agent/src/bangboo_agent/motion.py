@@ -26,6 +26,8 @@ JOINT_LIMITS = np.array([
     (-0.3490658504, 1.3089969390), (-0.8726646260, 0.6108652382),
     (-1.3089969390, 0.3490658504),
 ], dtype=np.float64)
+HEAD_JOINT_NAMES = ("pitch_link", "roll_link", "yaw_link")
+HEAD_JOINT_INDICES = tuple(JOINT_NAMES.index(name) for name in HEAD_JOINT_NAMES)
 YAW_INDEX = JOINT_NAMES.index("yaw_link")
 ENVIRONMENT_YAW_NEUTRAL_RADIANS = math.radians(0.25)
 ENVIRONMENT_MOTION_VARIATION_CODES = frozenset({
@@ -375,6 +377,172 @@ def load_bvh(path: str | Path, reference: dict | None = None) -> dict:
     return {"targets": clipped, "fps": 1.0 / frame_time,
             "duration": len(frames) * frame_time,
             "clipped_frames": int(np.any(clipped != targets, axis=1).sum()), "path": path}
+
+
+def authored_head_angular_speed_statistics(library: ActionLibrary) -> dict:
+    """Measure composite head speed on authored, clip-internal BVH edges.
+
+    Loop seams and boundaries between clips are deliberately excluded.  They
+    are runtime discontinuities that the final limiter must tame, not evidence
+    that an animator intended an arbitrarily fast head movement.
+    """
+    speeds: list[np.ndarray] = []
+    peak_speed = -1.0
+    peak = None
+    head_indices = np.asarray(HEAD_JOINT_INDICES)
+    for code, assets in sorted(library.actions.items()):
+        for motion_index, path in enumerate(assets.motions):
+            motion = library.motion(path)
+            targets = np.asarray(motion["targets"], dtype=np.float64)
+            if len(targets) < 2:
+                continue
+            deltas = np.diff(targets[:, head_indices], axis=0)
+            edge_speeds = np.rad2deg(np.linalg.norm(deltas, axis=1)) * float(
+                motion["fps"]
+            )
+            speeds.append(edge_speeds)
+            local_peak_index = int(np.argmax(edge_speeds))
+            local_peak = float(edge_speeds[local_peak_index])
+            if local_peak > peak_speed:
+                peak_speed = local_peak
+                peak = {
+                    "peak_action_code": code,
+                    "peak_phase": assets.phases[motion_index],
+                    "peak_motion_path": str(path),
+                    "peak_from_frame": local_peak_index,
+                    "peak_to_frame": local_peak_index + 1,
+                }
+    if not speeds or peak is None:
+        raise ValueError("action library contains no adjacent BVH head frames")
+    all_speeds = np.concatenate(speeds)
+    return {
+        "edge_count": int(all_speeds.size),
+        "peak_degrees_per_second": peak_speed,
+        "percentile_99_9_degrees_per_second": float(
+            np.percentile(all_speeds, 99.9)
+        ),
+        **peak,
+    }
+
+
+class HeadAngularVelocityLimiter:
+    """Hard-limit the final pitch/roll/yaw joint-space velocity vector."""
+
+    SAFETY_BYPASS_CODES = frozenset({"COMMAND_STOP", "SAFETY_OVERRIDE"})
+
+    def __init__(
+        self,
+        *,
+        max_speed_degrees_per_second: float,
+        nominal_step_seconds: float,
+        max_step_seconds: float,
+        authored_statistics: dict | None = None,
+    ):
+        max_speed = float(max_speed_degrees_per_second)
+        nominal_step = float(nominal_step_seconds)
+        max_step = float(max_step_seconds)
+        if not math.isfinite(max_speed) or max_speed <= 0.0:
+            raise ValueError("head maximum angular speed must be finite and positive")
+        if not math.isfinite(nominal_step) or nominal_step <= 0.0:
+            raise ValueError("head limiter nominal step must be finite and positive")
+        if not math.isfinite(max_step) or max_step <= 0.0:
+            raise ValueError("head limiter maximum step must be finite and positive")
+        self.max_speed_degrees_per_second = max_speed
+        self.max_speed_radians_per_second = math.radians(max_speed)
+        self.nominal_step_seconds = nominal_step
+        self.max_step_seconds = max_step
+        self.authored_statistics = dict(authored_statistics or {})
+        self._last_pose = np.zeros(len(JOINT_NAMES), dtype=np.float64)
+        self._last_at: float | None = None
+
+    @staticmethod
+    def _speed(delta_norm: float, seconds: float) -> float | None:
+        if delta_norm <= 1e-15:
+            return 0.0
+        if seconds <= 0.0:
+            return None
+        return math.degrees(delta_norm) / seconds
+
+    def apply(
+        self,
+        requested: np.ndarray,
+        now: float,
+        *,
+        action_code: str | None,
+    ) -> tuple[np.ndarray, dict]:
+        target = np.asarray(requested, dtype=np.float64)
+        timestamp = float(now)
+        if target.shape != (len(JOINT_NAMES),) or not np.isfinite(target).all():
+            raise ValueError("head limiter expects one finite seven-joint pose")
+        if not math.isfinite(timestamp):
+            raise ValueError("head limiter expects a finite timestamp")
+        target = target.copy()
+        head_indices = np.asarray(HEAD_JOINT_INDICES)
+        target[head_indices] = np.clip(
+            target[head_indices],
+            JOINT_LIMITS[head_indices, 0],
+            JOINT_LIMITS[head_indices, 1],
+        )
+
+        if self._last_at is None:
+            elapsed = self.nominal_step_seconds
+        else:
+            elapsed = max(timestamp - self._last_at, 0.0)
+        effective_step = min(elapsed, self.max_step_seconds)
+        previous = self._last_pose
+        requested_delta = target[head_indices] - previous[head_indices]
+        requested_delta_norm = float(np.linalg.norm(requested_delta))
+        bypassed = str(action_code or "") in self.SAFETY_BYPASS_CODES
+
+        output = target.copy()
+        limited = False
+        reason = "safety_bypass" if bypassed else "within_limit"
+        if not bypassed:
+            maximum_delta = self.max_speed_radians_per_second * effective_step
+            if requested_delta_norm > maximum_delta + 1e-15:
+                limited = True
+                reason = "angular_speed"
+                scale = maximum_delta / requested_delta_norm
+                output[head_indices] = previous[head_indices] + requested_delta * scale
+
+        output_delta_norm = float(
+            np.linalg.norm(output[head_indices] - previous[head_indices])
+        )
+        requested_speed = self._speed(requested_delta_norm, effective_step)
+        output_speed = self._speed(output_delta_norm, effective_step)
+        self._last_pose = output.copy()
+        if self._last_at is None or timestamp >= self._last_at:
+            self._last_at = timestamp
+
+        state = {
+            "enabled": True,
+            "action_code": str(action_code) if action_code is not None else None,
+            "limited": limited,
+            "bypassed": bypassed,
+            "reason": reason,
+            "coordinate_system": "pitch_roll_yaw_joint_velocity_vector",
+            "max_angular_speed_degrees_per_second": (
+                self.max_speed_degrees_per_second
+            ),
+            "elapsed_seconds": round(elapsed, 6),
+            "effective_step_seconds": round(effective_step, 6),
+            "requested_angular_speed_degrees_per_second": (
+                round(requested_speed, 4) if requested_speed is not None else None
+            ),
+            "output_angular_speed_degrees_per_second": (
+                round(output_speed, 4) if output_speed is not None else None
+            ),
+            "requested_head_degrees": [
+                round(math.degrees(float(value)), 4)
+                for value in target[head_indices]
+            ],
+            "output_head_degrees": [
+                round(math.degrees(float(value)), 4)
+                for value in output[head_indices]
+            ],
+            "authored_reference": self.authored_statistics,
+        }
+        return output, state
 
 
 def _frame_speed_degrees(targets: np.ndarray, fps: float, cyclic: bool) -> np.ndarray:
@@ -770,7 +938,6 @@ class MotionPlayer:
     def sample(self, now: float) -> dict:
         terminal_hold_seconds = 0.0
         frame_count = 0
-        motion_blend_weight = 1.0
         if self.code in {None, "SAFETY_OVERRIDE", "COMMAND_STOP"}:
             pose, phase, frame, fps, path = np.zeros(7), "safe", 0, 100.0, None
             frame_position = 0.0
@@ -827,6 +994,7 @@ class MotionPlayer:
         pose = self._apply_environment_motion_variation(pose)
         pose, overlay = self.idle_overlay.apply(
             self.code, path, frame_position, pose, now, terminal_hold_seconds)
+        motion_blend_weight = 1.0
         if now - self.blend_at < self.blend_seconds and self.blend_seconds > 0:
             ratio = np.clip((now - self.blend_at) / self.blend_seconds, 0.0, 1.0)
             smooth = ratio * ratio * (3.0 - 2.0 * ratio)
@@ -838,15 +1006,11 @@ class MotionPlayer:
                 "frame": int(frame), "frame_count": int(frame_count), "fps": float(fps),
                 "motion_path": str(path) if path else None, "joints": self.last_pose.copy(),
                 "motion_blend_weight": motion_blend_weight,
+                "environment_motion": self._environment_motion.as_dict(),
                 **overlay}
 
     def commit_output_pose(self, pose: np.ndarray) -> None:
-        """Remember the actual displayed pose after caller-side overlays.
-
-        Action activation uses ``last_pose`` as its blend origin. Committing
-        spatial attention here keeps the next action continuous with what the
-        robot was physically displaying, rather than with the unmodified BVH.
-        """
+        """Use the actual post-attention pose as the next blend origin."""
         value = np.asarray(pose, dtype=np.float64)
         if value.shape != (len(JOINT_NAMES),) or not np.isfinite(value).all():
             raise ValueError("output pose must contain seven finite joint values")

@@ -8,8 +8,13 @@ import time
 
 import numpy as np
 
-from ..asr import AsyncSenseVoice, UtteranceSegmenter, _install_torchaudio_compat
+from ..asr import (
+    AsyncParaformerASR,
+    StreamingUtteranceBuffer,
+    _install_torchaudio_compat,
+)
 from ..ipc import put_latest
+from .remote_audio_sender import RemoteAudioSender
 
 
 def neutral_state(status: str = "disabled", error: str | None = None, counters: dict | None = None) -> dict:
@@ -32,7 +37,7 @@ def neutral_state(status: str = "disabled", error: str | None = None, counters: 
 
 
 class VadEnergyGate:
-    """Skip neural VAD on clear silence while preserving active speech."""
+    """Compatibility utility retained for diagnostics and existing tests."""
 
     def __init__(self, *, enabled: bool = True, min_rms: float = 0.006,
                  max_rms: float = 0.015, noise_multiplier: float = 2.0,
@@ -47,7 +52,10 @@ class VadEnergyGate:
 
     @property
     def threshold(self) -> float:
-        return min(self.max_rms, max(self.min_rms, self.noise_rms * self.noise_multiplier))
+        return min(
+            self.max_rms,
+            max(self.min_rms, self.noise_rms * self.noise_multiplier),
+        )
 
     def should_run(self, rms: float, now: float, speaking: bool = False) -> bool:
         if not self.enabled or speaking:
@@ -154,7 +162,7 @@ def _legacy_state(status: str, error: str | None, counters: dict, continuous: di
         "rms_normalized": round(rms, 6),
         "vad_probability": round(vad_probability, 4),
         "clipping_ratio": round(clipping_ratio, 4),
-        "recognizer": "legacy_silero_sensevoice_bge",
+        "recognizer": "silero_paraformer_seaco_bge",
     })
     if asr_info is not None:
         state.update({
@@ -173,7 +181,39 @@ def _legacy_state(status: str, error: str | None, counters: dict, continuous: di
     }
 
 
-def audio_worker(config: dict, output_queue, stop_event) -> None:
+def _apply_asr_results(
+    continuous: dict,
+    counters: dict,
+    results: list[dict],
+    now: float,
+    last_result_at: float | None,
+) -> float | None:
+    """Apply partial display text and final one-shot semantics separately."""
+    for result in results:
+        if not result["final"]:
+            continuous["asr_text"] = result["text"]
+            continue
+        last_result_at = now
+        continuous.update({
+            "asr_text": result["text"],
+            "speech_emotion": result["emotion"],
+            "keyword": result["keyword"],
+            "semantic_intent": result["intent"],
+            "semantic_intent_confidence": result["intent_confidence"],
+            "speech_directed_to_robot": "unknown",
+            "asr_latency_seconds": result["latency_seconds"],
+            "asr_audio_seconds": result["audio_seconds"],
+        })
+        if result["keyword"] != "none":
+            counters["keyword_just_detected"] += 1
+        if result["intent"] == "command_stop":
+            counters["command_stop_just_detected"] += 1
+        if result["intent"] == "environmental_play":
+            counters["environmental_play_just_detected"] += 1
+    return last_result_at
+
+
+def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | None = None) -> None:
     if not config["enabled"]:
         put_latest(output_queue, neutral_state())
         stop_event.wait()
@@ -191,17 +231,31 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
 
     torch.set_num_threads(max(1, int(config.get("vad_threads", 1))))
     vad_model = load_silero_vad()
-    vad_gate = VadEnergyGate(
-        enabled=config.get("vad_energy_gate_enabled", True),
-        min_rms=config.get("vad_energy_min_rms", 0.006),
-        max_rms=config.get("vad_energy_max_rms", 0.015),
-        noise_multiplier=config.get("vad_energy_noise_multiplier", 2.0),
-        hangover_seconds=config.get("vad_energy_hangover_seconds", 0.35),
-    )
     endpoint = legacy.SpeechEndpointDetector()
     loud_detector = legacy.LoudNoiseDetector()
     beat_detector = legacy.BeatDetector()
-    recognizer = AsyncSenseVoice(config) if config.get("asr_enabled", True) else None
+    recognizer = (
+        AsyncParaformerASR(config) if config.get("asr_enabled", True) else None
+    )
+    remote_sender = RemoteAudioSender(remote_config or {})
+    try:
+        remote_sender.start()
+    except Exception as error:
+        print(
+            f"Remote audio output unavailable: {type(error).__name__}: {error}",
+            flush=True,
+        )
+
+    def publish(value: dict) -> None:
+        put_latest(output_queue, value)
+        remote_sender.submit(value)
+
+    utterance_buffer = StreamingUtteranceBuffer(
+        legacy.SAMPLE_RATE,
+        legacy.FRAME_SIZE,
+        int(config.get("asr_pre_roll_ms", 500)),
+    )
+    active_utterance_id: int | None = None
 
     counters = {
         "loud_noise": 0,
@@ -222,8 +276,6 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
         "asr_error": None,
         "asr_latency_seconds": None,
         "asr_audio_seconds": None,
-        "vad_backend": "silero_cpu_energy_gated",
-        "vad_energy_gated": False,
     }
     last_result_at: float | None = None
     frame_bytes = legacy.FRAME_SIZE * 2
@@ -260,12 +312,14 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
 
                         if clipping_ratio > float(config["clipping_ratio_limit"]):
                             endpoint = legacy.SpeechEndpointDetector()
+                            utterance_buffer.reset(clear_pre_roll=True)
+                            active_utterance_id = None
                             continuous["speech_detected"] = False
                             continuous["beat_detected"] = False
                             info = recognizer.info() if recognizer is not None else {
                                 "status": "disabled", "error": None, "dropped": 0,
                             }
-                            put_latest(output_queue, _legacy_state(
+                            publish(_legacy_state(
                                 "degraded",
                                 f"input clipping ratio {clipping_ratio:.3f} exceeds "
                                 f"{float(config['clipping_ratio_limit']):.3f}",
@@ -281,17 +335,10 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                         beat = bool(beat_detector.update(frame, now))
                         continuous["beat_detected"] = beat
 
-                        run_vad = vad_gate.should_run(
-                            rms, now, speaking=endpoint.state == "SPEAKING"
-                        )
-                        continuous["vad_energy_gated"] = not run_vad
-                        if run_vad:
-                            with torch.inference_mode():
-                                speech_probability = float(
-                                    vad_model(torch.from_numpy(frame), legacy.SAMPLE_RATE).item()
-                                )
-                        else:
-                            speech_probability = 0.0
+                        with torch.inference_mode():
+                            speech_probability = float(
+                                vad_model(torch.from_numpy(frame), legacy.SAMPLE_RATE).item()
+                            )
                         is_speech_raw = speech_probability >= legacy.VAD_THRESHOLD
                         event = endpoint.update(
                             frame,
@@ -302,31 +349,46 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                             "speech_start", "speech_continue"
                         }
 
+                        transition = utterance_buffer.update(frame, event)
+                        if recognizer is not None and transition is not None:
+                            transition_kind, transition_audio = transition
+                            if transition_kind == "start":
+                                active_utterance_id = recognizer.start(transition_audio)
+                                last_result_at = None
+                                continuous.update({
+                                    "asr_text": "",
+                                    "speech_emotion": "unknown",
+                                    "keyword": "none",
+                                    "semantic_intent": "unknown",
+                                    "semantic_intent_confidence": 0.0,
+                                    "asr_latency_seconds": None,
+                                    "asr_audio_seconds": None,
+                                })
+                            elif (
+                                transition_kind == "feed"
+                                and active_utterance_id is not None
+                            ):
+                                recognizer.feed(active_utterance_id, transition_audio)
+                            elif (
+                                transition_kind == "final"
+                                and active_utterance_id is not None
+                            ):
+                                recognizer.finish(
+                                    active_utterance_id, transition_audio
+                                )
+                                active_utterance_id = None
+
                         if event in {"speech_end", "speech_end_forced"}:
                             continuous["speech_detected"] = False
-                            if recognizer is not None:
-                                recognizer.submit(endpoint.get_buffered_audio())
 
                         if recognizer is not None:
-                            result = recognizer.poll()
-                            if result is not None:
-                                last_result_at = now
-                                continuous.update({
-                                    "asr_text": result["text"],
-                                    "speech_emotion": result["emotion"],
-                                    "keyword": result["keyword"],
-                                    "semantic_intent": result["intent"],
-                                    "semantic_intent_confidence": result["intent_confidence"],
-                                    "speech_directed_to_robot": "unknown",
-                                    "asr_latency_seconds": result["latency_seconds"],
-                                    "asr_audio_seconds": result["audio_seconds"],
-                                })
-                                if result["keyword"] != "none":
-                                    counters["keyword_just_detected"] += 1
-                                if result["intent"] == "command_stop":
-                                    counters["command_stop_just_detected"] += 1
-                                if result["intent"] == "environmental_play":
-                                    counters["environmental_play_just_detected"] += 1
+                            last_result_at = _apply_asr_results(
+                                continuous,
+                                counters,
+                                recognizer.poll_all(),
+                                now,
+                                last_result_at,
+                            )
 
                             info = recognizer.info()
                             continuous["asr_status"] = info["status"]
@@ -347,7 +409,7 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                             info = {"status": "disabled", "error": None, "dropped": 0}
 
                         if now >= next_publish or is_loud:
-                            put_latest(output_queue, _legacy_state(
+                            publish(_legacy_state(
                                 "ok", None, counters, continuous, rms=rms,
                                 vad_probability=speech_probability,
                                 clipping_ratio=clipping_ratio, asr_info=info,
@@ -355,11 +417,13 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                             next_publish = now + publish_period
             except Exception as error:
                 endpoint = legacy.SpeechEndpointDetector()
+                utterance_buffer.reset(clear_pre_roll=True)
+                active_utterance_id = None
                 continuous["speech_detected"] = False
                 info = recognizer.info() if recognizer is not None else {
                     "status": "disabled", "error": None, "dropped": 0,
                 }
-                put_latest(output_queue, _legacy_state(
+                publish(_legacy_state(
                     "reconnecting", f"{type(error).__name__}: {error}",
                     counters, continuous, asr_info=info,
                 ))
@@ -373,5 +437,6 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                     except subprocess.TimeoutExpired:
                         process.kill()
     finally:
+        remote_sender.close()
         if recognizer is not None:
             recognizer.close()

@@ -51,6 +51,20 @@ class Supervisor:
         self.identity_queue = self.context.Queue(maxsize=1)
         self.relationship_queue = self.context.Queue(maxsize=256)
         self.profile_result_queue = self.context.Queue(maxsize=1)
+        if config.get("_audio_only", False):
+            self.specs = [
+                ProcessSpec(
+                    "line-c-audio",
+                    audio_worker,
+                    (
+                        config["audio_input"],
+                        self.audio_queue,
+                        self.stop_event,
+                        config.get("remote_audio_output", {}),
+                    ),
+                )
+            ]
+            return
         self.specs = [
             ProcessSpec(
                 "user-profile-service",
@@ -65,9 +79,11 @@ class Supervisor:
             ),
             ProcessSpec("line-b-camera", camera_worker,
                         (config, self.camera_queue, self.video_queue,
-                         self.identity_queue, self.profile_result_queue, self.stop_event)),
+                         self.identity_queue, self.profile_result_queue, self.stop_event,
+                         config.get("remote_vision_output", {}))),
             ProcessSpec("line-c-audio", audio_worker,
-                        (config["audio_input"], self.audio_queue, self.stop_event)),
+                        (config["audio_input"], self.audio_queue, self.stop_event,
+                         config.get("remote_audio_output", {}))),
             ProcessSpec("line-d-physical", physical_worker,
                         (config["physical_input"], self.physical_queue, self.stop_event)),
             ProcessSpec("perception-coordinator", coordinator_worker,

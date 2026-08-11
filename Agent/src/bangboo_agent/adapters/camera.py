@@ -11,13 +11,58 @@ import sys
 import threading
 import time
 import uuid
+
+from .remote_vision_sender import RemoteVisionSender
 from collections import deque
 
+from ..face_reid import AsyncFaceReidentifier
 from ..ipc import drain_latest, put_latest
 
 
 class CameraFrameError(RuntimeError):
     """A recoverable camera-source failure that must not reload ML models."""
+
+
+class FaceRecognitionTrigger:
+    """Gate SFace work on meaningful primary-face appearance events."""
+
+    def __init__(self, face_loss_seconds: float = 0.5, retry_seconds: float = 1.0):
+        self.face_loss_seconds = max(0.0, float(face_loss_seconds))
+        self.retry_seconds = max(0.1, float(retry_seconds))
+        self.identity_version: int | None = None
+        self.last_face_seen_at: float | None = None
+        self.last_attempt_at = float("-inf")
+        self.armed = True
+
+    def should_attempt(
+        self, *, face_visible: bool, identity_version: int, monotonic_at: float
+    ) -> bool:
+        now = float(monotonic_at)
+        if identity_version != self.identity_version:
+            self.identity_version = identity_version
+            self.last_face_seen_at = None
+            self.last_attempt_at = float("-inf")
+            self.armed = True
+
+        if not face_visible:
+            if (
+                self.last_face_seen_at is not None
+                and now - self.last_face_seen_at >= self.face_loss_seconds
+            ):
+                self.last_face_seen_at = None
+                self.last_attempt_at = float("-inf")
+                self.armed = True
+            return False
+
+        self.last_face_seen_at = now
+        if not self.armed or now - self.last_attempt_at < self.retry_seconds:
+            return False
+        self.last_attempt_at = now
+        return True
+
+    def record_result(self, succeeded: bool) -> None:
+        if succeeded:
+            self.armed = False
 
 
 class VisionPerformance:
@@ -199,54 +244,6 @@ def _device_candidates(value) -> list[int | str]:
     return indices or [0, 1, 2, 3]
 
 
-class FaceRecognitionTrigger:
-    """Gate SFace work on meaningful primary-face appearance events."""
-
-    def __init__(self, face_loss_seconds: float = 0.5, retry_seconds: float = 1.0):
-        self.face_loss_seconds = max(0.0, float(face_loss_seconds))
-        self.retry_seconds = max(0.1, float(retry_seconds))
-        self.identity_version: int | None = None
-        self.last_face_seen_at: float | None = None
-        self.last_attempt_at = float("-inf")
-        self.armed = True
-
-    def should_attempt(
-        self,
-        *,
-        face_visible: bool,
-        identity_version: int,
-        monotonic_at: float,
-    ) -> bool:
-        if identity_version != self.identity_version:
-            self.identity_version = identity_version
-            self.last_face_seen_at = None
-            self.last_attempt_at = float("-inf")
-            self.armed = True
-
-        if not face_visible:
-            if (
-                self.last_face_seen_at is not None
-                and monotonic_at - self.last_face_seen_at >= self.face_loss_seconds
-            ):
-                self.last_face_seen_at = None
-                self.last_attempt_at = float("-inf")
-                self.armed = True
-            return False
-
-        self.last_face_seen_at = monotonic_at
-        if (
-            not self.armed
-            or monotonic_at - self.last_attempt_at < self.retry_seconds
-        ):
-            return False
-        self.last_attempt_at = monotonic_at
-        return True
-
-    def record_result(self, succeeded: bool) -> None:
-        if succeeded:
-            self.armed = False
-
-
 class YoloInferenceWorker:
     """Original Bombu single-slot asynchronous YOLO subprocess."""
 
@@ -334,14 +331,18 @@ class YoloInferenceWorker:
         process = self._process
         if process is None:
             return
+        # Replace any pending latest-only request with the stop sentinel.  A
+        # full queue previously prevented the sentinel from being delivered,
+        # forcing the supervisor to kill the process during CUDA teardown.
+        try:
+            while True:
+                self._requests.get_nowait()
+        except queue.Empty:
+            pass
         try:
             self._requests.put_nowait(None)
         except queue.Full:
-            try:
-                self._requests.get_nowait()
-                self._requests.put_nowait(None)
-            except queue.Empty:
-                pass
+            pass
         self._io_thread.join(timeout=3.0)
         if process.poll() is None:
             if process.stdin is not None:
@@ -363,6 +364,8 @@ class RosImageCapture:
 
     def __init__(self, topic: str, timeout_seconds: float = 3.0):
         import rclpy
+        from rclpy.context import Context
+        from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
         from rclpy.signals import SignalHandlerOptions
@@ -377,13 +380,23 @@ class RosImageCapture:
         self.frame_received_monotonic = None
         self.last_read_sequence = 0
         self.closed = False
-        rclpy.init(args=None, signal_handler_options=SignalHandlerOptions.NO)
-        self.node = Node("bangboo_agent_camera_input")
+        # Use a private context.  The camera worker is intentionally allowed to
+        # tear down and recreate this adapter after a stream timeout; Jazzy's
+        # default global context cannot be initialized again after shutdown.
+        self.context = Context()
+        rclpy.init(
+            args=None,
+            context=self.context,
+            signal_handler_options=SignalHandlerOptions.NO,
+        )
+        self.node = Node("bangboo_agent_camera_input", context=self.context)
         self.subscription = self.node.create_subscription(
             Image, topic, self._on_image, qos_profile_sensor_data
         )
+        self.executor = SingleThreadedExecutor(context=self.context)
+        self.executor.add_node(self.node)
         self.thread = threading.Thread(
-            target=rclpy.spin, args=(self.node,), name="ros-camera-input", daemon=True
+            target=self.executor.spin, name="ros-camera-input", daemon=True
         )
         self.thread.start()
 
@@ -446,9 +459,11 @@ class RosImageCapture:
         self.closed = True
         with self.condition:
             self.condition.notify_all()
-        self.rclpy.shutdown(context=self.node.context)
+        self.executor.shutdown(timeout_sec=1.0)
         self.thread.join(timeout=1.0)
+        self.executor.remove_node(self.node)
         self.node.destroy_node()
+        self.rclpy.shutdown(context=self.context)
 
 
 class OpenCVCameraAdapter:
@@ -500,48 +515,37 @@ class OpenCVCameraAdapter:
         self.identity_heartbeat_seconds = 0.5
         self.latest_profile_result: dict | None = None
         self.profile_received_at = 0.0
+        self.recognition_interval = max(
+            0.1, float(profile_config.get("recognition_interval_seconds", 1.0))
+        )
         self.face_recognition_trigger = FaceRecognitionTrigger(
-            face_loss_seconds=float(
-                profile_config.get("recognition_face_loss_seconds", 0.5)
-            ),
-            retry_seconds=float(
-                profile_config.get(
-                    "recognition_retry_seconds",
-                    profile_config.get("recognition_interval_seconds", 1.0),
-                )
-            ),
+            retry_seconds=self.recognition_interval
         )
         self.profile_result_ttl = max(
             0.1, float(profile_config.get("result_ttl_seconds", 2.0))
         )
         legacy.ensure_gesture_recognizer_model(config["gesture_recognizer_model"])
+        tensorrt_required = bool(config.get("tensorrt_required", False))
         self.face_backend = "mediapipe"
         self.face_landmarker = None
         self.face_scout_landmarker = None
         if config.get("face_backend") == "tensorrt":
             try:
                 from .tensorrt_face import TensorRTFaceLandmarker
-                face_landmarker = TensorRTFaceLandmarker(
+
+                landmarker = TensorRTFaceLandmarker(
                     config["face_detector_model"],
                     config["face_landmarker_engine"],
                     legacy.FACE_MIN_DETECTION_CONFIDENCE,
                     legacy.FACE_MIN_PRESENCE_CONFIDENCE,
                 )
-                self.face_landmarker = face_landmarker
-                self.face_scout_landmarker = face_landmarker
+                self.face_landmarker = landmarker
+                self.face_scout_landmarker = landmarker
                 self.face_backend = "tensorrt"
-                print(
-                    "FaceLandmarker backend=tensorrt "
-                    f"detector={config['face_detector_model']} "
-                    f"landmarks={config['face_landmarker_engine']} device=Orin",
-                    flush=True,
-                )
             except Exception as error:
-                print(
-                    "FaceLandmarker TensorRT unavailable; falling back to MediaPipe: "
-                    f"{type(error).__name__}: {error}",
-                    flush=True,
-                )
+                if tensorrt_required:
+                    raise RuntimeError(f"TensorRT face initialization failed: {error}") from error
+                print(f"TensorRT face unavailable, using MediaPipe: {error}", flush=True)
         if self.face_landmarker is None:
             if not Path(config["face_landmarker_model"]).exists():
                 raise FileNotFoundError(config["face_landmarker_model"])
@@ -555,8 +559,8 @@ class OpenCVCameraAdapter:
                 min_face_presence_confidence=legacy.FACE_MIN_PRESENCE_CONFIDENCE,
                 min_tracking_confidence=legacy.FACE_MIN_TRACKING_CONFIDENCE,
             )
-            self.face_landmarker = legacy.mp_vision.FaceLandmarker.create_from_options(
-                face_options
+            self.face_landmarker = (
+                legacy.mp_vision.FaceLandmarker.create_from_options(face_options)
             )
             face_scout_options = legacy.mp_vision.FaceLandmarkerOptions(
                 base_options=legacy.mp_tasks.BaseOptions(
@@ -567,14 +571,18 @@ class OpenCVCameraAdapter:
                 min_face_detection_confidence=legacy.FACE_MIN_DETECTION_CONFIDENCE,
                 min_face_presence_confidence=legacy.FACE_MIN_PRESENCE_CONFIDENCE,
             )
-            self.face_scout_landmarker = legacy.mp_vision.FaceLandmarker.create_from_options(
-                face_scout_options
+            self.face_scout_landmarker = (
+                legacy.mp_vision.FaceLandmarker.create_from_options(
+                    face_scout_options
+                )
             )
+
         self.gesture_backend = "mediapipe"
         self.gesture_recognizer = None
         if config.get("gesture_backend") == "tensorrt":
             try:
                 from .tensorrt_gesture import TensorRTGestureRecognizer
+
                 self.gesture_recognizer = TensorRTGestureRecognizer(
                     config["hand_detector_engine"],
                     config["hand_landmarker_engine"],
@@ -584,18 +592,10 @@ class OpenCVCameraAdapter:
                     legacy.HAND_GESTURE_MIN_HAND_PRESENCE_CONFIDENCE,
                 )
                 self.gesture_backend = "tensorrt"
-                print(
-                    "GestureRecognizer backend=tensorrt "
-                    f"detector={config['hand_detector_engine']} "
-                    f"landmarks={config['hand_landmarker_engine']} device=Orin",
-                    flush=True,
-                )
             except Exception as error:
-                print(
-                    "GestureRecognizer TensorRT unavailable; falling back to MediaPipe: "
-                    f"{type(error).__name__}: {error}",
-                    flush=True,
-                )
+                if tensorrt_required:
+                    raise RuntimeError(f"TensorRT gesture initialization failed: {error}") from error
+                print(f"TensorRT gesture unavailable, using MediaPipe: {error}", flush=True)
         if self.gesture_recognizer is None:
             gesture_options = legacy.mp_vision.GestureRecognizerOptions(
                 base_options=legacy.mp_tasks.BaseOptions(
@@ -603,12 +603,18 @@ class OpenCVCameraAdapter:
                 ),
                 running_mode=legacy.mp_vision.RunningMode.VIDEO,
                 num_hands=1,
-                min_hand_detection_confidence=legacy.HAND_GESTURE_MIN_HAND_DETECTION_CONFIDENCE,
-                min_hand_presence_confidence=legacy.HAND_GESTURE_MIN_HAND_PRESENCE_CONFIDENCE,
+                min_hand_detection_confidence=(
+                    legacy.HAND_GESTURE_MIN_HAND_DETECTION_CONFIDENCE
+                ),
+                min_hand_presence_confidence=(
+                    legacy.HAND_GESTURE_MIN_HAND_PRESENCE_CONFIDENCE
+                ),
                 min_tracking_confidence=legacy.HAND_GESTURE_MIN_TRACKING_CONFIDENCE,
             )
-            self.gesture_recognizer = legacy.mp_vision.GestureRecognizer.create_from_options(
-                gesture_options
+            self.gesture_recognizer = (
+                legacy.mp_vision.GestureRecognizer.create_from_options(
+                    gesture_options
+                )
             )
 
         self.tracker = legacy.PrimaryUserTracker()
@@ -621,13 +627,8 @@ class OpenCVCameraAdapter:
             self.gesture_recognizer,
             1.0 / max(0.1, float(config.get("gesture_fps", 5.0))),
         )
-        self.face_embedding = (
-            legacy.FaceEmbeddingExtractor(
-                model_name=str(profile_config.get("recognition_model", "SFace")),
-                fallback_detector=str(
-                    profile_config.get("fallback_detector", "centerface")
-                ),
-            )
+        self.face_reid = (
+            AsyncFaceReidentifier(profile_config)
             if self.profile_enabled
             else None
         )
@@ -638,7 +639,6 @@ class OpenCVCameraAdapter:
         self.started_at = time.time()
         self.last_timestamp_ms = -1
         self.capture = None
-        self.capture_backend = None
         self.device = None
         self.yolo_worker = YoloInferenceWorker(
             str(config["yolo_model"]),
@@ -731,10 +731,11 @@ class OpenCVCameraAdapter:
         *,
         primary_present: bool,
         face_area_ratio: float,
-        embedding,
         face_jpeg: bytes | None,
         monotonic_at: float,
         captured_at: float,
+        embedding=None,
+        embeddings=None,
     ) -> str:
         session_id = self._session_id()
         state_changed = (
@@ -743,6 +744,7 @@ class OpenCVCameraAdapter:
         )
         should_publish = (
             embedding is not None
+            or bool(embeddings)
             or face_jpeg is not None
             or state_changed
             or monotonic_at - self.last_identity_publish_at
@@ -759,7 +761,12 @@ class OpenCVCameraAdapter:
             "monotonic_at": monotonic_at,
             "captured_at": captured_at,
         }
-        if embedding is not None:
+        if embeddings:
+            message["embeddings"] = {
+                str(pipeline): [float(value) for value in vector]
+                for pipeline, vector in embeddings.items()
+            }
+        elif embedding is not None:
             message["embedding"] = [float(value) for value in embedding]
         if face_jpeg is not None:
             message["face_jpeg"] = face_jpeg
@@ -820,49 +827,13 @@ class OpenCVCameraAdapter:
             raise RuntimeError(f"no ROS image received from {topic}")
         cv2 = self.cv2
         for candidate in _device_candidates(self.config["device"]):
-            if self.config.get("capture_backend") == "nvmm":
-                device = (
-                    f"/dev/video{candidate}"
-                    if isinstance(candidate, int)
-                    else str(candidate)
-                )
-                width = int(self.config.get("capture_width", 640))
-                height = int(self.config.get("capture_height", 480))
-                fps = int(self.config.get("capture_fps", 30))
-                pipeline = (
-                    f"v4l2src device={device} io-mode=2 ! "
-                    f"video/x-raw,format=YUY2,width={width},height={height},"
-                    f"framerate={fps}/1 ! "
-                    "nvvidconv compute-hw=VIC ! "
-                    f"video/x-raw(memory:NVMM),format=BGRx,width={width},height={height} ! "
-                    "nvvidconv compute-hw=GPU ! "
-                    f"video/x-raw,format=BGR,width={width},height={height} ! "
-                    "appsink drop=true max-buffers=1 sync=false"
-                )
-                capture = cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
-                backend = "gstreamer_nvmm_vic_gpu"
-            else:
-                capture = cv2.VideoCapture(candidate)
-                backend = "opencv"
+            capture = cv2.VideoCapture(candidate)
             if capture.isOpened():
                 ok, _ = capture.read()
                 if ok:
                     self.capture, self.device = capture, candidate
-                    self.capture_backend = backend
-                    print(
-                        f"Camera capture backend={backend} device={candidate}",
-                        flush=True,
-                    )
                     return
             capture.release()
-        if (
-            self.config.get("capture_backend") == "nvmm"
-            and self.config.get("nvmm_required", True)
-        ):
-            raise RuntimeError(
-                f"NVMM camera pipeline unavailable for "
-                f"{_device_candidates(self.config['device'])}"
-            )
         raise RuntimeError(f"no usable camera from {_device_candidates(self.config['device'])}")
 
     def close(self) -> None:
@@ -870,9 +841,10 @@ class OpenCVCameraAdapter:
             self.capture.release()
             self.capture = None
         self.face_landmarker.close()
-        if self.face_scout_landmarker is not self.face_landmarker:
-            self.face_scout_landmarker.close()
+        self.face_scout_landmarker.close()
         self.gesture_recognizer.close()
+        if self.face_reid is not None:
+            self.face_reid.close()
         self.yolo_worker.close()
 
     def _orient(self, frame):
@@ -1089,8 +1061,29 @@ class OpenCVCameraAdapter:
         hand_gesture_score = 0.0
         head_pose = None
         face_bbox = None
-        face_embedding = None
+        face_embeddings = None
         face_jpeg = None
+
+        reid_result = (
+            self.face_reid.poll(self.tracker.identity_version)
+            if self.face_reid is not None
+            else None
+        )
+        if reid_result is not None:
+            face_embeddings = reid_result.embeddings or None
+            face_jpeg = reid_result.context.get("face_jpeg")
+            if "face_area_ratio" in reid_result.context:
+                primary_face_area_ratio = float(
+                    reid_result.context["face_area_ratio"]
+                )
+            required_pipelines = {
+                self.face_reid.sface_pipeline,
+                self.face_reid.arcface_pipeline,
+            }
+            self.face_recognition_trigger.record_result(
+                bool(face_embeddings)
+                and required_pipelines.issubset(face_embeddings)
+            )
 
         if primary is not None:
             crop_box = legacy.crop_primary_user_region(frame, primary["bbox"])
@@ -1123,7 +1116,7 @@ class OpenCVCameraAdapter:
                     cv2.line(cropped_display, head_pose["nose_2d"],
                              head_pose["direction_end_2d"], (0, 220, 255), 2)
                 if (
-                    self.face_embedding is not None
+                    self.face_reid is not None
                     and face_only_crop.size > 0
                     and self.face_recognition_trigger.should_attempt(
                         face_visible=True,
@@ -1134,20 +1127,29 @@ class OpenCVCameraAdapter:
                     eye_points = legacy.estimate_eye_centers_from_landmarks(
                         landmarks, crop_w, crop_h, offset_x=x1, offset_y=y1
                     )
-                    face_embedding = self.face_embedding.extract(
-                        face_only_crop, eye_points=eye_points
-                    )
-                    self.face_recognition_trigger.record_result(
-                        face_embedding is not None
-                    )
-                    if (
-                        face_embedding is not None
-                        and bool(self.profile_config.get("store_photos", False))
-                    ):
+                    request_jpeg = None
+                    if bool(self.profile_config.get("store_photos", False)):
                         ok, encoded = cv2.imencode(".jpg", face_only_crop)
                         if ok:
-                            face_jpeg = encoded.tobytes()
+                            request_jpeg = encoded.tobytes()
+                    precise_face_area_ratio = legacy.compute_area_ratio(
+                        face_bbox, frame_width, frame_height
+                    )
+                    self.face_reid.submit(
+                        face_only_crop,
+                        eye_points=eye_points,
+                        generation=self.tracker.identity_version,
+                        context={
+                            "face_area_ratio": precise_face_area_ratio,
+                            "face_jpeg": request_jpeg,
+                        },
+                    )
             else:
+                self.face_recognition_trigger.should_attempt(
+                    face_visible=False,
+                    identity_version=self.tracker.identity_version,
+                    monotonic_at=monotonic_now,
+                )
                 face_emotion = self.emotion.maybe_update(None, now)
                 eye_contact, head_pose = self.eye_contact.update(None, 0, 0, now)
 
@@ -1161,13 +1163,18 @@ class OpenCVCameraAdapter:
                     cropped_bgr, now, timestamp_ms
                 )
         else:
+            self.face_recognition_trigger.should_attempt(
+                face_visible=False,
+                identity_version=self.tracker.identity_version,
+                monotonic_at=monotonic_now,
+            )
             if is_occluded:
                 gesture = "cover_camera"
             hand_gesture, hand_gesture_score = self.hand_gesture.update(
                 None, now, timestamp_ms
             )
 
-        if face_bbox is None and self.face_embedding is not None:
+        if face_bbox is None and self.face_reid is not None:
             self.face_recognition_trigger.should_attempt(
                 face_visible=False,
                 identity_version=self.tracker.identity_version,
@@ -1207,7 +1214,7 @@ class OpenCVCameraAdapter:
         session_id = self._publish_identity_observation(
             primary_present=primary is not None,
             face_area_ratio=primary_face_area_ratio,
-            embedding=face_embedding,
+            embeddings=face_embeddings,
             face_jpeg=face_jpeg,
             monotonic_at=monotonic_now,
             captured_at=captured_at,
@@ -1243,19 +1250,36 @@ def camera_worker(
     identity_queue,
     profile_result_queue,
     stop_event,
+    remote_config: dict | None = None,
 ) -> None:
     camera_config = config["camera"]
     profile_config = config["user_library"]
+    remote_options = dict(remote_config or {})
+    remote_options.setdefault(
+        "snapshot",
+        str(Path(config["paths"]["runtime"]) / "remote_vision_output_snapshot.json"),
+    )
+    remote_sender = RemoteVisionSender(remote_options)
+    try:
+        remote_sender.start()
+    except Exception as error:
+        print(
+            f"Remote vision output unavailable: {type(error).__name__}: {error}",
+            flush=True,
+        )
+
+    def publish(value: dict) -> None:
+        put_latest(output_queue, value)
+        remote_sender.submit(value)
+
     if not camera_config["enabled"]:
-        put_latest(
-            output_queue,
-            neutral_state(
+        publish(neutral_state(
                 identity_status="disabled"
                 if not profile_config.get("enabled", False)
                 else "unknown"
-            ),
-        )
+            ))
         stop_event.wait()
+        remote_sender.close()
         return
     if camera_config["backend"] not in {"opencv", "ros2_image"}:
         raise ValueError(f"unsupported camera backend: {camera_config['backend']}")
@@ -1293,9 +1317,27 @@ def camera_worker(
             )
             adapter.open()
             delay = float(camera_config["reconnect_min_seconds"])
-            processing_fps = float(camera_config.get("processing_fps", 0.0))
-            processing_period = 1.0 / processing_fps if processing_fps > 0 else 0.0
-            next_frame_at = time.monotonic()
+
+            if camera_config.get("share_annotated_frames", True):
+                def publish_preview() -> None:
+                    while not stop_event.is_set() and not preview_stop.is_set():
+                        began = time.monotonic()
+                        try:
+                            packet = adapter.preview_packet()
+                            if packet is not None:
+                                put_latest(video_queue, packet)
+                        except Exception as error:
+                            adapter.performance.increment("single_frame_errors", error)
+                        preview_stop.wait(max(0.0, preview_period - (time.monotonic() - began)))
+
+                preview_thread = threading.Thread(
+                    target=publish_preview,
+                    name="bangboo-camera-preview",
+                    daemon=True,
+                )
+                preview_thread.start()
+
+            consecutive_frame_errors = 0
             while not stop_event.is_set():
                 began = time.monotonic()
                 try:
@@ -1307,7 +1349,7 @@ def camera_worker(
                         identity_status="pending" if profile_config.get("enabled", False) else "disabled",
                     )
                     degraded["meta"]["performance"] = adapter.performance.snapshot()
-                    put_latest(output_queue, degraded)
+                    publish(degraded)
                     adapter.reopen_capture()
                     consecutive_frame_errors = 0
                     continue
@@ -1320,7 +1362,7 @@ def camera_worker(
                         identity_status="pending" if profile_config.get("enabled", False) else "disabled",
                     )
                     degraded["meta"]["performance"] = adapter.performance.snapshot()
-                    put_latest(output_queue, degraded)
+                    publish(degraded)
                     if consecutive_frame_errors >= single_frame_error_limit:
                         raise RuntimeError(
                             f"vision failed {consecutive_frame_errors} consecutive frames: {error}"
@@ -1329,12 +1371,8 @@ def camera_worker(
                     continue
 
                 consecutive_frame_errors = 0
-                put_latest(output_queue, state)
-                if camera_config.get("share_annotated_frames", True):
-                    put_latest(video_queue, (state["meta"]["captured_at"], jpeg))
-                if processing_period > 0:
-                    next_frame_at = max(next_frame_at + processing_period, time.monotonic())
-                    stop_event.wait(max(0.0, next_frame_at - time.monotonic()))
+                publish(state)
+                stop_event.wait(max(0.0, inference_period - (time.monotonic() - began)))
         except Exception as error:
             reconnecting = neutral_state(
                 "reconnecting",
@@ -1345,7 +1383,7 @@ def camera_worker(
             )
             if adapter is not None:
                 reconnecting["meta"]["performance"] = adapter.performance.snapshot()
-            put_latest(output_queue, reconnecting)
+            publish(reconnecting)
             stop_event.wait(delay)
             delay = min(
                 float(camera_config["reconnect_max_seconds"]), delay * 2.0
@@ -1356,3 +1394,4 @@ def camera_worker(
                 preview_thread.join(timeout=1.0)
             if adapter is not None:
                 adapter.close()
+    remote_sender.close()

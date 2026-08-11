@@ -29,7 +29,8 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
             "gesture_classifier_engine",
             "hsemotion_model",
         ),
-        "audio_input": ("asr_model", "asr_tensorrt_engine", "intent_model"),
+        "audio_input": ("asr_model", "intent_model"),
+        "user_library": ("arcface_model_dir",),
     }
     for section, names in model_fields.items():
         for name in names:
@@ -37,6 +38,12 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
             config[section][name] = str(
                 (root / model).resolve() if not model.is_absolute() else model.resolve()
             )
+    remote_vision = config.get("remote_vision_output", {})
+    if remote_vision.get("snapshot"):
+        snapshot = Path(remote_vision["snapshot"]).expanduser()
+        remote_vision["snapshot"] = str(
+            (root / snapshot).resolve() if not snapshot.is_absolute() else snapshot.resolve()
+        )
     config["config_path"] = str(config_path)
     config["agent_root"] = str(root)
     return config
@@ -44,7 +51,8 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
 
 def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
                            no_camera: bool = False, no_audio: bool = False,
-                           no_api: bool = False, physical_simulation: bool = False) -> dict:
+                           no_api: bool = False, physical_simulation: bool = False,
+                           audio_only: bool = False) -> dict:
     result = deepcopy(config)
     if enable_hardware:
         result["output"]["enabled"] = True
@@ -60,4 +68,6 @@ def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
             "backend": "ros2_simulation",
             "publish_fps": 20.0,
         })
+    if audio_only:
+        result["_audio_only"] = True
     return result

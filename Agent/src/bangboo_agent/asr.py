@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 import queue
 import re
 import sys
@@ -95,6 +96,48 @@ KEYWORDS = {
     "goodbye": ("再见", "拜拜", "晚安"),
 }
 
+BANGBOO_FORMS = (
+    "邦布", "帮布", "帮部", "帮步", "邦不", "邦部", "邦步", "棒布", "梆布", "浜部",
+)
+EES_FORMS = (
+    "伊埃斯", "伊艾斯", "伊爱斯", "依艾斯", "依爱斯", "衣艾斯", "衣爱斯",
+    "伊艾丝", "伊爱丝", "依艾丝", "一艾斯", "一爱斯", "一艾丝", "一爱丝",
+    "一爱死", "一艾死", "一爱思", "一艾思", "一爱司", "一艾司",
+)
+EES_ASCII_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])E\s*[.·]?\s*S(?![A-Za-z0-9])", re.IGNORECASE
+)
+
+
+def normalize_keywords(text: str) -> tuple[str, str]:
+    """Conservatively normalize the two robot names after ASR.
+
+    Short/common fragments are intentionally excluded.  In particular this
+    must not rewrite 帮助、帆布, 帮不帮, YES, TEST, or ESM.
+    """
+    value = str(text or "").strip()
+    if not value:
+        return "", "none"
+
+    keyword = "none"
+    for form in BANGBOO_FORMS:
+        if form in value:
+            value = value.replace(form, "邦布")
+            keyword = "邦布"
+    if "帮不" in value and "帮不帮" not in value:
+        value = value.replace("帮不", "邦布")
+        keyword = "邦布"
+
+    for form in EES_FORMS:
+        if form in value:
+            value = value.replace(form, "伊埃斯")
+            if keyword == "none":
+                keyword = "伊埃斯"
+    value, replacements = EES_ASCII_TOKEN.subn("伊埃斯", value)
+    if replacements:
+        keyword = "伊埃斯"
+    return value, keyword
+
 
 def extract_emotion(raw_text: str) -> str:
     for tag in re.findall(r"<\|([^|]+)\|>", raw_text or ""):
@@ -175,18 +218,78 @@ class UtteranceSegmenter:
         return result
 
 
-class AsyncSenseVoice:
-    """Loads and runs SenseVoice on one background thread; capture never waits."""
+@dataclass(frozen=True)
+class _ASRCommand:
+    kind: str
+    utterance_id: int
+    audio: np.ndarray
 
-    def __init__(self, config: dict):
+
+class StreamingUtteranceBuffer:
+    """Build one utterance while retaining real audio before VAD confirmation."""
+
+    def __init__(self, sample_rate: int, frame_samples: int, pre_roll_ms: int):
+        frames = max(
+            1,
+            int(np.ceil(float(pre_roll_ms) * float(sample_rate) / (1000 * frame_samples))),
+        )
+        self._pre_roll: deque[np.ndarray] = deque(maxlen=frames)
+        self._chunks: list[np.ndarray] = []
+        self.active = False
+
+    def reset(self, *, clear_pre_roll: bool = False) -> None:
+        self._chunks = []
+        self.active = False
+        if clear_pre_roll:
+            self._pre_roll.clear()
+
+    def update(self, frame: np.ndarray, event: str) -> tuple[str, np.ndarray] | None:
+        samples = np.ascontiguousarray(frame, dtype=np.float32)
+        self._pre_roll.append(samples.copy())
+        if event == "speech_start":
+            prefix = np.concatenate(tuple(self._pre_roll)).astype(np.float32, copy=False)
+            self._chunks = [prefix]
+            self.active = True
+            return "start", np.ascontiguousarray(prefix)
+        if not self.active:
+            return None
+        if event in {"speech_continue", "speech_end", "speech_end_forced"}:
+            self._chunks.append(samples.copy())
+        if event in {"speech_end", "speech_end_forced"}:
+            utterance = np.concatenate(self._chunks).astype(np.float32, copy=False)
+            self.reset()
+            return "final", np.ascontiguousarray(utterance)
+        if event == "speech_continue":
+            return "feed", samples
+        return None
+
+
+class AsyncParaformerASR:
+    """Online partials plus one SeACo final pass on a background thread."""
+
+    def __init__(
+        self,
+        config: dict,
+        *,
+        model_factory=None,
+        intent_factory=None,
+        intent_classifier_factory=None,
+    ):
         self.config = config
-        self.input_queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=1)
-        self.result_queue: queue.Queue[dict] = queue.Queue(maxsize=2)
+        self.input_queue: queue.Queue[_ASRCommand | None] = queue.Queue(maxsize=1024)
+        self.result_queue: queue.Queue[dict] = queue.Queue(maxsize=64)
         self.lock = threading.Lock()
         self.status = "loading"
         self.error: str | None = None
         self.dropped = 0
-        self.thread = threading.Thread(target=self._run, name="sensevoice-asr", daemon=True)
+        self._next_utterance_id = 0
+        self._final_submitted: set[int] = set()
+        self._model_factory = model_factory
+        self._intent_factory = intent_factory
+        self._intent_classifier_factory = intent_classifier_factory
+        self.thread = threading.Thread(
+            target=self._run, name="paraformer-asr", daemon=True
+        )
         self.thread.start()
 
     def _status(self, value: str, error: str | None = None) -> None:
@@ -197,139 +300,249 @@ class AsyncSenseVoice:
         with self.lock:
             return {"status": self.status, "error": self.error, "dropped": self.dropped}
 
-    def submit(self, audio: np.ndarray) -> None:
+    def _enqueue(self, command: _ASRCommand, *, final: bool = False) -> bool:
         try:
-            self.input_queue.put_nowait(audio)
+            self.input_queue.put_nowait(command)
+            return True
         except queue.Full:
-            try:
-                self.input_queue.get_nowait()
-            except queue.Empty:
-                pass
             with self.lock:
                 self.dropped += 1
-            try:
-                self.input_queue.put_nowait(audio)
-            except queue.Full:
-                pass
+                if final:
+                    self.error = "ASR command queue full; final utterance dropped"
+            return False
 
-    def poll(self) -> dict | None:
-        latest = None
+    def start(self, audio: np.ndarray) -> int:
+        with self.lock:
+            self._next_utterance_id += 1
+            utterance_id = self._next_utterance_id
+        self._enqueue(
+            _ASRCommand("start", utterance_id, np.ascontiguousarray(audio, dtype=np.float32))
+        )
+        return utterance_id
+
+    def feed(self, utterance_id: int, audio: np.ndarray) -> bool:
+        return self._enqueue(
+            _ASRCommand(
+                "feed", int(utterance_id), np.ascontiguousarray(audio, dtype=np.float32)
+            )
+        )
+
+    def finish(self, utterance_id: int, audio: np.ndarray) -> bool:
+        utterance_id = int(utterance_id)
+        with self.lock:
+            if utterance_id in self._final_submitted:
+                return False
+            self._final_submitted.add(utterance_id)
+        enqueued = self._enqueue(
+            _ASRCommand(
+                "final", utterance_id, np.ascontiguousarray(audio, dtype=np.float32)
+            ),
+            final=True,
+        )
+        if not enqueued:
+            with self.lock:
+                self._final_submitted.discard(utterance_id)
+        return enqueued
+
+    def poll_all(self) -> list[dict]:
+        values = []
         while True:
             try:
-                latest = self.result_queue.get_nowait()
+                values.append(self.result_queue.get_nowait())
             except queue.Empty:
-                return latest
+                return values
+
+    @staticmethod
+    def _model_text(result) -> str:
+        raw = result[0].get("text", "") if result else ""
+        return str(raw or "").replace(" ", "").strip()
+
+    def _put_result(self, value: dict) -> None:
+        try:
+            self.result_queue.put_nowait(value)
+        except queue.Full:
+            try:
+                self.result_queue.get_nowait()
+                self.result_queue.put_nowait(value)
+            except (queue.Empty, queue.Full):
+                pass
 
     def _run(self) -> None:
-        tensorrt_recognizer = None
         try:
-            model_path = Path(self.config["asr_model"])
-            if not (model_path / "model.pt").is_file():
-                raise FileNotFoundError(f"SenseVoice model is incomplete: {model_path}")
-            model = None
-            if self.config.get("asr_tensorrt_enabled", False):
-                try:
-                    from .adapters.tensorrt_sensevoice import TensorRTSenseVoice
-                    tensorrt_recognizer = TensorRTSenseVoice(
-                        self.config["asr_tensorrt_engine"], model_path
+            online_path = Path(self.config["asr_online_model"])
+            hotword_path = Path(self.config["asr_hotword_model"])
+            intent_path = Path(self.config["intent_model"])
+            for label, model_path in (
+                ("online Paraformer", online_path),
+                ("SeACo hotword Paraformer", hotword_path),
+            ):
+                required = ("model.pt", "config.yaml", "configuration.json")
+                missing = [name for name in required if not (model_path / name).is_file()]
+                if missing:
+                    raise FileNotFoundError(
+                        f"local {label} model is incomplete at {model_path}; "
+                        "automatic downloads are disabled; missing: " + ", ".join(missing)
                     )
-                    print(
-                        "SenseVoice backend=tensorrt "
-                        f"engine={self.config['asr_tensorrt_engine']} "
-                        "frontend=cuFFT device=Orin",
-                        flush=True,
-                    )
-                except Exception as error:
-                    tensorrt_recognizer = None
-                    print(
-                        "SenseVoice TensorRT unavailable; falling back to CPU: "
-                        f"{type(error).__name__}: {error}",
-                        flush=True,
-                    )
+            if not (intent_path / "config.json").is_file():
+                raise FileNotFoundError(
+                    f"local BGE intent model is incomplete at {intent_path}; "
+                    "automatic downloads are disabled"
+                )
+
             import torch
             _install_torchaudio_compat()
-            from funasr.utils.postprocess_utils import rich_transcription_postprocess
 
             torch.set_num_threads(max(1, int(self.config.get("asr_threads", 4))))
             try:
                 torch.set_num_interop_threads(1)
             except RuntimeError:
                 pass
-            if tensorrt_recognizer is None:
-                import funasr.models.sense_voice.model  # noqa: F401
+            device = str(self.config.get("asr_device", "cpu"))
+            if device.startswith("cuda") and not torch.cuda.is_available():
+                raise RuntimeError(f"configured ASR device {device!r} is unavailable")
+            if self._model_factory is None:
                 from funasr import AutoModel
-                model = AutoModel(
-                    model=str(model_path),
-                    device=self.config.get("asr_fallback_device", "cpu"),
-                    disable_update=True,
-                    disable_log=True,
-                    disable_pbar=True,
+
+                model_factory = AutoModel
+            else:
+                model_factory = self._model_factory
+            common = {
+                "device": device,
+                "disable_update": True,
+                "disable_log": True,
+                "disable_pbar": True,
+            }
+            online_model = model_factory(model=str(online_path), **common)
+            hotword_model = model_factory(model=str(hotword_path), **common)
+
+            if self._intent_factory is None:
+                from sentence_transformers import SentenceTransformer
+
+                intent_model = SentenceTransformer(
+                    str(intent_path), device=device, local_files_only=True
                 )
-            from sentence_transformers import SentenceTransformer
-            from .legacy_audio import (IntentClassifier, detect_keyword as legacy_detect_keyword,
-                                       extract_emotion_from_raw_text as legacy_extract_emotion)
-            intent_path = Path(self.config["intent_model"])
-            if not (intent_path / "config.json").is_file():
-                raise FileNotFoundError(f"BGE intent model is incomplete: {intent_path}")
-            intent_model = SentenceTransformer(str(intent_path))
-            intent_classifier = IntentClassifier(intent_model)
+            else:
+                intent_model = self._intent_factory(str(intent_path), device=device)
+            if self._intent_classifier_factory is None:
+                from .legacy_audio import IntentClassifier
+
+                intent_classifier = IntentClassifier(intent_model)
+            else:
+                intent_classifier = self._intent_classifier_factory(intent_model)
             self._status("ready")
         except Exception as error:
             self._status("error", f"{type(error).__name__}: {error}")
             return
 
+        sample_rate = float(self.config.get("sample_rate", 16000))
+        stream_chunk_samples = max(
+            1, int(self.config.get("asr_stream_chunk_samples", 9600))
+        )
+        hotwords = str(self.config.get("asr_hotwords", "邦布 伊埃斯"))
+        language = str(self.config.get("asr_language", "zh"))
+        current_id: int | None = None
+        stream_cache: dict = {}
+        stream_buffer = np.empty(0, dtype=np.float32)
+        partial_text = ""
+
+        def feed_online(audio: np.ndarray) -> None:
+            nonlocal stream_buffer, partial_text
+            if audio.size:
+                stream_buffer = np.concatenate((stream_buffer, audio))
+            while len(stream_buffer) >= stream_chunk_samples:
+                chunk = stream_buffer[:stream_chunk_samples].copy()
+                stream_buffer = stream_buffer[stream_chunk_samples:]
+                result = online_model.generate(
+                    input=chunk,
+                    cache=stream_cache,
+                    is_final=False,
+                    chunk_size=[0, 10, 5],
+                    encoder_chunk_look_back=4,
+                    decoder_chunk_look_back=1,
+                    language=language,
+                )
+                piece = self._model_text(result)
+                if piece:
+                    partial_text += piece
+                    normalized, _ = normalize_keywords(partial_text)
+                    self._put_result({
+                        "utterance_id": current_id,
+                        "final": False,
+                        "text": normalized,
+                        "emotion": "unknown",
+                        "keyword": "none",
+                        "intent": "unknown",
+                        "intent_confidence": 0.0,
+                        "latency_seconds": None,
+                        "audio_seconds": None,
+                        "completed_at": time.monotonic(),
+                        "error": None,
+                    })
+
         while True:
-            audio = self.input_queue.get()
-            if audio is None:
-                if tensorrt_recognizer is not None:
-                    tensorrt_recognizer.close()
+            command = self.input_queue.get()
+            if command is None:
                 return
+            if command.kind == "start":
+                current_id = command.utterance_id
+                stream_cache = {}
+                stream_buffer = np.empty(0, dtype=np.float32)
+                partial_text = ""
+                self._status("streaming")
+                try:
+                    feed_online(command.audio)
+                except Exception as error:
+                    self._status("streaming", f"online: {type(error).__name__}: {error}")
+                continue
+            if command.utterance_id != current_id:
+                continue
+            if command.kind == "feed":
+                try:
+                    feed_online(command.audio)
+                except Exception as error:
+                    self._status("streaming", f"online: {type(error).__name__}: {error}")
+                continue
+            if command.kind != "final":
+                continue
+
             started = time.monotonic()
             self._status("recognizing")
             try:
-                if tensorrt_recognizer is not None:
-                    raw_text = tensorrt_recognizer.transcribe(
-                        audio,
-                        language=self.config.get("asr_language", "auto"),
-                        use_itn=True,
-                    )
-                else:
-                    result = model.generate(
-                        input=audio,
-                        cache={},
-                        language=self.config.get("asr_language", "auto"),
-                        use_itn=True,
-                    )
-                    raw_text = result[0].get("text", "") if result else ""
-                text = rich_transcription_postprocess(raw_text).strip()
-                keyword = legacy_detect_keyword(text)
+                result = hotword_model.generate(
+                    input=command.audio,
+                    cache={},
+                    language=language,
+                    use_itn=True,
+                    hotword=hotwords,
+                )
+                text, keyword = normalize_keywords(self._model_text(result))
                 intent, confidence = intent_classifier.classify(text)
                 value = {
-                    "text": text, "emotion": legacy_extract_emotion(raw_text), "keyword": keyword,
+                    "utterance_id": command.utterance_id,
+                    "final": True,
+                    "text": text, "emotion": "unknown", "keyword": keyword,
                     "intent": intent, "intent_confidence": confidence,
                     "latency_seconds": round(time.monotonic() - started, 3),
-                    "audio_seconds": round(len(audio) / float(self.config.get("sample_rate", 16000)), 3),
+                    "audio_seconds": round(len(command.audio) / sample_rate, 3),
                     "completed_at": time.monotonic(), "error": None,
                 }
                 self._status("ready")
             except Exception as error:
                 value = {
+                    "utterance_id": command.utterance_id,
+                    "final": True,
                     "text": "", "emotion": "unknown", "keyword": "none",
                     "intent": "unknown", "intent_confidence": 0.0,
                     "latency_seconds": round(time.monotonic() - started, 3),
-                    "audio_seconds": round(len(audio) / float(self.config.get("sample_rate", 16000)), 3),
+                    "audio_seconds": round(len(command.audio) / sample_rate, 3),
                     "completed_at": time.monotonic(),
                     "error": f"{type(error).__name__}: {error}",
                 }
                 self._status("ready", value["error"])
-            try:
-                self.result_queue.put_nowait(value)
-            except queue.Full:
-                try:
-                    self.result_queue.get_nowait()
-                    self.result_queue.put_nowait(value)
-                except queue.Empty:
-                    pass
+            self._put_result(value)
+            current_id = None
+            with self.lock:
+                self._final_submitted.discard(command.utterance_id)
 
     def close(self) -> None:
         try:
@@ -340,4 +553,9 @@ class AsyncSenseVoice:
                 self.input_queue.put_nowait(None)
             except queue.Empty:
                 pass
-        self.thread.join(timeout=30.0)
+        self.thread.join(timeout=2.0)
+
+
+# Retain the old import name for the adapter/API boundary while changing the
+# implementation from SenseVoice to the two-stage Paraformer stack.
+AsyncSenseVoice = AsyncParaformerASR

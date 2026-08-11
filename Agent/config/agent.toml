@@ -11,13 +11,6 @@ backend = "ros2_image"
 topic = "/camera/image_raw"
 frame_timeout_seconds = 3.0
 device = "auto"
-# USB YUY2 enters NVMM through the Jetson VIC, then NVIDIA's GPU converter
-# produces the BGR frame consumed by the TensorRT/CUDA perception chain.
-capture_backend = "nvmm"
-capture_width = 640
-capture_height = 480
-capture_fps = 30
-nvmm_required = true
 # Laptop preview uses a left/right mirror, not an upside-down 180-degree rotation.
 # Camera selection remains configurable so the temporary device can be replaced later.
 rotation_degrees = 0
@@ -27,14 +20,14 @@ mirror_horizontal = true
 horizontal_fov_degrees = 90.0
 yolo_model = "models/legacy_vision/yolov8n_fp16.engine"
 yolo_inference_imgsz = 416
-# Face, hand gesture, YOLO and HSEmotion models use TensorRT on Orin.
-processing_fps = 10.0
+accelerator = "tensorrt"
+tensorrt_required = true
 face_backend = "tensorrt"
 face_detector_model = "models/legacy_vision/mediapipe_trt/face_detector_fp16.engine"
 face_landmarker_engine = "models/legacy_vision/mediapipe_trt/face_landmarks_detector_fp16.engine"
 face_landmarker_model = "models/legacy_vision/face_landmarker.task"
-gesture_recognizer_model = "models/legacy_vision/gesture_recognizer.task"
 gesture_backend = "tensorrt"
+gesture_recognizer_model = "models/legacy_vision/gesture_recognizer.task"
 hand_detector_engine = "models/legacy_vision/mediapipe_trt/hand_detector_fp16.engine"
 hand_landmarker_engine = "models/legacy_vision/mediapipe_trt/hand_landmarks_detector_fp16.engine"
 gesture_embedder_engine = "models/legacy_vision/mediapipe_trt/gesture_embedder_fp16.engine"
@@ -42,10 +35,13 @@ gesture_classifier_engine = "models/legacy_vision/mediapipe_trt/canned_gesture_c
 hsemotion_model = "models/legacy_vision/enet_b2_7_fp16.engine"
 share_annotated_frames = true
 jpeg_quality = 78
-# Decouple 30 FPS acquisition, 15 FPS preview and lower-rate CPU inference.
+# Decouple acquisition, preview and state publication. TensorRT YOLO is fast
+# enough to run once for every B-line state update. Keep both rates aligned to
+# avoid timer quantization. The bridge publishes 20 FPS and TensorRT has enough
+# headroom to process each newest frame without queueing stale work.
 preview_fps = 15.0
-vision_state_fps = 10.0
-yolo_fps = 8.0
+vision_state_fps = 20.0
+yolo_fps = 20.0
 candidate_face_fps = 5.0
 face_landmark_fps = 10.0
 gesture_fps = 5.0
@@ -60,6 +56,19 @@ openblas_threads = 1
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
 
+[remote_vision_output]
+# Stage 3: Orin sends only structured B-line state; raw frames stay on Orin.
+# Enable after the Raspberry Pi /api/v1/perception/vision receiver is deployed.
+enabled = true
+endpoint = "http://127.0.0.1:18765/api/v1/perception/vision"
+token_env = "BANGBOO_VISION_TOKEN"
+source = "orin"
+publish_fps = 20.0
+request_timeout_seconds = 2.0
+retry_seconds = 0.5
+snapshot = "runtime/remote_vision_output_snapshot.json"
+metrics_snapshot_fps = 2.0
+
 [audio_input]
 enabled = true
 backend = "arecord"
@@ -71,19 +80,10 @@ calibration_seconds = 1.0
 clipping_ratio_limit = 0.05
 asr_enabled = false
 asr_model = "models/SenseVoiceSmall"
-asr_tensorrt_engine = "models/SenseVoiceSmall/sensevoice_fp16.engine"
-asr_tensorrt_enabled = true
 intent_model = "models/bge-small-zh-v1.5"
-asr_device = "tensorrt"
-asr_fallback_device = "cpu"
+asr_device = "cpu"
 asr_threads = 4
 vad_threads = 1
-# Cheap RMS gate skips Silero on clear silence; active speech always runs full VAD.
-vad_energy_gate_enabled = true
-vad_energy_min_rms = 0.006
-vad_energy_max_rms = 0.015
-vad_energy_noise_multiplier = 2.0
-vad_energy_hangover_seconds = 0.35
 asr_language = "auto"
 asr_min_audio_seconds = 0.35
 asr_max_audio_seconds = 10.0
@@ -98,17 +98,24 @@ friendliness_enabled = true
 store_photos = false
 max_users = 20
 match_threshold = 0.593
+arcface_nearest_threshold = 0.30
+arcface_centroid_threshold = 0.30
+arcface_match_margin = 0.08
 embeddings_per_user = 5
 enrollment_min_primary_seconds = 30.0
 min_face_area_ratio = 0.02
-# SFace runs on first appearance, primary-user switch, or face reappearance
-# after this continuous face-box loss. Failed extraction retries stay throttled.
 recognition_face_loss_seconds = 0.5
 recognition_retry_seconds = 1.0
 max_interaction_gap_seconds = 2.0
 result_ttl_seconds = 2.0
 recognition_model = "SFace"
 fallback_detector = "centerface"
+recognition_mode = "dual_migration"
+sface_pipeline = "sface_2021dec_v1"
+arcface_pipeline = "insightface_buffalo_l_arcface_r50_v1"
+arcface_model_dir = "models/insightface/models/buffalo_l"
+arcface_detection_size = 640
+recognition_providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 [physical_input]
 enabled = false
@@ -134,27 +141,26 @@ state_time_constant_seconds = 0.8
 
 [face_tracking]
 enabled = true
-# Camera-ray filtering and action-window blending are separate: the first
-# suppresses landmark jitter, the second prevents BVH/attention boundary jumps.
 target_filter_seconds = 0.35
 weight_smooth_seconds = 0.20
 acquire_seconds = 0.25
-lost_hold_seconds = 0.30
-return_seconds = 0.35
+angle_smoothing_seconds = 0.45
+angle_deadband_degrees = 0.8
+max_yaw_speed_degrees_per_second = 45.0
+max_pitch_speed_degrees_per_second = 30.0
 perception_ttl_seconds = 0.75
 perception_poll_seconds = 0.05
 max_pitch_degrees = 22.0
 max_yaw_degrees = 25.0
-# Pupil offsets use the 640x262 face-canvas coordinate system. X is positive
-# right and Y is positive down; both eyes currently move together.
+# The production camera moves with Bangboo's head.
+camera_coordinate_frame = "head_mounted_screen"
+target_distance_meters = 0.65
+fixed_camera_origin_robot_base_m = [0.075370, -0.015471, 0.175835]
 gaze_enabled = true
 gaze_max_x_pixels = 48.0
 gaze_max_y_pixels = 22.0
 gaze_face_full_weight = 0.4
-# Normal authored/face/centre changes use one continuous output filter.
-# Safety stop, disabled gaze and process shutdown still centre immediately.
 gaze_smoothing_seconds = 0.18
-# Environment-observation actions follow the authored BVH head direction.
 gaze_environment_x_gain = 1.4
 gaze_environment_y_gain = 0.7
 gaze_environment_max_x_pixels = 18.0
@@ -177,6 +183,8 @@ gaze_publish_fps = 30.0
 ear_filter_seconds = 0.10
 ear_transition_seconds = 0.08
 motion_blend_seconds = 0.35
+head_max_angular_speed_degrees_per_second = 180.0
+head_velocity_limit_max_step_seconds = 0.02
 environment_motion_variation_enabled = true
 environment_yaw_scale_min = 0.85
 environment_yaw_scale_max = 1.15
@@ -209,4 +217,4 @@ video_stale_seconds = 2.0
 [supervisor]
 restart_min_seconds = 0.5
 restart_max_seconds = 8.0
-shutdown_timeout_seconds = 15.0
+shutdown_timeout_seconds = 8.0

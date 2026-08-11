@@ -61,7 +61,7 @@ D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
 | 进程名 | 职责 |
 |---|---|
 | `user-profile-service` | 用户库唯一写入者；匹配、注册、评分、原子持久化，只返回脱敏摘要 |
-| `line-b-camera` | 摄像头、Face/Gesture/HSEmotion、异步YOLO、可选SFace和标注JPEG |
+| `line-b-camera` | ROS图像、TensorRT Face/Gesture/HSEmotion、异步YOLO、异步SFace/ArcFace和标注JPEG |
 | `line-c-audio` | 麦克风采集、VAD、ASR、情绪、关键词和语义意图 |
 | `line-d-physical` | 默认发布D线禁用状态；仿真模式校验并接收ROS2网页触摸包 |
 | `perception-coordinator` | 汇总B/C/D并写感知快照 |
@@ -69,7 +69,7 @@ D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
 | `physical-output` | 预载动作资源、生成软件输出；按安全门决定是否发布ROS2 |
 | `state-api` | 提供只读状态和最新B线JPEG，可用 `--no-api` 关闭 |
 
-B线内部还会启动独立的 `yolo_process_worker.py`。它只加载Ultralytics/PyTorch，不加载Agent业务模块；请求队列容量为1，YOLO较慢时不会阻塞摄像头主循环。
+B线内部还会启动独立的 `yolo_process_worker.py`。它只加载TensorRT YOLO，不加载Agent业务模块；请求队列容量为1，YOLO较慢时不会阻塞摄像头主循环。
 
 任一受监管进程异常退出后，Supervisor按 `0.5s -> 1s -> 2s ...` 指数退避重启，最大8秒。`Ctrl+C` 只由Supervisor处理，子进程忽略终端SIGINT并通过共享停止事件退出，避免在信号处理器中重复操作多进程信号量。
 
@@ -82,19 +82,19 @@ B线内部还会启动独立的 `yolo_process_worker.py`。它只加载Ultralyti
 1. YOLOv8n `person` 检测。
 2. 以候选人脸占画面比例选择主用户，保留IoU追踪、丢失容忍和切换迟滞。
 3. 人脸面积趋势推断 `approaching/leaving/stable` 和远近档位。
-4. MediaPipe FaceLandmarker提取人脸关键点。
-5. Agent本地HSEmotion ONNX输出 `angry/happy/sad/neutral/fear/disgust/surprise/unknown`。
+4. TensorRT FaceLandmarker提取人脸关键点。
+5. Agent本地TensorRT HSEmotion输出 `angry/happy/sad/neutral/fear/disgust/surprise/unknown`。
 6. `solvePnP` 头部yaw/pitch近似判断对视。
-7. MediaPipe GestureRecognizer检测点赞、倒赞、胜利、握拳、张掌、指向和爱你手势；图像统计检测 `cover_camera`。运行链已移除Pose动态手势。
-8. 可选SFace身份识别；首次检测到主用户人脸、主用户切换，或人脸框连续丢失0.5秒后再次出现时识别一次，持续可见期间不重复识别；汇总为统一VisionState并生成网页JPEG。
+7. TensorRT GestureRecognizer检测点赞、倒赞、胜利、握拳、张掌、指向和爱你手势；图像统计检测 `cover_camera`。运行链已移除Pose动态手势。
+8. SFace/InsightFace ArcFace双栈异步身份识别；首次检测到主用户人脸、主用户切换，或人脸框连续丢失0.5秒后再次出现时识别一次，持续可见期间不重复识别；汇总为统一VisionState并生成网页JPEG。
 
 当前执行方式已按旧 `bombu_live_demo.py` 对齐：
 
-- YOLO在独立CPU子进程异步运行，主循环提交当前帧并消费最近完成结果。
-- ROS摄像头按严格递增帧序号消费新帧，只保留最新帧；采集、预览和状态推理默认分别为设备原速、15 Hz和10 Hz。
+- YOLO在独立TensorRT子进程异步运行，主循环提交当前帧并消费最近完成结果。
+- ROS摄像头按严格递增帧序号消费新帧，只保留最新帧；采集、预览和状态推理默认分别为设备原速、15 Hz和20 Hz。
 - `rotation_degrees=0`、`mirror_horizontal=true`：画面只做左右镜像，不上下倒置。
-- 调试绘制只作用于 `cropped_display` 副本；HSEmotion、SFace和静态手势始终读取未画点的干净裁剪。
-- YOLO默认8 Hz、候选人脸5 Hz、静态手势5 Hz、情绪2 Hz、身份1 Hz；主用户人脸关键点随10 Hz状态循环维护。
+- 调试绘制只作用于 `cropped_display` 副本；HSEmotion、SFace、ArcFace和静态手势始终读取未画点的干净裁剪。
+- YOLO和B线状态目标20 Hz、候选人脸5 Hz、静态手势5 Hz、情绪2 Hz；身份识别按人脸出现事件异步触发。
 - 网页画面中主用户为红色粗框，其他人物为绿色细框；人脸有浅色框和中心点。
 - 顶部状态栏还显示静态手势、脱敏身份以及采集/预览/推理FPS和源帧年龄；完整指标位于 `meta.performance`。
 - 预览线程直接读取最新ROS帧并复用最近识别框；框超过 `overlay_ttl_seconds` 后自动隐藏，慢推理不会拖慢原始画面。
@@ -124,7 +124,58 @@ B线主要输出字段：
 
 - 异步YOLO框可能相对当前画面存在少量帧延迟，这是旧实时结构的正常特征。
 - `cover_camera` 综合亮度、模糊度、肤色比例和连续未检测到人物；镜头只拍到墙面或天花板时可能误触发。
-- MediaPipe的TFLite子模型仍使用CPU/XNNPACK；日志出现该提示不代表TensorFlow CUDA失效。
+- ArcFace在当前Orin环境使用ONNX Runtime CPU provider，仅在人脸出现事件触发；主视觉链继续使用TensorRT GPU。
+
+### B线结构化状态回传（阶段3）
+
+可选的 `[remote_vision_output]` 使用后台HTTP线程把Orin已经完成的B线结构化状态发送到
+树莓派 `POST /api/v1/perception/vision`。它不发送原始图像，也不阻塞ROS图像订阅或
+TensorRT推理。发送端使用单槽latest-only队列；网络变慢或中断时，新状态会覆盖旧状态，
+恢复后只重试最新值。
+
+默认关闭。树莓派接收端部署完成后，可通过SSH隧道和独立Token启用：
+
+```bash
+ssh -N -L 18765:127.0.0.1:8878 onana@树莓派IP
+export BANGBOO_VISION_TOKEN='与树莓派一致的随机Token'
+# 然后将 config/agent.toml 的 remote_vision_output.enabled 改为 true
+```
+
+每次Orin Agent启动都会生成新的 `session_id`，包内 `sequence` 严格递增；接收端可用
+二者拒绝重复或乱序状态。包内包含 `captured_at`、`monotonic_at` 和完整B线 `state`，
+包括人物、主用户、人脸、视线、手势、距离、目标方向、身份摘要、运行状态与性能诊断。
+鉴权Token只从 `token_env` 指定的环境变量读取，不写入配置文件。
+
+发送健康状态写入 `runtime/remote_vision_output_snapshot.json`，并可通过以下接口查看：
+
+```bash
+curl http://127.0.0.1:8878/api/v1/remote-vision-output
+curl http://127.0.0.1:8878/healthz
+```
+
+指标包括发送FPS、已确认/待发送序列、latest-only替换数、重试数、连续失败数、最后HTTP
+状态、最后成功时间、错误和连接状态。快照由发送线程限频写入，不阻塞视觉线程。
+
+树莓派接收端完成后，可运行协议验收工具。它会写入安全中性视觉状态，并检查202、401、
+400、409、413、415、新session及旧session回放：
+
+```bash
+export BANGBOO_VISION_TOKEN='与树莓派一致的随机Token'
+./.venv/bin/python -m bangboo_agent.remote_vision_contract
+```
+
+可用systemd user service持久维护SSH隧道：
+
+```bash
+# 先人工核对并信任树莓派host key，然后安装服务
+ssh -i ~/.ssh/id_ed25519 onana@树莓派IP true
+./scripts/install_remote_vision_tunnel.sh 树莓派IP onana ~/.ssh/id_ed25519
+systemctl --user status bangboo-vision-tunnel.service
+```
+
+服务启用 `ExitOnForwardFailure`、SSH keepalive、严格host key检查、专用key和自动重启。
+如需退出登录后继续运行，可执行 `sudo loginctl enable-linger "$USER"`。树莓派端建议给该key
+使用 `restrict,port-forwarding,permitopen="127.0.0.1:8878"` authorized_keys限制。
 
 ## 5. C线语音识别
 
@@ -140,6 +191,32 @@ C线核心算法位于 `legacy_audio.py`，输入适配与状态发布位于 `ad
 - 旧关键词变体、巨响和librosa节拍检测。
 - BGE-small-zh-v1.5中文向量语义分类。
 - ASR结果默认保留5秒，队列繁忙时统计丢弃语句数。
+
+可选的 `[remote_audio_output]` 会把Orin已经完成的C线状态异步发送到树莓派
+`POST /api/v1/perception/audio`，不会传输原始PCM，也不会改变SenseVoice的
+TensorRT/cuFFT运行位置。发送端使用单槽最新值队列，网络中断不会阻塞麦克风
+或推理。默认关闭；启用前先建立SSH隧道，并通过环境变量提供与树莓派一致的
+Token：
+
+```bash
+ssh -N -L 18765:127.0.0.1:8878 onana@树莓派IP
+export BANGBOO_AUDIO_TOKEN='与树莓派一致的随机Token'
+# 然后将 config/agent.toml 的 remote_audio_output.enabled 改为 true
+```
+
+树莓派上的Agent API也必须在启动前设置同一个Token。接收成功后，最新状态写入
+`runtime/remote_audio_snapshot.json`：
+
+在树莓派现有启动命令或systemd环境中加入：
+
+```bash
+export BANGBOO_AUDIO_TOKEN='与Orin一致的随机Token'
+```
+
+然后重启树莓派上的Agent API服务。
+
+发送包包含识别文本、语音情绪、关键词、语义意图及置信度、VAD/音量诊断、
+累计事件计数，以及每次启动唯一的`session_id`和严格递增的`sequence`。
 
 主要状态字段包括：`speech_detected`、`asr_text`、`speech_emotion`、`keyword`、`beat_detected`、`semantic_intent`、`semantic_intent_confidence`、`asr_status`、`rms`、`vad_probability`和`clipping_ratio`。
 
@@ -393,12 +470,14 @@ right_pitch= -5.80 + degrees(rightear_pitch_link)
 
 本次0.3.0视觉运行模型均在当前目录，运行时不会自动下载：
 
-- `models/legacy_vision/yolov8n.pt`
+- `models/legacy_vision/yolov8n_fp16.engine`
 - `models/legacy_vision/face_landmarker.task`
 - `models/legacy_vision/gesture_recognizer.task`
 - `models/legacy_vision/enet_b2_7.onnx`
 - `models/deepface/.deepface/weights/face_recognition_sface_2021dec.onnx`
 - `models/deepface/.deepface/weights/centerface.onnx`
+- `models/insightface/models/buffalo_l/det_10g.onnx`
+- `models/insightface/models/buffalo_l/w600k_r50.onnx`
 - `models/SenseVoiceSmall/model.pt`
 - `models/bge-small-zh-v1.5/model.safetensors`
 
@@ -410,9 +489,15 @@ right_pitch= -5.80 + degrees(rightear_pitch_link)
 - XLA `libdevice`：位于 `.local/cuda/nvvm/libdevice/libdevice.10.bc`。
 - Matplotlib Axes3D：虚拟环境通过本地 `mpl_toolkits` 优先级修复系统包冲突。
 - TensorFlow/DeepFace可使用RTX 3070 Ti和cuDNN。
-- YOLO使用旧版独立CPU worker；SenseVoice当前也配置为CPU。
-- MediaPipe TFLite使用CPU/XNNPACK。
+- YOLO、Face、Gesture和HSEmotion使用Orin TensorRT；SenseVoice当前配置为CPU。
+- ArcFace使用ONNX Runtime CPU provider并按事件触发。
 - PyTorch仍是CPU构建，以保持旧识别环境兼容性。
+
+在aarch64 Orin上首次同步依赖时，PyCUDA源码构建需要显式暴露CUDA工具链：
+
+```bash
+PATH=/usr/local/cuda/bin:$PATH CUDA_INC_DIR=/usr/local/cuda/include uv sync --extra test
+```
 
 直接在普通终端执行 `ffmpeg` 可能找不到命令，因为它是Agent局部部署；通过 `./start.sh` 启动时会自动可用。
 
@@ -471,11 +556,19 @@ git lfs pull  # 仓库中的SenseVoice/BGE等大模型若仍是约130字节指�
 
 `uv.lock` 已锁定 Python 3.12 依赖和 `onnxruntime==1.27.0`。本次新增的YOLO、GestureRecognizer、HSEmotion、SFace和CenterFace模型均已放入 `models/`；运行适配器发现模型缺失时会明确报错并重连，不会在运行过程中静默下载到用户主目录。
 
-### 标准软件运行
+### 默认运行（仅C线语音识别）
 
 ```bash
 cd Agent
 ./start.sh
+```
+
+不带参数时仅启动C线麦克风、VAD、SenseVoice ASR及可选的树莓派状态转发，
+不启动摄像头、D线、用户档案、Coordinator、决策、动作输出或HTTP API。
+也可显式写出相同模式：
+
+```bash
+BANGBOO_AUDIO_TOKEN='与树莓派一致的Token' ./start.sh --audio-only
 ```
 
 Agent在CLI入口持有项目级 `runtime/agent.lock`。第二次以完全相同的有效配置启动时，
@@ -558,6 +651,7 @@ ros2 topic echo /bangboo/simulation/physical_input
 | `GET /api/v1/output` | 输出快照 |
 | `GET /api/v1/actions` | 32个动作标签的只读资源摘要 |
 | `GET /api/v1/vision-frame` | 最新B线 `image/jpeg` |
+| `GET /api/v1/vision-stream` | 连续B线 MJPEG 监看流，可直接在浏览器或 `<img>` 中打开 |
 
 示例：
 

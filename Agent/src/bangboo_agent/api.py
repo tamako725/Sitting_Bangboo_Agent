@@ -31,46 +31,82 @@ class StateApiHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
 
+    def _vision_stream(self) -> None:
+        condition = getattr(self.server, "video_condition", None)
+        if condition is None:
+            self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "video_not_configured"})
+            return
+        with condition:
+            if getattr(self.server, "video_frame", None) is None:
+                self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "video_not_ready"})
+                return
+        boundary = b"bangboo-frame"
+        self.send_response(HTTPStatus.OK)
+        self.send_header(
+            "Content-Type",
+            f"multipart/x-mixed-replace; boundary={boundary.decode('ascii')}",
+        )
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        last_sequence = object()
+        try:
+            while True:
+                with condition:
+                    condition.wait_for(
+                        lambda: getattr(self.server, "video_sequence", None)
+                        != last_sequence,
+                        timeout=1.0,
+                    )
+                    frame = getattr(self.server, "video_frame", None)
+                    sequence = getattr(self.server, "video_sequence", None)
+                    captured_at = getattr(self.server, "video_captured_at", None)
+                if frame is None or sequence == last_sequence:
+                    continue
+                last_sequence = sequence
+                headers = [
+                    b"--" + boundary,
+                    b"Content-Type: image/jpeg",
+                    f"Content-Length: {len(frame)}".encode("ascii"),
+                    f"X-Bangboo-Frame-Sequence: {sequence}".encode("ascii"),
+                ]
+                if captured_at is not None:
+                    headers.append(
+                        f"X-Bangboo-Captured-At: {captured_at:.6f}".encode("ascii")
+                    )
+                self.wfile.write(b"\r\n".join(headers) + b"\r\n\r\n")
+                self.wfile.write(frame)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            return
+
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         runtime: Path = self.server.runtime  # type: ignore[attr-defined]
         if path == "/healthz":
             output = read_json(runtime / "output_snapshot.json", {}) or {}
+            instance_path = getattr(
+                self.server, "instance_state_path", runtime / "agent_instance.json"
+            )
+            instance = read_json(instance_path, {}) or {}
+            remote_vision = read_json(
+                runtime / "remote_vision_output_snapshot.json", {}
+            ) or {}
             age = time.monotonic() - float(output.get("monotonic_at", 0.0))
-            instance_path = getattr(self.server, "instance_state_path", None)
-            instance = read_json(instance_path, {}) if instance_path else {}
-            heartbeat_age = (
-                time.monotonic() - float(instance["heartbeat_monotonic"])
-                if instance and "heartbeat_monotonic" in instance
-                else None
+            same_instance = (
+                not instance
+                or output.get("instance_id") == instance.get("instance_id")
             )
-            identity_ok = (
-                True
-                if not instance_path
-                else bool(instance)
-                and instance.get("status") == "running"
-                and heartbeat_age is not None
-                and heartbeat_age < 2.5
-                and output.get("instance_id") == instance.get("instance_id")
-            )
-            healthy = bool(output) and age < 2.0 and identity_ok
-            self._reply(
-                HTTPStatus.OK if healthy else HTTPStatus.SERVICE_UNAVAILABLE,
-                {
-                    "ok": healthy,
-                    "service": "bangboo-agent",
-                    "instance_id": instance.get("instance_id"),
-                    "pid": instance.get("pid"),
-                    "mode_id": instance.get("mode_id"),
-                    "instance_status": instance.get("status"),
-                    "output_age_seconds": round(age, 3) if output else None,
-                    "instance_heartbeat_age_seconds": (
-                        round(heartbeat_age, 3)
-                        if heartbeat_age is not None
-                        else None
-                    ),
-                },
-            )
+            healthy = bool(output) and age < 2.0 and same_instance
+            self._reply(HTTPStatus.OK if healthy else HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"ok": healthy,
+                         "service": "bangboo-agent",
+                         "instance_id": instance.get("instance_id"),
+                         "mode_id": instance.get("mode_id"),
+                         "output_age_seconds": round(age, 3) if output else None,
+                         "remote_vision_output": remote_vision})
             return
         if path == "/api/v1/vision-frame":
             lock = getattr(self.server, "video_lock", None)
@@ -107,10 +143,14 @@ class StateApiHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 return
             return
+        if path == "/api/v1/vision-stream":
+            self._vision_stream()
+            return
         endpoints = {
             "/api/v1/perception": "perception_snapshot.json",
             "/api/v1/decision": "decision_snapshot.json",
             "/api/v1/output": "output_snapshot.json",
+            "/api/v1/remote-vision-output": "remote_vision_output_snapshot.json",
         }
         if path in endpoints:
             value = read_json(runtime / endpoints[path])
@@ -128,10 +168,9 @@ def api_worker(config: dict, stop_event, video_queue=None) -> None:
     server = ThreadingHTTPServer((api["host"], int(api["port"])), StateApiHandler)
     server.timeout = 0.05
     server.runtime = Path(config["paths"]["runtime"])
-    state_path = config.get("_instance", {}).get("state_path")
-    server.instance_state_path = Path(state_path) if state_path else None
     server.asset_summary = ActionLibrary(config["paths"]["action_library"]).summary()
     server.video_lock = threading.Lock()
+    server.video_condition = threading.Condition(server.video_lock)
     server.video_frame = None
     server.video_captured_at = None
     server.video_sequence = None
@@ -155,12 +194,13 @@ def api_worker(config: dict, stop_event, video_queue=None) -> None:
                         captured_at, frame = packet
                         sequence = None
                         performance = None
-                    with server.video_lock:
+                    with server.video_condition:
                         server.video_captured_at = float(captured_at)
                         server.video_frame = frame
                         server.video_sequence = sequence
                         server.video_performance = performance
                         server.video_received_monotonic = time.monotonic()
+                        server.video_condition.notify_all()
             server.handle_request()
     finally:
         server.server_close()

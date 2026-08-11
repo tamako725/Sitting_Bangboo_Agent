@@ -4,6 +4,7 @@ from queue import Empty, Full
 import time
 from typing import Any, Mapping
 
+from .face_reid import ARCFACE_PIPELINE, SFACE_PIPELINE
 from .user_library import UserLibrary
 
 
@@ -49,6 +50,16 @@ class ProfileService:
             0.0,
             float(self.config.get("relationship_flush_interval_seconds", 1.0)),
         )
+        self.sface_pipeline = str(
+            self.config.get("sface_pipeline", SFACE_PIPELINE)
+        )
+        self.arcface_pipeline = str(
+            self.config.get("arcface_pipeline", ARCFACE_PIPELINE)
+        )
+        self.dual_migration = (
+            str(self.config.get("recognition_mode", "legacy")).lower()
+            == "dual_migration"
+        )
 
         self.session_id: str | None = None
         self.primary_present = False
@@ -56,7 +67,7 @@ class ProfileService:
         self.reached_m2 = False
         self.enrollment_decided = False
         self.user_id: str | None = None
-        self.latest_embedding: list[float] | None = None
+        self.latest_embeddings: dict[str, list[float]] = {}
         self.latest_face_jpeg: bytes | None = None
         self.latest_face_area_ratio = 0.0
         self.last_identity_sequence: int | None = None
@@ -72,7 +83,7 @@ class ProfileService:
         self.reached_m2 = False
         self.enrollment_decided = False
         self.user_id = None
-        self.latest_embedding = None
+        self.latest_embeddings = {}
         self.latest_face_jpeg = None
         self.latest_face_area_ratio = 0.0
         self.last_identity_sequence = None
@@ -88,7 +99,7 @@ class ProfileService:
         self.reached_m2 = False
         self.enrollment_decided = False
         self.user_id = None
-        self.latest_embedding = None
+        self.latest_embeddings = {}
         self.latest_face_jpeg = None
         self.latest_face_area_ratio = 0.0
         self.last_identity_sequence = None
@@ -135,20 +146,114 @@ class ProfileService:
             self.enrollment_status = "waiting_interaction"
             return
         if (
-            self.latest_embedding is None
+            not self.latest_embeddings
             or self.latest_face_area_ratio < self.min_face_area_ratio
         ):
             self.enrollment_status = "waiting_quality"
             return
 
-        matched_user_id, _ = self.library.match(self.latest_embedding)
+        if self.dual_migration and not {
+            self.sface_pipeline,
+            self.arcface_pipeline,
+        }.issubset(self.latest_embeddings):
+            self.enrollment_status = "waiting_quality"
+            return
+
+        matched_user_id = self._recognize_embeddings(self.latest_embeddings)
         if matched_user_id is None:
-            matched_user_id = self.library.enroll(
-                self.latest_embedding, self.latest_face_jpeg, wall_now
+            matched_user_id = self.library.enroll_embeddings(
+                self.latest_embeddings, self.latest_face_jpeg, wall_now
             )
         self.enrollment_decided = True
         self.user_id = matched_user_id
         self.enrollment_status = "enrolled" if matched_user_id else "failed"
+
+    def _message_embeddings(self, message: Mapping[str, Any]) -> dict[str, list[float]]:
+        grouped = message.get("embeddings")
+        normalized: dict[str, list[float]] = {}
+        if grouped is not None:
+            if not isinstance(grouped, Mapping):
+                raise ValueError("embeddings must be grouped by pipeline")
+            for pipeline, value in grouped.items():
+                if not isinstance(pipeline, str) or not pipeline or value is None:
+                    continue
+                vector = [float(item) for item in value]
+                if not vector:
+                    raise ValueError("embedding cannot be empty")
+                normalized[pipeline] = vector
+
+        # Schema-v1 camera messages remain readable during rolling upgrades.
+        legacy = message.get("embedding")
+        if legacy is not None and self.sface_pipeline not in normalized:
+            vector = [float(item) for item in legacy]
+            if not vector:
+                raise ValueError("embedding cannot be empty")
+            normalized[self.sface_pipeline] = vector
+        return normalized
+
+    def _arcface_binding_is_safe(self, result, selected_user_id: str) -> bool:
+        if result.accepted:
+            return result.user_id == selected_user_id
+        if result.user_id is None:
+            return True
+        # A close rejected candidate (for example centroid or margin failure) is
+        # ambiguous.  Never attach that ArcFace vector to a SFace identity.
+        nearest_threshold, _, _ = self.library.match_parameters(
+            self.arcface_pipeline
+        )
+        return (
+            result.nearest_distance is not None
+            and result.nearest_distance > nearest_threshold
+        )
+
+    def _recognize_embeddings(
+        self, embeddings: Mapping[str, list[float]]
+    ) -> str | None:
+        results = {
+            pipeline: self.library.match_structured(vector, pipeline=pipeline)
+            for pipeline, vector in embeddings.items()
+        }
+        sface = results.get(self.sface_pipeline)
+        arcface = results.get(self.arcface_pipeline)
+
+        selected_user_id = self.user_id
+        if selected_user_id is None:
+            if sface is not None and sface.accepted:
+                # Legacy SFace identity is authoritative during lazy migration.
+                selected_user_id = sface.user_id
+            elif arcface is not None and arcface.accepted:
+                selected_user_id = arcface.user_id
+        if selected_user_id is None:
+            return None
+
+        if (
+            sface is not None
+            and sface.accepted
+            and sface.user_id == selected_user_id
+        ):
+            self.library.add_embedding_sample(
+                selected_user_id,
+                embeddings[self.sface_pipeline],
+                pipeline=self.sface_pipeline,
+            )
+
+        if arcface is not None:
+            selected_from_sface = (
+                sface is not None
+                and sface.accepted
+                and sface.user_id == selected_user_id
+            )
+            already_matches = arcface.accepted and arcface.user_id == selected_user_id
+            if already_matches or (
+                selected_from_sface
+                and self._arcface_binding_is_safe(arcface, selected_user_id)
+            ):
+                self.library.add_embedding_sample(
+                    selected_user_id,
+                    embeddings[self.arcface_pipeline],
+                    pipeline=self.arcface_pipeline,
+                )
+        return selected_user_id
 
     def handle_identity(self, message: Mapping[str, Any]) -> dict[str, Any]:
         session_id = str(message.get("session_id") or "")
@@ -176,31 +281,27 @@ class ProfileService:
                 return self._result()
             self.last_identity_sequence = sequence
 
-        embedding_value = message.get("embedding")
-        if embedding_value is not None:
-            embedding = [float(value) for value in embedding_value]
-            if not embedding:
-                raise ValueError("embedding cannot be empty")
-            self.latest_embedding = embedding
+        embeddings = self._message_embeddings(message)
+        if embeddings:
+            self.latest_embeddings = embeddings
             face_jpeg = message.get("face_jpeg")
             self.latest_face_jpeg = bytes(face_jpeg) if face_jpeg is not None else None
             self.latest_face_area_ratio = float(message.get("face_area_ratio", 0.0))
 
-            matched_user_id, _ = self.library.match(embedding)
+            matched_user_id = self._recognize_embeddings(embeddings)
             if matched_user_id is not None:
                 self.user_id = matched_user_id
                 if self.last_relationship_flush_at is None:
                     self.last_relationship_flush_at = now
                 self.enrollment_decided = True
                 self.enrollment_status = "recognized"
-                self.library.add_embedding_sample(matched_user_id, embedding)
 
         had_user = self.user_id is not None
         self._attempt_enrollment(now, wall_now)
         if not had_user and self.user_id is not None:
             self.last_relationship_flush_at = now
         status = "recognized" if self.user_id is not None else (
-            "unknown" if embedding_value is not None else "pending"
+            "unknown" if embeddings else "pending"
         )
         return self._result(status=status)
 

@@ -8,15 +8,21 @@ import time
 import numpy as np
 
 from .face_attention import EyeGazeController, FaceAttentionController
-from .motion import (ACTION_PATTERN, RANGE_PATTERN, ActionLibrary, JOINT_NAMES,
-                     MotionPlayer, display_frame)
+from .motion import (
+    ACTION_PATTERN,
+    RANGE_PATTERN,
+    ActionLibrary,
+    HeadAngularVelocityLimiter,
+    JOINT_NAMES,
+    MotionPlayer,
+    authored_head_angular_speed_statistics,
+    display_frame,
+)
 from .state_io import ChangeAwareWriter, read_json
 from .touch_interaction import TouchInteractionController
 
 
 BODY_LIMITS = {"yaw": (-0.70, 0.70), "roll": (-0.54, 0.54), "pitch": (-0.40, 0.50)}
-# Calibrated HLS3606 logical angles. Agent motion values are relative to the
-# measured neutral pose and are clamped to the effective 5-degree safety range.
 EAR_NEUTRALS = {
     "left_roll": 0.09, "left_pitch": -3.31,
     "right_roll": 4.74, "right_pitch": -5.80,
@@ -289,13 +295,29 @@ def output_worker(config: dict, stop_event) -> None:
         stationary_blend_seconds=float(output_config.get("stationary_blend_seconds", 0.2)),
         idle_loop_seam_seconds=float(output_config.get("idle_loop_seam_seconds", 0.2)),
         environment_motion_variation_enabled=bool(
-            output_config.get("environment_motion_variation_enabled", False)),
+            output_config.get("environment_motion_variation_enabled", False)
+        ),
         environment_yaw_scale_min=float(
-            output_config.get("environment_yaw_scale_min", 0.85)),
+            output_config.get("environment_yaw_scale_min", 0.85)
+        ),
         environment_yaw_scale_max=float(
-            output_config.get("environment_yaw_scale_max", 1.15)),
+            output_config.get("environment_yaw_scale_max", 1.15)
+        ),
         environment_yaw_limit_degrees=float(
-            output_config.get("environment_yaw_limit_degrees", 30.0)),
+            output_config.get("environment_yaw_limit_degrees", 30.0)
+        ),
+    )
+    update_fps = float(output_config["update_fps"])
+    period = 1.0 / update_fps
+    head_velocity_limiter = HeadAngularVelocityLimiter(
+        max_speed_degrees_per_second=float(
+            output_config["head_max_angular_speed_degrees_per_second"]
+        ),
+        nominal_step_seconds=period,
+        max_step_seconds=float(
+            output_config["head_velocity_limit_max_step_seconds"]
+        ),
+        authored_statistics=authored_head_angular_speed_statistics(library),
     )
     face_attention = FaceAttentionController(face_tracking_config)
     eye_gaze = EyeGazeController(face_tracking_config)
@@ -305,7 +327,6 @@ def output_worker(config: dict, stop_event) -> None:
     decision_path = runtime / "decision_snapshot.json"
     perception_path = runtime / "perception_snapshot.json"
     writer = ChangeAwareWriter(runtime / "output_snapshot.json", 0.5)
-    period = 1.0 / float(output_config["update_fps"])
     ear_period = 1.0 / float(output_config["ear_publish_fps"])
     display_period = 1.0 / float(output_config["display_publish_fps"])
     gaze_period = 1.0 / float(output_config.get("gaze_publish_fps", 30.0))
@@ -353,9 +374,15 @@ def output_worker(config: dict, stop_event) -> None:
                 started,
                 touch_area=str(decision.get("touch_area", "none")),
             )
-            player.commit_output_pose(interaction_joints)
+            limited_joints, head_velocity_state = head_velocity_limiter.apply(
+                interaction_joints,
+                started,
+                action_code=sample.get("code"),
+            )
+            face_attention.commit_output_pose(limited_joints, started)
+            player.commit_output_pose(limited_joints)
             targets = physical_targets(
-                interaction_joints, float(output_config["ear_transition_seconds"])
+                limited_joints, float(output_config["ear_transition_seconds"])
             )
             dt = max(0.001, min(started - filtered_at, 0.1)); filtered_at = started
             alpha = 1.0 - math.exp(-dt / max(0.001, float(output_config["ear_filter_seconds"])))
@@ -376,14 +403,15 @@ def output_worker(config: dict, stop_event) -> None:
 
             if publisher:
                 publisher.send("body", targets["body_payload"])
-                # The default idle action is streamed immediately at startup; it
-                # must not arm the motors. A real Agent action explicitly arms once.
+                # Idle output must never arm the motors. A real Agent action
+                # retries authorization because volatile ROS messages can be lost.
                 if requested not in {
                     "M4U0I0E1", "COMMAND_STOP", "SAFETY_OVERRIDE"
                 } and started >= next_body_arm_retry:
                     publisher.send("body_control", "mit_on")
                     next_body_arm_retry = started + float(
-                        output_config.get("body_arm_retry_seconds", 0.5))
+                        output_config.get("body_arm_retry_seconds", 0.5)
+                    )
                 if started >= next_ear:
                     publisher.send("ears", targets["ear_payload"]); next_ear = started + ear_period
                 if command and started >= next_display and command != last_display:
@@ -432,6 +460,7 @@ def output_worker(config: dict, stop_event) -> None:
                 "face_tracking": face_tracking_state,
                 "gaze": gaze,
                 "touch_interaction": touch_interaction_state,
+                "head_velocity_limit": head_velocity_state,
                 "topics": {"body": output_config["body_topic"], "ears": output_config["ear_topic"],
                            "display": output_config["display_topic"],
                            "gaze": output_config["gaze_topic"],

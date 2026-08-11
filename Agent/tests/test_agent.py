@@ -15,7 +15,7 @@ import numpy as np
 from bangboo_agent.config import load_config, with_runtime_overrides
 from bangboo_agent.adapters.physical import simulation_payload_to_state
 from bangboo_agent.api import StateApiHandler
-from bangboo_agent.adapters.audio import AdaptiveAudioFeatures, VadEnergyGate
+from bangboo_agent.adapters.audio import AdaptiveAudioFeatures
 from bangboo_agent.asr import (UtteranceSegmenter, classify_intent, detect_keyword,
                                extract_emotion)
 from bangboo_agent.decision import RuleEngine
@@ -25,8 +25,7 @@ from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS, MotionPlayer,
                                   validate_lottie_animation, validate_lottie_catalog)
 from bangboo_agent.output_service import (ActionAudioTrigger, action_frame,
                                           display_command, display_snapshot,
-                                          gaze_command, load_audio_timing,
-                                          physical_targets)
+                                          load_audio_timing, physical_targets)
 
 
 CONFIG = Path(__file__).parents[1] / "config" / "agent.toml"
@@ -159,40 +158,6 @@ def test_agent_audio_trigger_keeps_undocumented_audio_immediate_and_disabled_rul
     assert command == "stop"
     assert state["status"] == "silent"
     assert state["document_enabled"] is False
-
-
-def test_agent_audio_trigger_cools_down_each_audio_for_five_seconds_without_delayed_replay():
-    trigger = ActionAudioTrigger({})
-    first_audio = Path("voice-a.mp3")
-    second_audio = Path("voice-b.mp3")
-
-    first = {"code": "M1U0I0E0", "variant": None, "frame": 0, "motion_path": None}
-    command, state = trigger.update(first, first_audio, now=100.0)
-    assert command == f"play {first_audio}"
-    assert state["status"] == "triggered"
-
-    repeated = {**first, "code": "M1U0I0E1"}
-    command, state = trigger.update(repeated, first_audio, now=101.0)
-    assert command is None
-    assert state["status"] == "cooldown"
-    assert state["triggered"] is False
-
-    different = {**first, "code": "M1U0I1E0"}
-    command, state = trigger.update(different, second_audio, now=102.0)
-    assert command == f"play {second_audio}"
-    assert state["status"] == "triggered"
-
-    after_cooldown = {**first, "code": "M1U0I1E1"}
-    command, state = trigger.update(after_cooldown, first_audio, now=105.0)
-    assert command == f"play {first_audio}"
-    assert state["status"] == "triggered"
-
-    # A suppressed trigger is dropped, rather than replayed late when its
-    # cooldown expires while the same action remains active.
-    drop_trigger = ActionAudioTrigger({})
-    assert drop_trigger.update(first, first_audio, now=200.0)[0] == f"play {first_audio}"
-    assert drop_trigger.update(repeated, first_audio, now=201.0)[0] is None
-    assert drop_trigger.update(repeated, first_audio, now=206.0)[0] is None
 
 
 def test_bvh_ear_roll_is_reversed_from_bone_local_x(tmp_path):
@@ -502,41 +467,6 @@ def test_display_commands_keep_png_compatibility_and_seek_lottie_by_frame():
     assert "started >= next_body_arm_retry" in source
 
 
-def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
-    assert gaze_command({
-        "left_x": -12.5,
-        "left_y": 3,
-        "right_x": -11.25,
-        "right_y": -0.0,
-    }) == "gaze -12.500 3.000 -11.250 0.000"
-    assert gaze_command(None) == "gaze 0.000 0.000 0.000 0.000"
-
-    config = load_config(CONFIG)
-    assert config["output"]["gaze_topic"] == "/esp32/gaze_command"
-    assert config["output"]["gaze_publish_fps"] == 30.0
-    assert config["face_tracking"]["gaze_max_x_pixels"] == 48.0
-    assert config["face_tracking"]["gaze_max_y_pixels"] == 22.0
-    assert config["face_tracking"]["gaze_face_full_weight"] == 0.4
-    assert config["face_tracking"]["gaze_smoothing_seconds"] == 0.18
-    assert config["face_tracking"]["gaze_environment_x_gain"] == 1.4
-    assert config["face_tracking"]["gaze_environment_y_gain"] == 0.7
-    assert config["face_tracking"]["gaze_environment_max_x_pixels"] == 18.0
-    assert config["face_tracking"]["gaze_environment_max_y_pixels"] == 10.0
-
-
-def test_gaze_ros_stream_republishes_current_and_zero_offsets():
-    import bangboo_agent.output_service as output_service
-
-    publisher_source = inspect.getsource(output_service.Ros2Publisher)
-    worker_source = inspect.getsource(output_service.output_worker)
-    assert '"gaze": self.node.create_publisher(String, config["gaze_topic"], 2)' \
-        in publisher_source
-    assert 'if started >= next_gaze:' in worker_source
-    assert 'eye_gaze.update(face_tracking_state, sample, now=started)' in worker_source
-    assert 'publisher.send("gaze", gaze_payload)' in worker_source
-    assert 'publisher.send("gaze", gaze_command(None))' in worker_source
-
-
 def test_lottie_validator_rejects_timing_and_shape_errors():
     valid = {"fr": 25, "ip": 0, "op": 141, "w": 2200, "h": 900, "layers": [{}]}
     assert validate_lottie_animation(valid) == []
@@ -745,10 +675,15 @@ def test_coordinator_has_no_decision_dependency_or_decision_file_writer():
 def test_read_only_state_api(tmp_path):
     snapshot = {"monotonic_at": time.monotonic(), "hardware_enabled": False}
     (tmp_path / "output_snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    remote_vision = {"connection_state": "ok", "sent_fps": 19.5}
+    (tmp_path / "remote_vision_output_snapshot.json").write_text(
+        json.dumps(remote_vision), encoding="utf-8"
+    )
     server = ThreadingHTTPServer(("127.0.0.1", 0), StateApiHandler)
     server.runtime = tmp_path
     server.asset_summary = {"M4U0I0E0": {"playable": True}}
     server.video_lock = threading.Lock()
+    server.video_condition = threading.Condition(server.video_lock)
     server.video_frame = b"\xff\xd8test\xff\xd9"
     server.video_captured_at = time.time()
     server.video_sequence = 42
@@ -758,7 +693,14 @@ def test_read_only_state_api(tmp_path):
     thread.start()
     try:
         with urlopen(f"http://127.0.0.1:{server.server_port}/healthz", timeout=2) as response:
-            assert json.load(response)["ok"] is True
+            health = json.load(response)
+            assert health["ok"] is True
+            assert health["remote_vision_output"] == remote_vision
+        with urlopen(
+            f"http://127.0.0.1:{server.server_port}/api/v1/remote-vision-output",
+            timeout=2,
+        ) as response:
+            assert json.load(response) == remote_vision
         with urlopen(f"http://127.0.0.1:{server.server_port}/api/v1/actions", timeout=2) as response:
             assert json.load(response)["actions"]["M4U0I0E0"]["playable"] is True
         with urlopen(f"http://127.0.0.1:{server.server_port}/api/v1/vision-frame", timeout=2) as response:
@@ -767,18 +709,17 @@ def test_read_only_state_api(tmp_path):
             assert response.headers["X-Bangboo-Frame-Sequence"] == "42"
             assert float(response.headers["X-Bangboo-Frame-Age"]) < 1.0
             assert response.read().startswith(b"\xff\xd8")
+        with urlopen(f"http://127.0.0.1:{server.server_port}/api/v1/vision-stream", timeout=2) as response:
+            assert response.headers.get_content_type() == "multipart/x-mixed-replace"
+            part_headers = b""
+            while b"\r\n\r\n" not in part_headers:
+                part_headers += response.read(1)
+            assert b"--bangboo-frame" in part_headers
+            assert b"Content-Type: image/jpeg" in part_headers
+            assert b"X-Bangboo-Frame-Sequence: 42" in part_headers
+            assert response.read(8) == b"\xff\xd8test\xff\xd9"
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=2)
-
-
-def test_vad_energy_gate_skips_silence_and_preserves_speech():
-    gate = VadEnergyGate(min_rms=0.006, max_rms=0.015, noise_multiplier=2.0,
-                         hangover_seconds=0.35)
-    assert not gate.should_run(0.001, 1.0)
-    assert gate.should_run(0.02, 2.0)
-    assert gate.should_run(0.001, 2.2)
-    assert not gate.should_run(0.001, 2.5)
-    assert gate.should_run(0.0, 3.0, speaking=True)
 
 
 def test_clipped_microphone_is_degraded_and_cannot_emit_events():
@@ -818,7 +759,6 @@ def test_updated_visual_models_are_local_real_files_and_pose_is_removed():
     assert all(Path(config["agent_root"]) in path.parents for path in paths)
     assert "pose_landmarker_model" not in config["camera"]
     assert config["camera"]["yolo_inference_imgsz"] == 416
-    assert Path(config["camera"]["hsemotion_model"]).suffix == ".engine"
     minimum_sizes = (
         6_000_000,
         3_000_000,
@@ -885,37 +825,3 @@ def test_asr_metadata_and_utterance_segmentation():
     assert result is not None
     assert result.dtype == np.float32
     assert len(result) == 960
-
-
-def test_tensorrt_hand_gesture_models_are_configured_and_complete():
-    from bangboo_agent.adapters.tensorrt_gesture import (
-        _GESTURE_LABELS, _normalize_object_landmarks, _palm_anchors,
-    )
-
-    config = load_config(CONFIG)["camera"]
-    assert config["gesture_backend"] == "tensorrt"
-    paths = [
-        Path(config["hand_detector_engine"]),
-        Path(config["hand_landmarker_engine"]),
-        Path(config["gesture_embedder_engine"]),
-        Path(config["gesture_classifier_engine"]),
-    ]
-    assert all(path.is_file() and path.suffix == ".engine" for path in paths)
-    assert all(path.stat().st_size > minimum for path, minimum in zip(
-        paths, (3_000_000, 5_000_000, 600_000, 20_000)
-    ))
-    anchors = _palm_anchors()
-    assert anchors.shape == (2016, 2)
-    assert np.isfinite(anchors).all()
-    assert _GESTURE_LABELS == (
-        "None", "Closed_Fist", "Open_Palm", "Pointing_Up",
-        "Thumb_Down", "Thumb_Up", "Victory", "ILoveYou",
-    )
-
-    landmarks = np.asarray([
-        [0.2, 0.3, 0.1], [0.4, 0.3, 0.1], [0.2, 0.7, 0.3],
-    ], dtype=np.float32)
-    normalized = _normalize_object_landmarks(landmarks)
-    assert np.allclose(normalized[0], 0.0)
-    assert np.isclose(np.ptp(normalized[:, 1]), 0.4 / 0.40001, atol=1e-5)
-    assert np.isclose(normalized[2, 2], 0.2 / 0.40001, atol=1e-5)

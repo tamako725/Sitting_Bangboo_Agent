@@ -3,16 +3,21 @@ from __future__ import annotations
 import json
 import math
 import os
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import tempfile
 from typing import Any, Iterable, Mapping
 import uuid
+
+from .face_reid import ARCFACE_PIPELINE, SFACE_PIPELINE
 
 
 FRIENDLINESS_BASELINE = 3.0
 FRIENDLINESS_MIN = 1.0
 FRIENDLINESS_MAX = 5.0
 FRIENDLINESS_STEP_RATIO = 0.35
+# 低于中立值时，每个正面事件先消退这部分历史负面贡献，再照常累积自身贡献。
+FRIENDLINESS_NEGATIVE_RECOVERY_RATIO = 0.60
 
 FRIENDLINESS_EVENT_CEILINGS = {
     "gesture:thumbs_up": 0.30,
@@ -62,6 +67,37 @@ def _clamp_friendliness(value: float) -> float:
     return max(FRIENDLINESS_MIN, min(FRIENDLINESS_MAX, float(value)))
 
 
+def _friendliness_score(categories: Mapping[str, Any]) -> float:
+    return _clamp_friendliness(
+        FRIENDLINESS_BASELINE
+        + sum(float(value) for value in categories.values())
+    )
+
+
+def _apply_friendliness_event(
+    categories: dict[str, Any],
+    event_key: str,
+    ceiling: float,
+) -> float:
+    """Apply one known event and return the recomputed, clamped score.
+
+    Event order is intentionally observable: each positive event checks the score
+    produced by all preceding events, including events from the same profile tick.
+    """
+    if ceiling > 0.0 and _friendliness_score(categories) < FRIENDLINESS_BASELINE:
+        retained_ratio = 1.0 - FRIENDLINESS_NEGATIVE_RECOVERY_RATIO
+        for category_key, value in categories.items():
+            contribution = float(value)
+            if contribution < 0.0:
+                categories[category_key] = contribution * retained_ratio
+
+    current = float(categories.get(event_key, 0.0))
+    categories[event_key] = current + (
+        ceiling - current
+    ) * FRIENDLINESS_STEP_RATIO
+    return _friendliness_score(categories)
+
+
 def familiarity_coefficient_from_seconds(cumulative_seconds: float) -> float:
     for threshold_seconds, coefficient in FAMILIARITY_THRESHOLDS:
         if cumulative_seconds >= threshold_seconds:
@@ -91,6 +127,23 @@ def _cosine_distance(left: Iterable[float], right: Iterable[float]) -> float:
         return 1.0
     similarity = sum(x * y for x, y in zip(a, b)) / (norm_a * norm_b)
     return 1.0 - max(-1.0, min(1.0, similarity))
+
+
+@dataclass(frozen=True)
+class MatchResult:
+    """Auditable match decision; embeddings never leave the private worker."""
+
+    pipeline: str
+    user_id: str | None
+    accepted: bool
+    reason: str
+    nearest_distance: float | None
+    centroid_distance: float | None
+    second_nearest_distance: float | None
+    margin: float | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 def _chmod_best_effort(path: Path, mode: int) -> None:
@@ -163,8 +216,15 @@ class UserLibrary:
         friendliness_enabled: bool = True,
         max_size: int = 20,
         match_threshold: float = 0.593,
+        centroid_match_threshold: float | None = None,
+        match_margin: float = 0.0,
+        arcface_nearest_threshold: float = 0.30,
+        arcface_centroid_threshold: float = 0.30,
+        arcface_match_margin: float = 0.08,
         embeddings_per_user: int = 5,
         store_photos: bool = False,
+        sface_pipeline: str = SFACE_PIPELINE,
+        arcface_pipeline: str = ARCFACE_PIPELINE,
     ):
         self.enabled = bool(enabled)
         self.friendliness_enabled = bool(friendliness_enabled)
@@ -173,8 +233,19 @@ class UserLibrary:
         self.photos_dir = self.root / "photos" if self.root is not None else None
         self.max_size = max(1, int(max_size))
         self.match_threshold = float(match_threshold)
+        self.centroid_match_threshold = float(
+            match_threshold
+            if centroid_match_threshold is None
+            else centroid_match_threshold
+        )
+        self.match_margin = max(0.0, float(match_margin))
+        self.arcface_nearest_threshold = float(arcface_nearest_threshold)
+        self.arcface_centroid_threshold = float(arcface_centroid_threshold)
+        self.arcface_match_margin = max(0.0, float(arcface_match_margin))
         self.embeddings_per_user = max(1, int(embeddings_per_user))
         self.store_photos = bool(store_photos)
+        self.sface_pipeline = str(sface_pipeline or SFACE_PIPELINE)
+        self.arcface_pipeline = str(arcface_pipeline or ARCFACE_PIPELINE)
         self.users: dict[str, dict[str, Any]] = {}
         self.revision = 0
         self._dirty = False
@@ -195,9 +266,32 @@ class UserLibrary:
             enabled=bool(config.get("enabled", False)),
             friendliness_enabled=bool(config.get("friendliness_enabled", True)),
             max_size=int(config.get("max_users", 20)),
-            match_threshold=float(config.get("match_threshold", 0.593)),
+            match_threshold=float(
+                config.get(
+                    "nearest_match_threshold",
+                    config.get("nearest_threshold", config.get("match_threshold", 0.593)),
+                )
+            ),
+            centroid_match_threshold=float(
+                config.get(
+                    "centroid_match_threshold",
+                    config.get("centroid_threshold", config.get("match_threshold", 0.593)),
+                )
+            ),
+            match_margin=float(
+                config.get("match_margin", config.get("minimum_match_margin", 0.0))
+            ),
+            arcface_nearest_threshold=float(
+                config.get("arcface_nearest_threshold", 0.30)
+            ),
+            arcface_centroid_threshold=float(
+                config.get("arcface_centroid_threshold", 0.30)
+            ),
+            arcface_match_margin=float(config.get("arcface_match_margin", 0.08)),
             embeddings_per_user=int(config.get("embeddings_per_user", 5)),
             store_photos=bool(config.get("store_photos", False)),
+            sface_pipeline=str(config.get("sface_pipeline", SFACE_PIPELINE)),
+            arcface_pipeline=str(config.get("arcface_pipeline", ARCFACE_PIPELINE)),
         )
 
     def _load(self) -> None:
@@ -215,6 +309,7 @@ class UserLibrary:
             self.revision = 0
 
         changed = self._ensure_slots_assigned()
+        changed = self._ensure_embedding_schema() or changed
         changed = self._ensure_profile_fields() or changed
         if changed:
             self._commit()
@@ -225,7 +320,7 @@ class UserLibrary:
         assert self.index_path is not None
         _atomic_write_json(
             self.index_path,
-            {"schema_version": 1, "revision": self.revision, "users": self.users},
+            {"schema_version": 2, "revision": self.revision, "users": self.users},
         )
 
     def _commit(self) -> None:
@@ -265,6 +360,29 @@ class UserLibrary:
                     changed = True
         return changed
 
+    def _ensure_embedding_schema(self) -> bool:
+        """Promote schema-v1 vectors to their real SFace pipeline in place."""
+        changed = False
+        for record in self.users.values():
+            grouped = record.get("embeddings_by_pipeline")
+            if not isinstance(grouped, dict):
+                grouped = {}
+                record["embeddings_by_pipeline"] = grouped
+                changed = True
+
+            legacy = record.get("embeddings")
+            if isinstance(legacy, list) and legacy:
+                samples = grouped.get(self.sface_pipeline)
+                if not isinstance(samples, list):
+                    samples = []
+                    grouped[self.sface_pipeline] = samples
+                    changed = True
+                for sample in legacy:
+                    if isinstance(sample, list) and sample and sample not in samples:
+                        samples.append(sample)
+                        changed = True
+        return changed
+
     def _allocate_slot(self) -> int:
         used = {record.get("slot") for record in self.users.values()}
         for slot in range(1, self.max_size + 1):
@@ -272,20 +390,107 @@ class UserLibrary:
                 return slot
         return self.max_size + 1
 
-    def match(self, embedding: Iterable[float] | None) -> tuple[str | None, float | None]:
+    @staticmethod
+    def _centroid(samples: list[list[float]]) -> list[float] | None:
+        if not samples:
+            return None
+        width = len(samples[0])
+        compatible = [sample for sample in samples if len(sample) == width]
+        if not compatible or width == 0:
+            return None
+        return [
+            sum(float(sample[index]) for sample in compatible) / len(compatible)
+            for index in range(width)
+        ]
+
+    def match_structured(
+        self,
+        embedding: Iterable[float] | None,
+        *,
+        pipeline: str | None = None,
+    ) -> MatchResult:
+        pipeline_name = str(pipeline or self.sface_pipeline)
+        empty = MatchResult(
+            pipeline_name, None, False, "no_candidates", None, None, None, None
+        )
         if not self.enabled or not self.users or embedding is None:
-            return None, None
-        best_user_id = None
-        best_distance = None
+            return empty
+        query = [float(value) for value in embedding]
+        if not query:
+            return MatchResult(
+                pipeline_name, None, False, "empty_embedding", None, None, None, None
+            )
+
+        nearest_threshold, centroid_threshold, required_margin = (
+            self.match_parameters(pipeline_name)
+        )
+        candidates: list[tuple[str, float, float]] = []
         for user_id, record in self.users.items():
-            for sample in record.get("embeddings", []):
-                distance = _cosine_distance(embedding, sample)
-                if best_distance is None or distance < best_distance:
-                    best_user_id = user_id
-                    best_distance = distance
-        if best_distance is not None and best_distance <= self.match_threshold:
-            return best_user_id, best_distance
-        return None, best_distance
+            grouped = record.get("embeddings_by_pipeline", {})
+            if not isinstance(grouped, dict):
+                continue
+            raw_samples = grouped.get(pipeline_name, [])
+            samples = [
+                [float(value) for value in sample]
+                for sample in raw_samples
+                if isinstance(sample, list) and len(sample) == len(query)
+            ]
+            centroid = self._centroid(samples)
+            if not samples or centroid is None:
+                continue
+            nearest = min(_cosine_distance(query, sample) for sample in samples)
+            centroid_distance = _cosine_distance(query, centroid)
+            candidates.append((user_id, nearest, centroid_distance))
+        if not candidates:
+            return empty
+
+        candidates.sort(key=lambda candidate: (candidate[1], candidate[2], candidate[0]))
+        user_id, nearest, centroid_distance = candidates[0]
+        second = candidates[1][1] if len(candidates) > 1 else None
+        margin = second - nearest if second is not None else None
+        if nearest > nearest_threshold:
+            accepted, reason = False, "nearest_threshold"
+        elif centroid_distance > centroid_threshold:
+            accepted, reason = False, "centroid_threshold"
+        elif margin is not None and margin < required_margin:
+            accepted, reason = False, "ambiguous_margin"
+        else:
+            accepted, reason = True, "accepted"
+        return MatchResult(
+            pipeline_name,
+            user_id,
+            accepted,
+            reason,
+            nearest,
+            centroid_distance,
+            second,
+            margin,
+        )
+
+    def match_parameters(self, pipeline: str) -> tuple[float, float, float]:
+        """Return (nearest, centroid, margin) without mixing model spaces."""
+        if str(pipeline) == self.arcface_pipeline:
+            return (
+                self.arcface_nearest_threshold,
+                self.arcface_centroid_threshold,
+                self.arcface_match_margin,
+            )
+        return (
+            self.match_threshold,
+            self.centroid_match_threshold,
+            self.match_margin,
+        )
+
+    def match(
+        self,
+        embedding: Iterable[float] | None,
+        pipeline: str | None = None,
+    ) -> tuple[str | None, float | None]:
+        result = self.match_structured(embedding, pipeline=pipeline)
+        return (
+            result.user_id if result.accepted else None,
+            result.nearest_distance,
+        )
 
     def enroll(
         self,
@@ -293,7 +498,27 @@ class UserLibrary:
         face_jpeg: bytes | None,
         now: float,
     ) -> str | None:
-        if not self.enabled or embedding is None:
+        return self.enroll_embeddings(
+            {self.sface_pipeline: embedding} if embedding is not None else {},
+            face_jpeg,
+            now,
+        )
+
+    def enroll_embeddings(
+        self,
+        embeddings: Mapping[str, Iterable[float] | None],
+        face_jpeg: bytes | None,
+        now: float,
+    ) -> str | None:
+        normalized = {
+            str(pipeline): [float(value) for value in embedding]
+            for pipeline, embedding in embeddings.items()
+            if pipeline and embedding is not None
+        }
+        normalized = {
+            pipeline: vector for pipeline, vector in normalized.items() if vector
+        }
+        if not self.enabled or not normalized:
             return None
         if len(self.users) >= self.max_size:
             self._evict_oldest()
@@ -305,8 +530,14 @@ class UserLibrary:
             photo_name = f"{user_id}.jpg"
             _atomic_write_bytes(self.photos_dir / photo_name, bytes(face_jpeg))
 
+        sface_vector = normalized.get(self.sface_pipeline)
         self.users[user_id] = {
-            "embeddings": [[float(value) for value in embedding]],
+            "embeddings_by_pipeline": {
+                pipeline: [vector] for pipeline, vector in normalized.items()
+            },
+            # Keep the schema-v1 field throughout the migration window so the
+            # private library remains rollback-readable by the old service.
+            "embeddings": [sface_vector] if sface_vector is not None else [],
             "created_at": float(now),
             "last_interaction_at": float(now),
             "photo_name": photo_name,
@@ -349,15 +580,28 @@ class UserLibrary:
         self._commit()
         return True
 
-    def add_embedding_sample(self, user_id: str, embedding: Iterable[float] | None) -> bool:
+    def add_embedding_sample(
+        self,
+        user_id: str,
+        embedding: Iterable[float] | None,
+        pipeline: str | None = None,
+    ) -> bool:
         if not self.enabled or user_id not in self.users or embedding is None:
             return False
         sample = [float(value) for value in embedding]
-        samples = self.users[user_id].setdefault("embeddings", [])
+        if not sample:
+            return False
+        pipeline_name = str(pipeline or self.sface_pipeline)
+        grouped = self.users[user_id].setdefault("embeddings_by_pipeline", {})
+        samples = grouped.setdefault(pipeline_name, [])
         if samples and sample == samples[-1]:
             return False
         samples.append(sample)
         del samples[:-self.embeddings_per_user]
+        if pipeline_name == self.sface_pipeline:
+            self.users[user_id]["embeddings"] = [
+                [float(value) for value in vector] for vector in samples
+            ]
         self._commit()
         return True
 
@@ -379,10 +623,8 @@ class UserLibrary:
             return False
         record = self.users[user_id]
         categories = record.setdefault("friendliness_categories", {})
-        current = float(categories.get(event_key, 0.0))
-        categories[event_key] = current + (ceiling - current) * FRIENDLINESS_STEP_RATIO
-        record["friendliness_score"] = _clamp_friendliness(
-            FRIENDLINESS_BASELINE + sum(float(value) for value in categories.values())
+        record["friendliness_score"] = _apply_friendliness_event(
+            categories, event_key, ceiling
         )
         self._commit()
         return True
@@ -413,16 +655,10 @@ class UserLibrary:
                 ceiling = FRIENDLINESS_EVENT_CEILINGS.get(event_key)
                 if ceiling is None:
                     continue
-                current = float(categories.get(event_key, 0.0))
-                categories[event_key] = current + (
-                    ceiling - current
-                ) * FRIENDLINESS_STEP_RATIO
-                changed = True
-            if changed:
-                record["friendliness_score"] = _clamp_friendliness(
-                    FRIENDLINESS_BASELINE
-                    + sum(float(value) for value in categories.values())
+                record["friendliness_score"] = _apply_friendliness_event(
+                    categories, event_key, ceiling
                 )
+                changed = True
         if interaction_dt > 0.0:
             record["cumulative_interaction_seconds"] = float(
                 record.get("cumulative_interaction_seconds", 0.0)

@@ -53,13 +53,7 @@ const M_REASON_LABELS = {
   "无信号(默认兜底)": "当前没有有效交互信号，进入默认待机",
   M2: "检测到非接触互动信号",
 };
-// The robot output itself remains at 100 Hz, but browsers do not benefit from
-// rebuilding the dashboard at that rate.  Keep the control view responsive
-// while leaving CPU time for perception and ASR on the Orin.
-const STATE_POLL_INTERVAL_MS = 100;
-const VISION_FRAME_INTERVAL_MS = 200;
-const VIEWER_FRAME_INTERVAL_MS = 1000 / 20;
-const BACKGROUND_POLL_INTERVAL_MS = 1000;
+const STATE_POLL_INTERVAL_MS = 20;
 let expressionDisplay = null;
 
 class Viewer {
@@ -67,10 +61,7 @@ class Viewer {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x081116);
     this.camera = new THREE.PerspectiveCamera(40, 1, 0.01, 20);
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: false,
-      powerPreference: 'high-performance',
-    });
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.robot = null;
     this.face = null;
@@ -81,13 +72,7 @@ class Viewer {
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
     this.lastTime = performance.now();
-    this.lastRenderTime = this.lastTime - VIEWER_FRAME_INTERVAL_MS;
-    this.renderer.setPixelRatio(1);
-    const gl = this.renderer.getContext();
-    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
-    this.gpuRenderer = debugInfo
-      ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
-      : gl.getParameter(gl.RENDERER);
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.4));
     $('viewport').append(this.renderer.domElement);
     this.camera.position.set(0.62, 0.34, 0.72);
     this.controls.target.set(0.08, 0.12, 0);
@@ -111,7 +96,7 @@ class Viewer {
         this.scene.add(robot);
         this.addTouchHotspots();
         this.installTouchInteraction();
-        $('model-status').textContent = `模型就绪 · GPU: ${this.gpuRenderer} · 红色=位置/时间 · 橙色=含力度`;
+        $('model-status').textContent = '模型就绪 · 红色=位置/时间 · 橙色=含力度';
         resolve();
       }, undefined, reject);
     });
@@ -201,15 +186,8 @@ class Viewer {
 
   animate(now = performance.now()) {
     requestAnimationFrame((time) => this.animate(time));
-    if (document.hidden) {
-      this.lastTime = now;
-      this.lastRenderTime = now;
-      return;
-    }
-    if (now - this.lastRenderTime < VIEWER_FRAME_INTERVAL_MS) return;
     const dt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
     this.lastTime = now;
-    this.lastRenderTime = now;
     const blend = 1 - Math.exp(-dt / 0.045);
     if (this.robot) JOINTS.forEach((name, index) => {
       this.current[index] += (this.targets[index] - this.current[index]) * blend;
@@ -251,7 +229,8 @@ LABELS.forEach((label, index) => {
 let stopped = false;
 let lastAudio = -1;
 let browserAudioEnabled = false;
-let visionFrameAbortController = null;
+let visionReconnectTimer = null;
+let visionReconnectDelayMs = 500;
 let activeTouchArea = null;
 let activeTouchForce = 0;
 let touchHeartbeatTimer = null;
@@ -342,8 +321,10 @@ function renderVision(perception) {
   $('vision-distance').textContent = shown(data.distance_level);
   $('vision-confidence').textContent = fixed(data.confidence, 3);
   renderIdentity(data.identity);
-  if (meta.status !== 'ok' || !line?.available) {
-    $('vision-image').classList.remove('visible');
+  if (meta.status === 'ok' && line?.available) {
+    $('vision-placeholder').hidden = true;
+    $('vision-image').classList.add('visible');
+  } else {
     $('vision-placeholder').hidden = false;
   }
 }
@@ -638,8 +619,6 @@ window.addEventListener('pointerup', stopTouch);
 window.addEventListener('blur', stopTouch);
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopTouch(); });
 window.addEventListener('pagehide', () => {
-  stopped = true;
-  stopVisionFrames();
   clearInterval(touchHeartbeatTimer);
   const payload = new Blob([JSON.stringify({ active: false, area: 'none', force: 0 })], { type: 'application/json' });
   navigator.sendBeacon?.('/api/touch-input', payload);
@@ -655,10 +634,6 @@ $('touch-force').addEventListener('input', () => {
 
 async function pollState() {
   while (!stopped) {
-    if (document.hidden) {
-      await new Promise((resolve) => setTimeout(resolve, BACKGROUND_POLL_INTERVAL_MS));
-      continue;
-    }
     const began = performance.now();
     try {
       const response = await fetch('/api/state', { cache: 'no-store' });
@@ -674,56 +649,27 @@ async function pollState() {
   }
 }
 
-async function pollVisionFrames() {
-  const canvas = $('vision-image');
-  const context = canvas.getContext('2d', { alpha: false });
-  while (!stopped) {
-    if (document.hidden) {
-      await new Promise((resolve) => setTimeout(resolve, BACKGROUND_POLL_INTERVAL_MS));
-      continue;
-    }
-    const began = performance.now();
-    const controller = new AbortController();
-    visionFrameAbortController = controller;
-    let bitmap = null;
-    try {
-      const response = await fetch(`/api/vision-frame?t=${Date.now()}`, {
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      bitmap = await createImageBitmap(await response.blob());
-      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
-      }
-      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      canvas.classList.add('visible');
-      $('vision-placeholder').hidden = true;
-    } catch (error) {
-      if (!stopped && error.name !== 'AbortError') {
-        canvas.classList.remove('visible');
-        $('vision-placeholder').hidden = false;
-        $('vision-placeholder').textContent = `B 线标注画面尚未就绪：${error.message}`;
-      }
-    } finally {
-      if (bitmap) bitmap.close();
-      if (visionFrameAbortController === controller) visionFrameAbortController = null;
-    }
-    await new Promise((resolve) => setTimeout(
-      resolve,
-      Math.max(0, VISION_FRAME_INTERVAL_MS - (performance.now() - began)),
-    ));
-  }
+function connectVisionStream() {
+  if (stopped) return;
+  const image = $('vision-image');
+  image.src = `/api/vision-stream?t=${Date.now()}`;
+  image.classList.add('visible');
 }
 
-function stopVisionFrames() {
-  visionFrameAbortController?.abort();
-  visionFrameAbortController = null;
-  const canvas = $('vision-image');
-  canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
-  canvas.classList.remove('visible');
-}
+$('vision-image').addEventListener('load', () => {
+  visionReconnectDelayMs = 500;
+  $('vision-placeholder').hidden = true;
+});
+
+$('vision-image').addEventListener('error', () => {
+  if (stopped) return;
+  $('vision-image').classList.remove('visible');
+  $('vision-placeholder').hidden = false;
+  $('vision-placeholder').textContent = 'B 线标注画面尚未就绪，正在重新连接视频流';
+  clearTimeout(visionReconnectTimer);
+  visionReconnectTimer = setTimeout(connectVisionStream, visionReconnectDelayMs);
+  visionReconnectDelayMs = Math.min(4000, visionReconnectDelayMs * 2);
+});
 
 $('browser-audio-toggle').addEventListener('click', () => {
   browserAudioEnabled = !browserAudioEnabled;
@@ -736,12 +682,11 @@ $('end-simulation').addEventListener('click', async () => {
   if (!confirm('结束当前网页仿真？这不会停止 Agent。')) return;
   $('end-simulation').disabled = true;
   stopTouch();
-  stopped = true;
-  stopVisionFrames();
   try { await fetch('/api/shutdown', { method: 'POST' }); } catch { /* server may close first */ }
+  stopped = true;
   $('stopped-overlay').hidden = false;
 });
 
 viewer.load().catch((error) => { $('model-status').textContent = `模型加载失败：${error.message}`; });
 pollState();
-pollVisionFrames();
+connectVisionStream();

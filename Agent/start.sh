@@ -35,4 +35,10 @@ export KMP_BLOCKTIME="${KMP_BLOCKTIME:-0}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 
+# The operational default is the standalone C-line. Supplying any explicit
+# run option preserves access to the full supervised Agent modes.
+if [[ $# -eq 0 ]]; then
+    set -- --audio-only
+fi
+
 exec "$ROOT/.venv/bin/python" "$ROOT/run_agent.py" --config "$ROOT/config/agent.toml" run "$@"

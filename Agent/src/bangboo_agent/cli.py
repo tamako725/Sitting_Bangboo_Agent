@@ -207,6 +207,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--no-camera", action="store_true")
     run.add_argument("--no-audio", action="store_true")
     run.add_argument("--no-api", action="store_true")
+    run.add_argument(
+        "--audio-only",
+        action="store_true",
+        help="run only microphone, VAD, ASR and optional remote audio output",
+    )
     run.add_argument("--physical-simulation", action="store_true",
                      help="subscribe to the web simulator's D-line touch input")
     run.add_argument("--duration", type=float, help=argparse.SUPPRESS)
@@ -225,10 +230,16 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(args.config)
 
     if args.command == "run":
+        if args.audio_only and (args.enable_hardware or args.no_audio or args.physical_simulation):
+            parser.error(
+                "--audio-only cannot be combined with --enable-hardware, "
+                "--no-audio or --physical-simulation"
+            )
         config = with_runtime_overrides(config, enable_hardware=args.enable_hardware,
                                         no_camera=args.no_camera, no_audio=args.no_audio,
                                         no_api=args.no_api,
-                                        physical_simulation=args.physical_simulation)
+                                        physical_simulation=args.physical_simulation,
+                                        audio_only=args.audio_only)
         Path(config["paths"]["runtime"]).mkdir(parents=True, exist_ok=True)
         try:
             with AgentSingleInstance(config, args.duration) as instance:

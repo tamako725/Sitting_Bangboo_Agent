@@ -1,0 +1,18 @@
+[Unit]
+Description=Bangboo Orin to Raspberry Pi vision API SSH tunnel
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=30
+StartLimitBurst=10
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/bangboo/remote-vision-tunnel.env
+ExecStart=/usr/bin/ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -i ${BANGBOO_SSH_KEY} -L 127.0.0.1:${BANGBOO_LOCAL_PORT}:127.0.0.1:${BANGBOO_REMOTE_PORT} ${BANGBOO_PI_USER}@${BANGBOO_PI_HOST}
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

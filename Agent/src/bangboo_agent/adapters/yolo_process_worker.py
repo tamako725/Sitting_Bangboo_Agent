@@ -7,6 +7,7 @@ prevents a slow detector from blocking camera acquisition.
 
 from __future__ import annotations
 
+import os
 import pickle
 from pathlib import Path
 import struct
@@ -39,30 +40,39 @@ def _write_message(stream, value) -> None:
     stream.flush()
 
 
-def _run_tensorrt(model_name: str, confidence: float, inference_imgsz: int) -> None:
-    from tensorrt_yolo import TensorRTYolo
+def run(
+    model_name: str,
+    confidence: float,
+    inference_imgsz: int,
+    cpu_threads: int = 2,
+) -> None:
+    # TensorRT writes logger messages to the process' native stdout even when
+    # Python logging is directed elsewhere.  Preserve the original pipe solely
+    # for framed replies, then route all incidental native/Python stdout to
+    # stderr so it can never corrupt the binary protocol.
+    response_stream = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    if Path(model_name).suffix.lower() == ".engine":
+        from tensorrt_yolo import TensorRTYolo
 
-    detector = TensorRTYolo(model_name, confidence, inference_imgsz)
-    print(
-        f"YOLO backend=tensorrt engine={model_name} device=Orin",
-        file=sys.stderr,
-        flush=True,
-    )
-    try:
-        while True:
-            frame = _read_message(sys.stdin.buffer)
-            if frame is None:
-                return
-            _write_message(sys.stdout.buffer, detector(frame))
-    finally:
-        detector.close()
-
-
-def run(model_name: str, confidence: float, inference_imgsz: int) -> None:
-    if Path(model_name).suffix == ".engine":
-        _run_tensorrt(model_name, confidence, inference_imgsz)
+        detector = TensorRTYolo(model_name, confidence, inference_imgsz)
+        print(
+            f"YOLO backend=tensorrt engine={model_name} device=Orin",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            while True:
+                frame = _read_message(sys.stdin.buffer)
+                if frame is None:
+                    return
+                _write_message(response_stream, detector(frame))
+        finally:
+            detector.close()
+            response_stream.close()
         return
 
+    import torch
     from ultralytics import YOLO
 
     torch.set_num_threads(max(1, int(cpu_threads)))
@@ -90,7 +100,7 @@ def run(model_name: str, confidence: float, inference_imgsz: int) -> None:
                 "bbox": tuple(float(value) for value in box.xyxy[0].tolist()),
                 "conf": float(box.conf[0].item()),
             })
-        _write_message(sys.stdout.buffer, persons)
+        _write_message(response_stream, persons)
 
 
 if __name__ == "__main__":
