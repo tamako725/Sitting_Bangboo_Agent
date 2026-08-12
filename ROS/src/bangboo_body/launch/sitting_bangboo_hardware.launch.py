@@ -53,6 +53,7 @@ def generate_launch_description():
             ],
             output='screen',
             emulate_tty=True,
+            condition=IfCondition(LaunchConfiguration('start_esp32_node')),
         ),
         Node(
             package='bangboo_body',
@@ -98,6 +99,7 @@ def generate_launch_description():
             ],
             output='screen',
             emulate_tty=True,
+            condition=IfCondition(LaunchConfiguration('start_camera_node')),
         ),
     ]
     return LaunchDescription(
@@ -109,6 +111,8 @@ def generate_launch_description():
                 'audio_device', default_value='hw:CARD=MAX98357A,DEV=0'
             ),
             DeclareLaunchArgument('start_audio_node', default_value='true'),
+            DeclareLaunchArgument('start_esp32_node', default_value='false'),
+            DeclareLaunchArgument('start_camera_node', default_value='false'),
             TimerAction(period=1.0, actions=nodes),
         ]
     )

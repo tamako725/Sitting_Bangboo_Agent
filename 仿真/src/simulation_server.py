@@ -53,6 +53,10 @@ ROS_WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
 AGENT_API_FRESH_SECONDS = 1.5
 MAX_LOTTIE_BYTES = 2_000_000
 SHARED_LOTTIE_DIRECTORY = "邦布面部表情Lottie动画"
+EXPRESSION_ASSET_HISTORY_SIZE = 16
+EXPRESSION_TRANSITION_RELATIVE_PATH = Path(
+    "4. 眨眼切换、睡觉/犯困睡觉.json"
+)
 
 
 def clamp(value: float, limits: tuple[float, float]) -> float:
@@ -347,6 +351,13 @@ class SimulationState:
         self.expression_metadata: dict | None = None
         self.expression_asset_version = 0
         self.expression_frame_sequence = 0
+        # A browser can observe state version N immediately before the Agent
+        # switches to version N+1. Retain recent immutable version mappings so
+        # the delayed HTTP request still receives the asset it asked for.
+        self.expression_assets_by_version: dict[int, tuple[Path, str]] = {}
+        self.expression_transition_path = (
+            self.shared_lottie_root / EXPRESSION_TRANSITION_RELATIVE_PATH
+        )
         self.audio_path: Path | None = None
         self.audio_version = 0
         self.agent_perception: dict | None = None
@@ -586,6 +597,14 @@ class SimulationState:
                 self.expression_metadata = metadata
                 if asset_changed:
                     self.expression_asset_version += 1
+                    if path is not None and expression_type is not None:
+                        self.expression_assets_by_version[
+                            self.expression_asset_version
+                        ] = (path, expression_type)
+                        while (len(self.expression_assets_by_version)
+                               > EXPRESSION_ASSET_HISTORY_SIZE):
+                            oldest = next(iter(self.expression_assets_by_version))
+                            del self.expression_assets_by_version[oldest]
                 self.expression_frame_sequence += 1
                 self._channel("display", payload)
         except Exception as error:
@@ -1123,9 +1142,27 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             self._json(HTTPStatus.OK if fresh else HTTPStatus.SERVICE_UNAVAILABLE,
                        {"ok": fresh, "channels": state["channels"]}); return
         if path == "/api/expression":
+            query = parse_qs(parsed.query)
+            requested_version = None
+            if "v" in query:
+                try:
+                    requested_version = int(query["v"][0])
+                except (ValueError, IndexError):
+                    self._json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid_expression_version"},
+                    ); return
             with self.context.state.lock:
-                asset = self.context.state.expression_path
-                expression_type = self.context.state.expression_type
+                if requested_version is None:
+                    asset = self.context.state.expression_path
+                    expression_type = self.context.state.expression_type
+                else:
+                    versioned = self.context.state.expression_assets_by_version.get(
+                        requested_version
+                    )
+                    asset, expression_type = (
+                        versioned if versioned is not None else (None, None)
+                    )
             content_type = {
                 "image": "image/png",
                 "lottie": "application/json; charset=utf-8",
@@ -1133,6 +1170,14 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             if content_type is None:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "asset_not_available"}); return
             self._asset(asset, content_type); return
+        if path == "/api/expression-transition":
+            asset = self.context.state.expression_transition_path
+            if not asset.is_file():
+                self._json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "transition_asset_not_available"},
+                ); return
+            self._asset(asset, "application/json; charset=utf-8"); return
         if path == "/api/audio":
             with self.context.state.lock: asset = self.context.state.audio_path
             self._asset(asset, "audio/mpeg"); return

@@ -217,3 +217,27 @@ def test_entry_to_loop_transition_uses_state_continuous_bridge():
         atol=1e-12,
     )
     np.testing.assert_allclose(before_loop["joints"], loop_first["joints"], atol=1e-4)
+
+
+def test_committed_acceleration_uses_previous_final_output_velocity():
+    library = _SegmentedLibrary()
+    player = MotionPlayer(library, blend_seconds=0.0)
+    player.request("M1U0I0E0", now=0.0)
+
+    # Model a 50% overlay: sample() reports a 1 rad/s source velocity while
+    # the final mixed position advances steadily at 0.5 rad/s. The old code
+    # compared those two different signals every cycle and emitted -50 rad/s².
+    player.sample(0.0)
+    player.commit_output_pose(np.zeros(7), now=0.0)
+
+    player.sample(0.01)
+    player.last_velocity = np.ones(7)
+    player.commit_output_pose(np.full(7, 0.005), now=0.01)
+    np.testing.assert_array_equal(player.last_acceleration, np.zeros(7))
+
+    player.sample(0.02)
+    player.last_velocity = np.ones(7)
+    player.commit_output_pose(np.full(7, 0.010), now=0.02)
+
+    np.testing.assert_allclose(player.last_velocity, np.full(7, 0.5))
+    np.testing.assert_allclose(player.last_acceleration, np.zeros(7), atol=1e-12)

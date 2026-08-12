@@ -443,6 +443,49 @@ def test_gentle_response_retargets_authored_yaw_and_preserves_other_joints():
     assert state["action_code"] == "M2U0I1E0"
 
 
+def test_face_tracking_clamps_blended_yaw_but_preserves_inactive_authored_yaw():
+    controller = FaceAttentionController(
+        _config(max_yaw_degrees=20.0, max_blended_yaw_degrees=15.0),
+        random_seed=7,
+    )
+    controller.update_from_perception(
+        _perception(1, azimuth=30.0, elevation=0.0), 1.0
+    )
+    source = np.zeros(7)
+
+    low_weight, low_state = controller.apply(
+        source,
+        _sample("M1U0I0E0", "once", 250),
+        1.0,
+        touch_area="none",
+    )
+    assert math.isclose(math.degrees(low_weight[YAW_INDEX]), 8.0, abs_tol=1e-9)
+    assert low_state["blended_yaw_limited"] is False
+
+    high_weight, high_state = controller.apply(
+        source,
+        _sample("M2U1I0E0", "once", 125),
+        1.1,
+        touch_area="none",
+    )
+    assert math.isclose(math.degrees(high_weight[YAW_INDEX]), 15.0, abs_tol=1e-9)
+    assert high_state["max_blended_yaw_degrees"] == 15.0
+    assert high_state["blended_yaw_limited"] is True
+    assert high_state["blended_yaw_before_limit_degrees"] == 18.0
+
+    authored = source.copy()
+    authored[YAW_INDEX] = math.radians(30.0)
+    inactive, inactive_state = controller.apply(
+        authored,
+        _sample("M4U0I0E1", "loop", 20, 100),
+        1.2,
+        touch_area="none",
+    )
+    assert math.isclose(math.degrees(inactive[YAW_INDEX]), 30.0, abs_tol=1e-9)
+    assert inactive_state["active"] is False
+    assert inactive_state["blended_yaw_limited"] is False
+
+
 def test_angry_response_tracks_face_and_locks_gaze_for_the_full_clip():
     source = np.array(
         [math.radians(-4.0), 0.2, math.radians(-12.0), 0.1, 0.2, 0.3, 0.4]

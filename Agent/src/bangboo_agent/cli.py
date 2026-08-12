@@ -59,13 +59,13 @@ def inspect_assets(config: dict, deep: bool = False) -> dict:
                     display_timing = {
                         "source_fps": animation["source_fps"],
                         "motion_fps": motion_fps,
-                        "effective_fps": motion_fps,
+                        "effective_fps": animation["source_fps"],
                         "fps_matched": (
                             math.isclose(animation["source_fps"], motion_fps,
                                          rel_tol=0.0, abs_tol=1e-3)
                             if motion_fps is not None else None
                         ),
-                        "sync_mode": "bvh_frame",
+                        "sync_mode": "phase_source_time",
                         "frame_count": animation["frame_count"],
                         "end_behavior": "hold_last",
                     }
@@ -90,7 +90,7 @@ def inspect_assets(config: dict, deep: bool = False) -> dict:
                         "catalog": True,
                         "sources": source_details,
                         "source_count": len(source_details),
-                        "sync_mode": "bvh_frame",
+                        "sync_mode": "phase_source_time",
                         "frame_ranges": "inclusive",
                         "playback_modes": playback_modes,
                     }
@@ -107,7 +107,7 @@ def inspect_assets(config: dict, deep: bool = False) -> dict:
                             float(library.motion(assets.motions[0])["fps"])
                             if assets.motions else None
                         ),
-                        "sync_mode": "bvh_frame",
+                        "sync_mode": "phase_source_time",
                         "frame_count": animation["frame_count"],
                         "end_behavior": "hold_last",
                     }
@@ -233,11 +233,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         if args.physical_simulation and args.physical_gpio:
             parser.error("--physical-simulation and --physical-gpio are mutually exclusive")
-        config = with_runtime_overrides(config, enable_hardware=args.enable_hardware,
-                                        no_camera=args.no_camera, no_audio=args.no_audio,
-                                        no_api=args.no_api,
-                                        physical_simulation=args.physical_simulation,
-                                        physical_gpio=args.physical_gpio)
+        try:
+            config = with_runtime_overrides(
+                config,
+                enable_hardware=args.enable_hardware,
+                no_camera=args.no_camera,
+                no_audio=args.no_audio,
+                no_api=args.no_api,
+                physical_simulation=args.physical_simulation,
+                physical_gpio=args.physical_gpio,
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            parser.error(str(error))
         Path(config["paths"]["runtime"]).mkdir(parents=True, exist_ok=True)
         try:
             with AgentSingleInstance(config, args.duration) as instance:

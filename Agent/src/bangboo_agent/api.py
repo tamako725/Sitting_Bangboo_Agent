@@ -2,77 +2,32 @@ from __future__ import annotations
 
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import hmac
 import json
-import os
 from pathlib import Path
 from queue import Empty
 import threading
 import time
 from urllib.parse import urlparse
 
-from .ipc import put_latest
 from .motion import ActionLibrary
+from .remote_vision_receiver import RemoteVisionError, RemoteVisionReceiver
 from .state_io import read_json
 
 
-REMOTE_AUDIO_PATH = "/api/v1/perception/audio"
+REMOTE_VISION_PATH = "/api/v1/perception/vision"
 
 
-def normalize_remote_audio(payload: object, received_at: float | None = None) -> tuple[dict, tuple[str, str], int]:
-    if not isinstance(payload, dict):
-        raise ValueError("payload_must_be_an_object")
-    source = payload.get("source", "remote_pc")
-    session = payload.get("session_id", "default")
-    sequence = payload.get("sequence")
-    state = payload.get("state")
-    counters = payload.get("event_counters", {})
-    if not isinstance(source, str) or not source or len(source) > 64:
-        raise ValueError("invalid_source")
-    if not isinstance(session, str) or not session or len(session) > 128:
-        raise ValueError("invalid_session_id")
-    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
-        raise ValueError("invalid_sequence")
-    if not isinstance(state, dict):
-        raise ValueError("state_must_be_an_object")
-    if not isinstance(counters, dict):
-        raise ValueError("event_counters_must_be_an_object")
+def _reject_json_constant(value: str):
+    raise ValueError(f"non-finite JSON number: {value}")
 
-    safe_state = dict(state)
-    for field in ("asr_text", "speech_emotion", "keyword", "semantic_intent",
-                  "asr_status", "asr_error", "recognizer"):
-        value = safe_state.get(field)
-        if value is not None and (not isinstance(value, str) or len(value) > 4096):
-            raise ValueError(f"invalid_{field}")
-    for field in ("speech_detected", "beat_detected"):
-        value = safe_state.get(field)
-        if value is not None and not isinstance(value, bool):
-            raise ValueError(f"invalid_{field}")
-    safe_counters = {}
-    for field in ("loud_noise", "keyword_just_detected", "command_stop_just_detected",
-                  "environmental_play_just_detected"):
-        value = counters.get(field, 0)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"invalid_{field}")
-        safe_counters[field] = value
 
-    now = time.monotonic() if received_at is None else float(received_at)
-    captured_at = payload.get("captured_at", time.time())
-    if isinstance(captured_at, bool) or not isinstance(captured_at, (int, float)):
-        raise ValueError("invalid_captured_at")
-    safe_state.setdefault("recognizer", "remote_silero_sensevoice_bge")
-    safe_state.setdefault("asr_status", "ready")
-    value = {
-        "state": safe_state,
-        "event_counters": safe_counters,
-        "meta": {
-            "line": "C", "status": "ok", "error": None,
-            "source": source, "session_id": session, "sequence": sequence,
-            "captured_at": float(captured_at), "monotonic_at": now,
-            "received_at": time.time(),
-        },
-    }
-    return value, (source, session), sequence
+def _unique_json_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
 
 
 class StateApiHandler(BaseHTTPRequestHandler):
@@ -187,49 +142,74 @@ class StateApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path != REMOTE_AUDIO_PATH:
-            self._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+        if path == REMOTE_VISION_PATH:
+            self._post_remote_vision()
             return
-        if not getattr(self.server, "remote_audio_enabled", False):
-            self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "remote_audio_disabled"})
+        self._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+
+    def _post_remote_vision(self) -> None:
+        receiver = getattr(self.server, "remote_vision_receiver", None)
+        if receiver is None:
+            self._reply(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "remote_vision_not_configured"},
+            )
             return
-        expected = getattr(self.server, "remote_audio_token", "")
-        supplied = self.headers.get("Authorization", "")
-        if not expected:
-            self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "remote_audio_token_not_configured"})
+        if not receiver.authenticated(self.headers.get("Authorization")):
+            payload = b'{"error":"unauthorized"}'
+            self.send_response(HTTPStatus.UNAUTHORIZED)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("WWW-Authenticate", "Bearer")
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
-        if not hmac.compare_digest(supplied, f"Bearer {expected}"):
-            self._reply(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        if self.headers.get_content_type() != "application/json":
+            self._reply(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                {"error": "unsupported_media_type"},
+            )
             return
+        raw_length = self.headers.get("Content-Length")
         try:
-            length = int(self.headers.get("Content-Length", ""))
+            content_length = int(raw_length) if raw_length is not None else -1
         except ValueError:
-            length = -1
-        maximum = getattr(self.server, "remote_audio_max_body_bytes", 65536)
-        if length < 0 or length > maximum:
-            self._reply(HTTPStatus.REQUEST_ENTITY_TOO_LARGE if length > maximum else
-                        HTTPStatus.LENGTH_REQUIRED, {"error": "invalid_content_length"})
+            content_length = -1
+        if content_length <= 0:
+            self._reply(HTTPStatus.BAD_REQUEST, {"error": "invalid_content_length"})
+            return
+        maximum = int(getattr(self.server, "remote_vision_max_body", 262144))
+        if content_length > maximum:
+            self._reply(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "body_too_large"},
+            )
+            return
+        body = self.rfile.read(content_length)
+        if len(body) != content_length:
+            self._reply(HTTPStatus.BAD_REQUEST, {"error": "incomplete_body"})
             return
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            value, client_key, sequence = normalize_remote_audio(payload)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
-            self._reply(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+            request = json.loads(
+                body.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_unique_json_object,
+            )
+            response = receiver.accept(request)
+        except RemoteVisionError as error:
+            self._reply(error.status, error.response())
             return
-        lock = self.server.remote_audio_lock
-        with lock:
-            previous = self.server.remote_audio_sequences.get(client_key, -1)
-            if sequence <= previous:
-                self._reply(HTTPStatus.CONFLICT, {
-                    "error": "stale_or_duplicate_sequence", "last_sequence": previous,
-                })
-                return
-            put_latest(self.server.audio_queue, value)
-            self.server.remote_audio_sequences[client_key] = sequence
-        self._reply(HTTPStatus.ACCEPTED, {"ok": True, "sequence": sequence})
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            self._reply(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+            return
+        self._reply(HTTPStatus.ACCEPTED, response)
 
 
-def api_worker(config: dict, stop_event, video_queue=None, audio_queue=None) -> None:
+def api_worker(config: dict, stop_event, video_queue=None) -> None:
     api = config["api"]
     server = ThreadingHTTPServer((api["host"], int(api["port"])), StateApiHandler)
     server.timeout = 0.05
@@ -244,13 +224,11 @@ def api_worker(config: dict, stop_event, video_queue=None, audio_queue=None) -> 
     server.video_received_monotonic = None
     server.video_performance = None
     server.video_stale_seconds = max(0.1, float(api.get("video_stale_seconds", 2.0)))
-    server.audio_queue = audio_queue
-    server.remote_audio_enabled = bool(api.get("remote_audio_enabled", False)) and audio_queue is not None
-    token_env = str(api.get("remote_audio_token_env", "BANGBOO_AUDIO_TOKEN"))
-    server.remote_audio_token = os.environ.get(token_env, "")
-    server.remote_audio_max_body_bytes = max(1024, int(api.get("remote_audio_max_body_bytes", 65536)))
-    server.remote_audio_lock = threading.Lock()
-    server.remote_audio_sequences = {}
+    remote = config.get("remote_vision_input", {})
+    server.remote_vision_receiver = (
+        RemoteVisionReceiver(remote) if remote.get("enabled", False) else None
+    )
+    server.remote_vision_max_body = int(remote.get("max_body_bytes", 262144))
     try:
         while not stop_event.is_set():
             if video_queue is not None:

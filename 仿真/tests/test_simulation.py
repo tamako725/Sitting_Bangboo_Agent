@@ -376,6 +376,7 @@ class SimulationTests(unittest.TestCase):
             base_url = f"http://127.0.0.1:{httpd.server_port}"
             try:
                 state.update_display(f"lottie {lottie} 1")
+                lottie_version = state.snapshot()["expression"]["asset_version"]
                 with urlopen(f"{base_url}/api/expression", timeout=1.0) as response:
                     self.assertEqual(response.headers.get_content_type(), "application/json")
                     self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
@@ -385,6 +386,16 @@ class SimulationTests(unittest.TestCase):
                 with urlopen(f"{base_url}/api/expression", timeout=1.0) as response:
                     self.assertEqual(response.headers.get_content_type(), "image/png")
                     self.assertEqual(response.read(), b"png")
+
+                # A client that observed the previous state may request it
+                # after the Agent has already switched resources. The version
+                # URL must stay valid long enough to avoid a black frame.
+                state.update_display("clear")
+                with urlopen(
+                    f"{base_url}/api/expression?v={lottie_version}", timeout=1.0
+                ) as response:
+                    self.assertEqual(response.headers.get_content_type(), "application/json")
+                    self.assertEqual(response.read(), lottie.read_bytes())
             finally:
                 context.stop()
                 httpd.shutdown()

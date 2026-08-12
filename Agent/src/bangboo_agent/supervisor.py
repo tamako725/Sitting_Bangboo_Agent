@@ -10,9 +10,11 @@ from .adapters.camera import camera_worker
 from .adapters.physical import physical_worker
 from .api import api_worker
 from .coordinator import coordinator_worker
+from .config import validate_runtime_config
 from .decision_service import decision_worker
 from .output_service import ear_output_worker, output_worker
 from .profile_service import profile_worker
+from .remote_audio_receiver import remote_audio_receiver_worker
 
 
 @dataclass
@@ -40,6 +42,7 @@ def _child_entry(name: str, target, args: tuple) -> None:
 
 class Supervisor:
     def __init__(self, config: dict):
+        validate_runtime_config(config)
         self.config = config
         self.context = mp.get_context("spawn")
         self.stop_event = self.context.Event()
@@ -64,11 +67,24 @@ class Supervisor:
                     self.stop_event,
                 ),
             ),
-            ProcessSpec("line-b-camera", camera_worker,
-                        (config, self.camera_queue, self.video_queue,
-                         self.identity_queue, self.profile_result_queue, self.stop_event)),
-            ProcessSpec("line-c-audio", audio_worker,
-                        (config["audio_input"], self.audio_queue, self.stop_event)),
+        ]
+        if not config.get("remote_vision_input", {}).get("enabled", False):
+            self.specs.append(ProcessSpec(
+                "line-b-camera", camera_worker,
+                (config, self.camera_queue, self.video_queue,
+                 self.identity_queue, self.profile_result_queue, self.stop_event),
+            ))
+        if not config.get("remote_audio_input", {}).get("enabled", False):
+            self.specs.append(ProcessSpec(
+                "line-c-audio", audio_worker,
+                (config["audio_input"], self.audio_queue, self.stop_event),
+            ))
+        else:
+            self.specs.append(ProcessSpec(
+                "remote-audio-input", remote_audio_receiver_worker,
+                (config, self.audio_queue, self.stop_event),
+            ))
+        self.specs.extend([
             ProcessSpec("line-d-physical", physical_worker,
                         (config["physical_input"], self.physical_queue, self.stop_event)),
             ProcessSpec("perception-coordinator", coordinator_worker,
@@ -81,11 +97,10 @@ class Supervisor:
                         (config, self.ear_target_queue, self.stop_event)),
             ProcessSpec("physical-output", output_worker,
                         (config, self.ear_target_queue, self.stop_event)),
-        ]
+        ])
         if config["api"]["enabled"]:
             self.specs.append(ProcessSpec("state-api", api_worker,
-                                          (config, self.stop_event, self.video_queue,
-                                           self.audio_queue)))
+                                          (config, self.stop_event, self.video_queue)))
 
     def _start(self, spec: ProcessSpec) -> None:
         spec.process = self.context.Process(

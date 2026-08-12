@@ -2,6 +2,22 @@
 set -eo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+AUDIO_ENV_FILE="${BANGBOO_AUDIO_ENV_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/bangboo/audio.env}"
+if [[ -f "$AUDIO_ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$AUDIO_ENV_FILE"
+    set +a
+fi
+
+VISION_ENV_FILE="${BANGBOO_ENV_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/bangboo-agent/vision.env}"
+if [[ -f "$VISION_ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$VISION_ENV_FILE"
+    set +a
+fi
 source /opt/ros/jazzy/setup.bash
 set -u
 

@@ -18,7 +18,12 @@ from .state_io import ChangeAwareWriter, read_json
 from .touch_interaction import TouchInteractionController
 
 
-BODY_LIMITS = {"yaw": (-0.70, 0.70), "roll": (-0.54, 0.54), "pitch": (-0.40, 0.50)}
+YAW_COMMAND_LIMIT_RADIANS = math.radians(15.0)
+BODY_LIMITS = {
+    "yaw": (-YAW_COMMAND_LIMIT_RADIANS, YAW_COMMAND_LIMIT_RADIANS),
+    "roll": (-0.54, 0.54),
+    "pitch": (-0.40, 0.50),
+}
 # Calibrated HLS3606 logical angles. Agent motion values are relative to the
 # measured neutral pose and are clamped to the configured operational range.
 EAR_NEUTRALS = {
@@ -226,12 +231,38 @@ def ear_payload(ears: dict[str, float], transition_seconds: float) -> str:
 
 
 class EarTrajectoryLowPass:
-    """Apply one causal lag consistently to analytic q/v/a trajectory states."""
+    """Generate one kinematically consistent, bounded ear trajectory.
+
+    Runtime overlays can change the derivative of an otherwise safe BVH pose.
+    Filtering q/v/a independently makes every field look bounded while still
+    allowing the published position and velocity to imply a much larger
+    acceleration.  This filter instead treats the mixed pose as a tracking
+    target and integrates one shared q/v/a state with velocity, acceleration,
+    and stopping-distance limits.
+    """
 
     axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
 
-    def __init__(self, time_constant_seconds: float):
+    def __init__(
+        self,
+        time_constant_seconds: float,
+        max_velocity_deg_s: float | None = None,
+        max_acceleration_deg_s2: float | None = None,
+    ):
         self.time_constant_seconds = max(0.0, float(time_constant_seconds))
+        self.max_velocity_deg_s = (
+            math.inf if max_velocity_deg_s is None
+            else abs(float(max_velocity_deg_s))
+        )
+        self.max_acceleration_deg_s2 = (
+            math.inf if max_acceleration_deg_s2 is None
+            else abs(float(max_acceleration_deg_s2))
+        )
+        if not math.isfinite(self.max_velocity_deg_s) and max_velocity_deg_s is not None:
+            raise ValueError("ear velocity limit must be finite")
+        if (not math.isfinite(self.max_acceleration_deg_s2)
+                and max_acceleration_deg_s2 is not None):
+            raise ValueError("ear acceleration limit must be finite")
         self._position: dict[str, float] | None = None
         self._velocity: dict[str, float] | None = None
         self._acceleration: dict[str, float] | None = None
@@ -253,21 +284,75 @@ class EarTrajectoryLowPass:
         )
         if not all(math.isfinite(value) for values in incoming for value in values.values()):
             raise ValueError("ear trajectory filter input must be finite")
-        if (bypass or self.time_constant_seconds <= 0.0 or self._position is None or
-                self._updated_at is None):
+        for axis in self.axes:
+            incoming[1][axis] = _clamp(
+                incoming[1][axis],
+                (-self.max_velocity_deg_s, self.max_velocity_deg_s),
+            )
+            incoming[2][axis] = _clamp(
+                incoming[2][axis],
+                (-self.max_acceleration_deg_s2, self.max_acceleration_deg_s2),
+            )
+        if bypass:
             self._position, self._velocity, self._acceleration = (
                 dict(values) for values in incoming
             )
             self._updated_at = float(now)
             return tuple(dict(values) for values in incoming)
+        if self._position is None or self._updated_at is None:
+            self._position = dict(incoming[0])
+            self._velocity = {axis: 0.0 for axis in self.axes}
+            self._acceleration = {axis: 0.0 for axis in self.axes}
+            self._updated_at = float(now)
+            return self.snapshot()
 
         dt = min(max(float(now) - self._updated_at, 0.0), 0.1)
-        alpha = -math.expm1(-dt / self.time_constant_seconds) if dt > 0.0 else 0.0
-        for state, target in zip(
-            (self._position, self._velocity, self._acceleration), incoming
-        ):
-            for axis in self.axes:
-                state[axis] += alpha * (target[axis] - state[axis])
+        if dt <= 0.0:
+            return self.snapshot()
+        correction_tau = max(self.time_constant_seconds, dt)
+        for axis in self.axes:
+            old_position = self._position[axis]
+            old_velocity = self._velocity[axis]
+            position_error = incoming[0][axis] - old_position
+            if abs(position_error) > 1e-12:
+                stopping_speed = (
+                    math.inf if math.isinf(self.max_acceleration_deg_s2)
+                    else math.sqrt(
+                        2.0 * self.max_acceleration_deg_s2 * abs(position_error)
+                    )
+                )
+                correction_speed = math.copysign(
+                    min(abs(position_error) / correction_tau, stopping_speed),
+                    position_error,
+                )
+            else:
+                correction_speed = 0.0
+            desired_velocity = _clamp(
+                correction_speed,
+                (-self.max_velocity_deg_s, self.max_velocity_deg_s),
+            )
+            maximum_velocity_change = self.max_acceleration_deg_s2 * dt
+            velocity = _clamp(
+                desired_velocity,
+                (
+                    old_velocity - maximum_velocity_change,
+                    old_velocity + maximum_velocity_change,
+                ),
+            )
+            velocity = _clamp(
+                velocity,
+                (-self.max_velocity_deg_s, self.max_velocity_deg_s),
+            )
+            # If the velocity ceiling changed the integration result, report
+            # the acceleration that was actually applied.
+            acceleration = _clamp(
+                (velocity - old_velocity) / dt,
+                (-self.max_acceleration_deg_s2, self.max_acceleration_deg_s2),
+            )
+            position = old_position + 0.5 * (old_velocity + velocity) * dt
+            self._position[axis] = position
+            self._velocity[axis] = velocity
+            self._acceleration[axis] = acceleration
         self._updated_at = float(now)
         return self.snapshot()
 
@@ -698,7 +783,9 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     ear_snapshot_reader = _AsyncJsonReader(ear_output_path, 0.2)
     period = 1.0 / float(output_config["update_fps"])
     ear_filter = EarTrajectoryLowPass(
-        float(output_config.get("ear_filter_seconds", 0.04))
+        float(output_config.get("ear_filter_seconds", 0.04)),
+        float(output_config.get("ear_max_velocity_deg_s", 120.0)),
+        float(output_config.get("ear_max_acceleration_deg_s2", 600.0)),
     )
     display_period = 1.0 / float(output_config["display_publish_fps"])
     gaze_period = 1.0 / float(output_config.get("gaze_publish_fps", 30.0))

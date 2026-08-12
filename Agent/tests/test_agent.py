@@ -6,11 +6,9 @@ from pathlib import Path
 from http.server import ThreadingHTTPServer
 from copy import deepcopy
 import json
-from queue import Queue
 import threading
 import time
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 import numpy as np
 import pytest
@@ -23,8 +21,10 @@ from bangboo_agent.asr import (UtteranceSegmenter, classify_intent, detect_keywo
                                extract_emotion)
 from bangboo_agent.decision import RuleEngine
 from bangboo_agent.legacy_decision import action_code_to_audio_id
-from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS, MotionPlayer,
-                                  display_frame, load_bvh, validate_expression_mapping,
+from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS,
+                                  LOTTIE_FRAME_REPLACEMENTS, MotionPlayer,
+                                  _safe_lottie_frame, display_frame, load_bvh,
+                                  validate_expression_mapping,
                                   validate_lottie_animation, validate_lottie_catalog)
 from bangboo_agent.output_service import (ActionAudioTrigger, EarSendIntervalMonitor,
                                           EarTrajectoryLowPass, action_frame, ear_payload,
@@ -253,7 +253,8 @@ def test_expression_timeline_returns_real_file_for_sleep():
     assert display is not None and display["type"] == "lottie"
     assert display["path"].is_file()
     assert display["path"] == library.actions["M4U0I0E0"].emote_lottie.resolve()
-    assert display["sync_mode"] == "bvh_frame"
+    assert display["sync_mode"] == "phase_source_time"
+    assert display["effective_fps"] == display["source_fps"] == 25.0
     assert display["action_frame"] == display["motion_start_frame"] + display["motion_frame"]
 
 
@@ -452,7 +453,7 @@ def test_direct_lottie_clamps_exclusive_out_point_to_the_final_frame():
     assert last["end_behavior"] == "hold_last"
 
 
-def test_sleep_loop_holds_last_complete_sleep_eye_frame_until_exit():
+def test_sleep_loop_native_clock_stays_in_complete_sleep_span_until_exit():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
     assets = library.actions["M4U0I0E0"]
     loop_path = next(
@@ -492,16 +493,14 @@ def test_sleep_loop_holds_last_complete_sleep_eye_frame_until_exit():
     })
 
     assert penultimate_loop["action_frame"] == 207
-    assert penultimate_loop["frame"] == 206
-    assert penultimate_loop["loop_boundary_hold"] is True
+    assert 22 <= penultimate_loop["frame"] <= 206
     assert last_loop["action_frame"] == 208
-    assert last_loop["frame"] == 206
-    assert last_loop["loop_boundary_hold"] is True
+    assert 22 <= last_loop["frame"] <= 206
     assert first_exit["action_frame"] == first_exit["frame"] == 208
     assert first_exit["loop_boundary_hold"] is False
 
 
-def test_direct_lottie_loop_clip_keeps_its_global_frame_offset():
+def test_direct_lottie_loop_uses_native_clock_from_global_frame_offset():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
     assets = library.actions["M4U0I0E1"]
     motion = library.motion(assets.motions[1])
@@ -510,11 +509,14 @@ def test_direct_lottie_loop_clip_keeps_its_global_frame_offset():
         "motion_path": str(assets.motions[1]),
     })
     later = display_frame(library, {
-        "code": assets.code, "frame": len(motion["targets"]) - 1,
-        "fps": motion["fps"], "motion_path": str(assets.motions[1]),
+        "code": assets.code, "frame": 0, "fps": motion["fps"],
+        "phase_elapsed_seconds": 0.04,
+        "motion_path": str(assets.motions[1]),
     })
     assert first["frame"] == 5
-    assert later["frame"] == 117
+    assert later["frame"] == 6
+    assert later["effective_fps"] == 25.0
+    assert later["motion_fps"] == motion["fps"]
 
 
 def _lottie_keyframe_sample(value, frame: int):
@@ -618,6 +620,99 @@ def test_other_direct_lottie_loops_have_no_blank_or_eye_family_seam():
             )
 
 
+def test_corrected_lottie_blinks_never_leave_only_the_black_background():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    half_awake = json.loads(
+        library.actions["M4U0I1E0"].emote_lottie.read_text(encoding="utf-8")
+    )
+    for frame in range(327, 332):
+        normal = _lottie_layer_opacity(half_awake, "常态左眼", frame)
+        closed = _lottie_layer_opacity(half_awake, "闭眼左眼", frame)
+        assert normal + closed == 100
+    assert [
+        _lottie_layer_opacity(half_awake, "闭眼左眼", frame)
+        for frame in range(328, 331)
+    ] == [100, 100, 100]
+
+    aggrieved_source = library.catalog_source("aggrieved")
+    aggrieved = json.loads(aggrieved_source["path"].read_text(encoding="utf-8"))
+    for frame in range(23, 26):
+        normal = _lottie_layer_opacity(aggrieved, "常态左眼", frame)
+        changed = _lottie_layer_opacity(aggrieved, "委屈左眼 ", frame)
+        assert normal + changed == 100
+
+
+def test_all_audited_blank_lottie_frames_use_nearby_expression_frames():
+    expected_blank_frame_count = 50
+    assert sum(map(len, LOTTIE_FRAME_REPLACEMENTS.values())) \
+        == expected_blank_frame_count
+
+    for filename, replacements in LOTTIE_FRAME_REPLACEMENTS.items():
+        for blank_frame, nearby_frame in replacements.items():
+            assert 0 < blank_frame - nearby_frame <= 2
+            assert nearby_frame not in replacements
+            assert _safe_lottie_frame(filename, blank_frame) == nearby_frame
+            assert _safe_lottie_frame(filename, nearby_frame) == nearby_frame
+
+
+def test_direct_lottie_output_never_publishes_an_audited_blank_frame():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M1U0I1E0"]
+    motion = library.motion(assets.motions[0])
+    display = display_frame(library, {
+        "code": assets.code,
+        "phase": "once",
+        "frame": 0,
+        "fps": motion["fps"],
+        "phase_elapsed_seconds": 4 / 25,
+    })
+
+    assert display["frame"] == 3
+    assert display["local_frame"] == 3
+    assert display["replaced_blank_frame"] == 4
+
+
+def test_catalog_lottie_output_never_publishes_an_audited_blank_frame():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    assets = library.actions["M1U1I0E0"]
+    motion = library.motion(assets.motions[0])
+    display = display_frame(library, {
+        "code": assets.code,
+        "phase": "once",
+        "frame": 17,
+        "frame_count": len(motion["targets"]),
+        "fps": motion["fps"],
+        "motion_path": str(assets.motions[0]),
+    })
+
+    assert display["source"] == "serious"
+    assert display["frame"] == 23
+    assert display["local_frame"] == 23
+    assert display["replaced_blank_frame"] == 24
+
+
+def test_native_lottie_clock_advances_while_safety_scaled_motion_frame_holds():
+    config = load_config(CONFIG)
+    library = ActionLibrary(
+        config["paths"]["action_library"], motion_shaping=config["output"]
+    )
+    player = MotionPlayer(library, blend_seconds=0.0)
+    player.request("M4U1I0E1", 0.0)
+
+    first_sample = player.sample(0.0)
+    next_sample = player.sample(0.04)
+    first_face = display_frame(library, first_sample)
+    next_face = display_frame(library, next_sample)
+
+    assert first_sample["frame"] == next_sample["frame"] == 0
+    assert first_sample["fps"] < 6.0
+    assert first_face["frame"] == 0
+    assert next_face["frame"] == 1
+    assert next_face["effective_fps"] == next_face["source_fps"] == 25.0
+    assert next_face["motion_fps"] == next_sample["fps"]
+    assert next_face["sync_mode"] == "phase_source_time"
+
+
 def _loop_wrap_samples(library: ActionLibrary, code: str):
     assets = library.actions[code]
     loop_index = assets.phases.index("loop")
@@ -688,7 +783,7 @@ def test_all_shared_loop_profiles_are_single_source_and_continue_across_wrap():
         source = library.catalog_source(after_face["source"])
         source_start, source_end = source["clips"][after_face["clip"]]
         expected_frame = source_start + math.floor(
-            after["phase_frame"] * source["source_fps"] / loop_motion["fps"]
+            after["phase_elapsed_seconds"] * source["source_fps"] + 1e-9
         ) % (source_end - source_start + 1)
         assert after_face["frame"] == expected_frame
 
@@ -696,7 +791,7 @@ def test_all_shared_loop_profiles_are_single_source_and_continue_across_wrap():
     assert m1_after_face["frame"] == 62
 
 
-def test_lottie_timeline_is_frame_locked_to_the_active_bvh_span():
+def test_lottie_timeline_runs_at_native_rate_and_holds_at_phase_end():
     library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
     assets = library.actions["M1U0I1E0"]
     assert assets.emote_mapping is None
@@ -712,23 +807,25 @@ def test_lottie_timeline_is_frame_locked_to_the_active_bvh_span():
     assert len(motion["targets"]) == 251
     assert np.allclose(motion["targets"][141:], motion["targets"][0])
 
-    for motion_frame, expected_lottie_frame in (
-        (0, 0), (77, 77), (140, 140), (141, 140), (250, 140),
+    for elapsed_seconds, expected_lottie_frame in (
+        (0.0, 0), (0.04, 1), (5.56, 139), (5.60, 140), (10.0, 140),
     ):
         display = display_frame(library, {
             "code": assets.code,
             "phase": "once",
-            "frame": motion_frame,
+            "frame": 0,
             "fps": motion["fps"],
+            "phase_elapsed_seconds": elapsed_seconds,
         })
         assert display is not None
         assert display["type"] == "lottie"
         assert display["frame"] == expected_lottie_frame
-        assert display["motion_frame"] == motion_frame
-        assert display["sync_mode"] == "bvh_frame"
+        assert display["motion_frame"] == 0
+        assert display["sync_mode"] == "phase_source_time"
         assert display["end_behavior"] == "hold_last"
         assert display["source_fps"] == 25.0
-        assert math.isclose(display["effective_fps"], motion["fps"])
+        assert display["effective_fps"] == 25.0
+        assert math.isclose(display["motion_fps"], motion["fps"])
         assert display["fps_matched"] is False
 
 
@@ -750,6 +847,7 @@ def test_display_commands_keep_png_compatibility_and_seek_lottie_by_frame():
         "phase": "once",
         "frame": 57,
         "fps": library.motion(lottie_assets.motions[0])["fps"],
+        "phase_elapsed_seconds": 57 / 25.0,
     })
     assert lottie_display is not None
     assert display_command(lottie_display) == \
@@ -792,6 +890,8 @@ def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
     assert config["face_tracking"]["angle_deadband_degrees"] == 0.8
     assert config["face_tracking"]["max_yaw_speed_degrees_per_second"] == 45.0
     assert config["face_tracking"]["max_pitch_speed_degrees_per_second"] == 30.0
+    assert config["face_tracking"]["max_yaw_degrees"] == 20.0
+    assert config["face_tracking"]["max_blended_yaw_degrees"] == 15.0
 
 
 def test_gaze_ros_stream_republishes_current_and_zero_offsets():
@@ -835,7 +935,7 @@ def test_catalog_validator_rejects_bad_timing_clip_and_rule():
     assert any("invalid playback 'free_run'" in error for error in errors)
 
 
-def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
+def test_check_json_reports_independent_native_lottie_clock(capsys):
     from bangboo_agent.cli import main as cli_main
 
     assert cli_main(["--config", str(CONFIG), "check", "--json"]) == 0
@@ -845,9 +945,9 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert checks["errors"] == []
     assert timing["source_fps"] == 25.0
     assert 0.0 < timing["motion_fps"] <= 1.0 / 0.041667
-    assert timing["effective_fps"] == timing["motion_fps"]
+    assert timing["effective_fps"] == timing["source_fps"] == 25.0
     assert timing["fps_matched"] is False
-    assert timing["sync_mode"] == "bvh_frame"
+    assert timing["sync_mode"] == "phase_source_time"
     assert checks["ear_trajectory"]["ok"] is True
     assert checks["ear_trajectory"]["maximum_bridged_20ms_step_degrees"] < 2.0
     assert timing["frame_count"] == 141
@@ -862,7 +962,7 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert checks["lottie_timing"]["M3U1I1E1"]["frame_count"] == 271
     sleep_timing = checks["lottie_timing"]["M4U0I0E0"]
     assert sleep_timing["frame_count"] == 240
-    assert sleep_timing["sync_mode"] == "bvh_frame"
+    assert sleep_timing["sync_mode"] == "phase_source_time"
     assert sleep_timing["end_behavior"] == "hold_last"
 
 
@@ -895,7 +995,9 @@ def test_ros2_output_leaves_signals_to_supervisor():
 def test_physical_output_order_signs_units_and_limits():
     joints = np.array([0.2, -0.3, 0.4, 0.1, -0.2, 0.3, -0.2])
     result = physical_targets(joints, 0.08)
-    assert result["body_payload"] == "-0.400000 0.300000 -0.200000"
+    assert result["body_payload"] == "-0.261799 0.300000 -0.200000"
+    positive_yaw = physical_targets(np.array([0, 0, -1.0, 0, 0, 0, 0]), 0.08)
+    assert positive_yaw["body_payload"].startswith("0.261799 ")
     assert math.isclose(result["ears"]["left_pitch"], -3.31 - math.degrees(0.1))
     assert math.isclose(result["ears"]["left_roll"], 0.09 - math.degrees(0.2))
     assert math.isclose(result["ears"]["right_pitch"], -5.80 + math.degrees(0.3))
@@ -950,22 +1052,59 @@ def test_ear_stream_has_independent_timing_monitor_and_transition():
     assert timing["missed_deadlines"] == 1
 
 
-def test_ear_trajectory_low_pass_filters_q_v_a_with_one_time_constant():
+def test_ear_trajectory_filter_generates_one_consistent_q_v_a_state():
     axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
     zero = {axis: 0.0 for axis in axes}
-    target = {axis: 10.0 for axis in axes}
-    trajectory_filter = EarTrajectoryLowPass(0.04)
+    target_position = {axis: 10.0 for axis in axes}
+    # Mixed overlays may supply derivatives that are not physically
+    # compatible with their final position. The state filter must derive its
+    # own bounded velocity and acceleration from the position target.
+    incompatible_velocity = {axis: -900.0 for axis in axes}
+    incompatible_acceleration = {axis: 2400.0 for axis in axes}
+    trajectory_filter = EarTrajectoryLowPass(0.04, 120.0, 600.0)
     trajectory_filter.update(zero, zero, zero, 10.0)
-    position, velocity, acceleration = trajectory_filter.update(
-        target, target, target, 10.04
-    )
-    expected = 10.0 * (1.0 - math.exp(-1.0))
-    assert all(math.isclose(value, expected) for value in position.values())
-    assert all(math.isclose(value, expected) for value in velocity.values())
-    assert all(math.isclose(value, expected) for value in acceleration.values())
-    bypassed = trajectory_filter.update(target, zero, zero, 10.05, bypass=True)
-    assert bypassed[0] == target
+    previous_position, previous_velocity = dict(zero), dict(zero)
+    for step in range(1, 21):
+        position, velocity, acceleration = trajectory_filter.update(
+            target_position, incompatible_velocity, incompatible_acceleration,
+            10.0 + step * 0.01,
+        )
+        for axis in axes:
+            assert math.isclose(
+                position[axis] - previous_position[axis],
+                0.5 * (previous_velocity[axis] + velocity[axis]) * 0.01,
+                abs_tol=1e-10,
+            )
+            assert math.isclose(
+                acceleration[axis],
+                (velocity[axis] - previous_velocity[axis]) / 0.01,
+                abs_tol=1e-10,
+            )
+            assert abs(velocity[axis]) <= 120.0
+            assert abs(acceleration[axis]) <= 600.0 + 1e-9
+        previous_position = position
+        previous_velocity = velocity
+    bypassed = trajectory_filter.update(target_position, zero, zero, 10.21, bypass=True)
+    assert bypassed[0] == target_position
     assert bypassed[1] == zero
+
+
+def test_ear_trajectory_low_pass_limits_derivatives_before_publication():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    zero = {axis: 0.0 for axis in axes}
+    excessive_velocity = {axis: 900.0 for axis in axes}
+    excessive_acceleration = {axis: -2400.0 for axis in axes}
+    target = {axis: 10.0 for axis in axes}
+    trajectory_filter = EarTrajectoryLowPass(0.04, 120.0, 600.0)
+    trajectory_filter.update(zero, zero, zero, 10.0)
+    _, velocity, acceleration = trajectory_filter.update(
+        target, excessive_velocity, excessive_acceleration, 10.01
+    )
+    assert all(math.isclose(value, 6.0, abs_tol=1e-9) for value in velocity.values())
+    assert all(
+        math.isclose(value, 600.0, abs_tol=1e-9)
+        for value in acceleration.values()
+    )
 
 
 def test_ear_stream_is_owned_by_a_separate_supervised_process():
@@ -1138,62 +1277,6 @@ def test_read_only_state_api(tmp_path):
             assert response.headers["X-Bangboo-Frame-Sequence"] == "42"
             assert float(response.headers["X-Bangboo-Frame-Age"]) < 1.0
             assert response.read().startswith(b"\xff\xd8")
-    finally:
-        server.shutdown(); server.server_close(); thread.join(timeout=2)
-
-
-def test_remote_audio_post_is_authenticated_normalized_and_deduplicated(tmp_path):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), StateApiHandler)
-    server.runtime = tmp_path
-    server.asset_summary = {}
-    server.remote_audio_enabled = True
-    server.remote_audio_token = "test-secret"
-    server.remote_audio_max_body_bytes = 65536
-    server.remote_audio_lock = threading.Lock()
-    server.remote_audio_sequences = {}
-    server.audio_queue = Queue(maxsize=1)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    payload = {
-        "source": "laptop", "session_id": "boot-1", "sequence": 7,
-        "captured_at": 1234.5,
-        "state": {
-            "speech_detected": False, "asr_text": "邦布，过来",
-            "keyword": "bangboo", "semantic_intent": "command",
-            "semantic_intent_confidence": 0.92,
-        },
-        "event_counters": {"keyword_just_detected": 1},
-    }
-    body = json.dumps(payload).encode()
-    endpoint = f"http://127.0.0.1:{server.server_port}/api/v1/perception/audio"
-    try:
-        unauthorized = Request(endpoint, data=body, method="POST",
-                               headers={"Content-Type": "application/json"})
-        with pytest.raises(HTTPError) as error:
-            urlopen(unauthorized, timeout=2)
-        assert error.value.code == 401
-
-        request = Request(endpoint, data=body, method="POST", headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer test-secret",
-        })
-        with urlopen(request, timeout=2) as response:
-            assert response.status == 202
-            assert json.load(response) == {"ok": True, "sequence": 7}
-        received = server.audio_queue.get(timeout=1)
-        assert received["state"]["asr_text"] == "邦布，过来"
-        assert received["state"]["recognizer"] == "remote_silero_sensevoice_bge"
-        assert received["event_counters"] == {
-            "loud_noise": 0, "keyword_just_detected": 1,
-            "command_stop_just_detected": 0, "environmental_play_just_detected": 0,
-        }
-        assert received["meta"]["source"] == "laptop"
-        assert received["meta"]["sequence"] == 7
-        assert received["meta"]["monotonic_at"] > 0
-
-        with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
-        assert error.value.code == 409
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=2)
 

@@ -5,9 +5,9 @@ ear_servo_control_node:
     port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B79030534-if00
     baud_rate: 1000000
     serial_timeout_ms: 15
-    # Keep the last safe current through brief bus glitches; latch after 3 failed cycles or 200 ms.
-    serial_failure_limit: 3
-    serial_hold_grace_seconds: 0.2
+    # Freeze at the last reliable feedback position while retrying the bus.
+    # Only a continuous five-second communication loss latches the disable protection.
+    serial_loss_disable_seconds: 5.0
     control_rate_hz: 50.0
     # Isolated test topics: the Agent publishes /ear_servo/target and cannot arm this node.
     target_topic: /ear_servo/test_target

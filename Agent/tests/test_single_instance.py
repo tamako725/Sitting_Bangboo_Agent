@@ -162,6 +162,23 @@ def test_foreign_api_listener_is_rejected_before_workers_start(tmp_path):
         server.server_close()
 
 
+def test_foreign_remote_audio_listener_is_rejected_before_workers_start(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    try:
+        config = _config(tmp_path)
+        config["remote_audio_input"] = {
+            "enabled": True,
+            "host": "127.0.0.1",
+            "port": server.server_port,
+        }
+        with pytest.raises(ApiPortConflict, match="远端音频接收端口"):
+            with AgentSingleInstance(config):
+                pass
+        assert not (tmp_path / "runtime" / "agent_instance.json").exists()
+    finally:
+        server.server_close()
+
+
 def test_api_port_is_reusable_immediately_after_clean_http_shutdown():
     class EmptyHandler(BaseHTTPRequestHandler):
         def log_message(self, _format, *_args):

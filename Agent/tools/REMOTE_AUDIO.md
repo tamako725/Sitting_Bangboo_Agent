@@ -1,109 +1,67 @@
-# 电脑端远程音频C线
+# Orin直连以太网音频C线
 
-电脑只运行麦克风、Silero VAD、SenseVoice和BGE意图分类；树莓派继续执行B/C/D融合、规则决策和机器人输出。
+Orin在本机完成16 kHz录音、Silero VAD、Paraformer在线识别、SeACo热词终判和
+BGE语义分类。网络上只发送结构化识别状态，不发送原始PCM。
 
-## 1. 获取代码和模型
+## 网络与Token
 
-```bash
-git clone <仓库地址> Sitting_Bangboo_Agent
-cd Sitting_Bangboo_Agent
-git lfs install
-git lfs pull --include='Agent/models/SenseVoiceSmall/**,Agent/models/bge-small-zh-v1.5/**'
-du -sh Agent/models/SenseVoiceSmall Agent/models/bge-small-zh-v1.5
-```
+- Orin：`192.168.50.1/24`
+- 树莓派：`192.168.50.2/24`
+- 语音接收端：`http://192.168.50.2:8879/api/v1/perception/audio`
+- 两端Token文件：`~/.config/bangboo/audio.env`，目录权限0700、文件权限0600
 
-两个目录正常约为897 MB和184 MB；如果模型文件只有一百余字节，说明Git LFS尚未拉取。
-
-## 2. 建立轻量环境
-
-Linux安装系统依赖：
+Token文件内容：
 
 ```bash
-sudo apt install python3.12-venv portaudio19-dev libsndfile1 ffmpeg
-python3.12 -m venv .venv-audio
-source .venv-audio/bin/activate
-python -m pip install --upgrade pip
-pip install -r Agent/tools/remote-audio-requirements.txt
+BANGBOO_AUDIO_TOKEN=使用密码学安全的独立随机Token
 ```
 
-列出麦克风设备：
+不得把Token写入仓库、日志或命令行参数。语音链路不使用本机18766端口，也不建立
+SSH语音隧道。
+
+## 树莓派配置
+
+```toml
+[audio_input]
+enabled = false
+
+[remote_audio_output]
+enabled = false
+
+[remote_audio_input]
+enabled = true
+host = "192.168.50.2"
+port = 8879
+token_env = "BANGBOO_AUDIO_TOKEN"
+allowed_source = "orin"
+max_body_bytes = 65536
+snapshot = "runtime/remote_audio_snapshot.json"
+retired_session_cache = 8
+```
+
+启动完整Agent并启用远端C线接收器：
 
 ```bash
-python Agent/tools/remote_audio_client.py --list-devices
+cd /home/onana/Desktop/Sitting_Bangboo_Agent/Agent
+./start.sh --no-camera
 ```
 
-## 3. 树莓派启动
+生产环境应通过systemd的 `EnvironmentFile=/home/onana/.config/bangboo/audio.env`
+注入Token。`start.sh` 也会从该默认路径读取Token。
 
-在树莓派设置同一个Token并重启Agent：
+## 验证
 
 ```bash
-export BANGBOO_AUDIO_TOKEN='替换为足够长的随机值'
-cd /home/onana/Desktop/Sitting_Bangboo_Agent
-./start_all.sh hardware
+curl -sS http://192.168.50.2:8879/healthz | python3 -m json.tool
+python3 -m json.tool \
+  /home/onana/Desktop/Sitting_Bangboo_Agent/Agent/runtime/remote_audio_snapshot.json
+ss -ltnp | grep '192.168.50.2:8879'
 ```
 
-## 4. 电脑建立SSH隧道
+快照应包含识别 `state`、累计 `event_counters`，以及
+`meta.transport="ethernet_http"`、`meta.source="orin"`。Coordinator用树莓派本机的
+单调时钟判断1秒TTL；断网后旧状态会过期，Orin恢复连接后发送的最新状态会自动重新进入
+C线。
 
-```bash
-ssh -N \
-  -o ServerAliveInterval=10 \
-  -o ServerAliveCountMax=3 \
-  -o ExitOnForwardFailure=yes \
-  -L 18765:127.0.0.1:8878 \
-  onana@树莓派IP
-```
-
-该终端保持运行。电脑的 `127.0.0.1:18765` 会转发到树莓派Agent API的 `127.0.0.1:8878`。
-
-## 5. 启动电脑C线
-
-新开一个终端：
-
-```bash
-cd Sitting_Bangboo_Agent
-source .venv-audio/bin/activate
-export BANGBOO_AUDIO_TOKEN='与树莓派相同的值'
-python Agent/tools/remote_audio_client.py --device 2
-```
-
-`--device` 使用设备列表中的编号或名称；不传时使用电脑默认输入设备。其他常用参数：
-
-```text
---endpoint http://127.0.0.1:18765/api/v1/perception/audio
---source laptop
---publish-fps 10
---asr-device cpu
---asr-threads 4
-```
-
-每次启动默认生成新的 `session_id`，包内 `sequence` 严格递增。SSH短暂断开时客户端保留最新状态并自动重试，不阻塞麦克风回调。
-
-## 6. 验证
-
-通过隧道读取树莓派感知状态：
-
-```bash
-curl -s http://127.0.0.1:18765/api/v1/perception | python -m json.tool
-```
-
-确认 `lines.C` 中：
-
-- `available` 为 `true`；
-- `stale` 为 `false`；
-- `data.meta.source` 为 `laptop`；
-- `data.state.recognizer` 为 `remote_silero_sensevoice_bge`；
-- 模型加载完成后 `data.state.asr_status` 为 `ready`。
-
-停止电脑客户端或SSH超过1秒后，树莓派会把C线标记为过期，旧语音不会继续参与决策。
-
-## 7. Windows说明
-
-Windows可使用Python 3.12、Git LFS和系统OpenSSH。`sounddevice`直接读取Windows默认麦克风，不需要`arecord`。PowerShell中设置Token：
-
-```powershell
-$env:BANGBOO_AUDIO_TOKEN='与树莓派相同的值'
-python Agent/tools/remote_audio_client.py --list-devices
-python Agent/tools/remote_audio_client.py --device 2
-```
-
-机器人功放声音可能被电脑麦克风再次识别。正式部署仍应增加播放期间的ASR抑制或系统回声消除；当前客户端尚未实现声学回声消除。
+仓库中的 `remote_audio_client.py` 仅保留为兼容性诊断客户端，其默认地址也已改为直连
+8879；生产Orin应使用集成的 `RemoteAudioSender`。

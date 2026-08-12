@@ -15,7 +15,8 @@ Agent负责：
 - User profile：可选的SFace身份识别、30秒+M2自动注册门槛、友好度与熟悉度；私有生物特征只在专用进程和目录中流转。
 - Decision：使用0.3.0规则引擎产生M、E/U/I、判定原因、刺激事件和动作码。
 - Output：读取动作包，播放BVH/表情/音频时间线，按逐动作策略把实时人脸方向叠加到头部pitch/yaw和表情瞳孔，产生7电机目标；可选发布真实ROS2命令。
-- State API：向网页仿真提供只读JSON和B线JPEG，并通过鉴权POST接收远程C线状态。
+- State API：向网页仿真提供只读JSON，并通过鉴权POST接收Orin远程B线；独立的8879
+  接收器接收远程C线状态。只有启用本地camera adapter时才提供B线JPEG。
 
 Agent不负责：
 
@@ -236,9 +237,9 @@ PYTHONPATH=src python run_agent.py profiles remove known01 --yes
 - 3段及以上视为 `entry + loop... + exit`。
 - 切换带退出段的动作时，先播放当前动作exit，再激活待切换动作。
 - `M1U0I1E0`、`M1U0I1E1`、`M2U0I1E0`、`M2U1I1E0`、`M2U1I1E1`、`M3U1I1E0`、`M3U1I1E1`、`M4U0I0E0`、`M4U0I0E1`、`M4U0I1E0` 使用各自动作目录内的专用 Lottie。
-- 动作专用 Lottie 按 BVH 文件名中的全局帧起点逐帧锁定；超过 Lottie `[ip, op)` 后保持最后一个合法帧。
+- 动作专用 Lottie 在每个 BVH phase 的全局帧起点启动独立源码时钟，以 JSON 的原生帧率推进；循环阶段在本 phase 的表情范围内循环，非循环阶段到末帧后保持。
 - 其余每个可播放动作都必须存在于 `lottie-expression-mapping.json`；缺少专用 Lottie 或共享 profile 会使动作库校验失败，不会回退到旧 PNG。
-- profile 按 BVH phase/局部帧区间选择共享源码片段：`hold` 固定片段首帧，`source_time` 按 `source_fps / bvh_fps` 采样并循环，`fit` 将过渡首尾压配到动作区间。
+- profile 仍按 BVH phase/局部帧区间选择共享源码片段；进入规则后，`hold` 固定片段首帧，`source_time` 按源码原生帧率循环，`fit` 按源码原生帧率播放一次并保持末帧。
 - `once` 与配置中的 `single` 互为别名；`clip_phases` 用于按 BVH 文件名绑定特殊阶段。
 - Lottie 必须是有效、自包含的 JSON，具有 `fr/ip/op/w/h/layers` 且不引用外部图片。协议使用绝对 Lottie 帧 `[ip, op)`，播放器不得 autoplay。
 - 音频使用同一动作标签 `MUSIC/` 下排序后的首个MP3。
@@ -294,7 +295,7 @@ BVH解析阶段会裁剪到软件关节限制；实际ROS2下发前还会进行�
 | 半梦半醒/陪伴/偷看 | `M4U0I1E0`、`M4U0I1E1`、`M4U1I1E0`、`M4U1I1E1` |
 | 显式关闭 | `M2U1I0E1`、`M3U0I0E0`、`M3U0I0E1`、`M3U0I1E0`、`M3U1I0E0`、`M3U1I0E1`、`M3U1I1E1`、`M4U0I0E0`、`M4U0I0E1`、`M4U1I0E0`、`M4U1I0E1` |
 
-其中“温和找人”按搜索反方向、转向人脸、锁定、释放四段重定向；谨慎/害羞动作只在原动画看回用户的窗口追踪；安静/犹豫陪伴会周期性移开视线，避免持续凝视。所有按动作帧定义的有限锁脸窗口都在原边界前后各扩展12帧（约0.5秒），开放到动作末尾的窗口提前12帧开始；完整 phase 锁脸和全动作锁脸保持不变。当前动作库的8个M1均已有BVH；`M1U1I1E1` 使用提前12帧开始的通用尾段小幅追踪。有效人脸框的中心先换算为相机射线误差，再叠加相机采集时刻插值得到的最终命令头姿，形成机器人基座坐标系中的绝对角向锚点；因此头部转动的目标是把人脸框移到画面中心，而不是把相机射线误差误当成绝对头角。锚点先做0.35秒滤波，输出层再以0.45秒临界阻尼连续跟随；yaw最大45°/s、pitch最大30°/s，0.8°以内的目标抖动不触发新跟随。首次捕获用0.25秒渐入；连续可见的track切换以及丢脸后重新捕获都保持当前权重并平滑转向新锚点。人脸框丢失后无限保持上次角向锚点，直到重新捕获；不会按时间回到原BVH。目标限制为yaw ±25°、pitch ±22°。`SAFETY_OVERRIDE` 与 `COMMAND_STOP` 不添加面部追踪，并立即清空锚点及滞后状态。
+其中“温和找人”按搜索反方向、转向人脸、锁定、释放四段重定向；谨慎/害羞动作只在原动画看回用户的窗口追踪；安静/犹豫陪伴会周期性移开视线，避免持续凝视。所有按动作帧定义的有限锁脸窗口都在原边界前后各扩展12帧（约0.5秒），开放到动作末尾的窗口提前12帧开始；完整 phase 锁脸和全动作锁脸保持不变。当前动作库的8个M1均已有BVH；`M1U1I1E1` 使用提前12帧开始的通用尾段小幅追踪。有效人脸框的中心先换算为相机射线误差，再叠加相机采集时刻插值得到的最终命令头姿，形成机器人基座坐标系中的绝对角向锚点；因此头部转动的目标是把人脸框移到画面中心，而不是把相机射线误差误当成绝对头角。锚点先做0.35秒滤波，输出层再以0.45秒临界阻尼连续跟随；yaw最大45°/s、pitch最大30°/s，0.8°以内的目标抖动不触发新跟随。首次捕获用0.25秒渐入；连续可见的track切换以及丢脸后重新捕获都保持当前权重并平滑转向新锚点。人脸框丢失后无限保持上次角向锚点，直到重新捕获；不会按时间回到原BVH。持续追踪窗口按0.75权重反推，yaw人脸角向锚点保持±20°、pitch限制±22°；面部追踪参与混合时，Agent最终实际下发yaw限制到±15°。权重更低的动作仍保持原有小幅追踪，权重0.9或1.0的动作由最终限制收敛到±15°。`SAFETY_OVERRIDE` 与 `COMMAND_STOP` 不添加面部追踪，并立即清空锚点及滞后状态。
 
 当前没有电机编码器、人脸深度或整机世界位姿反馈，所以这里固定的是“最终命令头姿 + 相机射线”估算出的机器人基座角向位置，不是房间世界坐标中的三维点。只转头时可以持续朝向原人脸方向；若整个机器人底座被移动，旧锚点会随底座坐标系一起移动，重新检测到人脸后才会校正。
 
@@ -336,9 +337,9 @@ PNG命令仅保留协议兼容；当前32个可播放动作均输出 Lottie。Lo
 
 Agent以30 Hz重复发布当前注视值，包括回中时的四个零，并在正常退出时额外发送一次 `gaze 0.000 0.000 0.000 0.000`。实体ESP32或主机桥接节点还必须实现失联保护：超过0.25秒未收到合法 gaze 命令，立即把四轴视为零；畸形、非有限值应拒绝，越界有限值应限幅。该超时只归中瞳孔，不停止当前Lottie或改变动作。
 
-共享普通 Lottie 是25 FPS，现有BVH均为约23.9998 FPS。`source_time` 通过动作帧时间计算源码帧，`fit` 通过动作区间计算过渡帧；两者始终由 BVH 主动 seek，并不让25 FPS时钟自行播放。真实ESP32或其主机桥接节点需实现上述 display 与 gaze 两个独立话题；本仓库提供发布端、网页参考接收端和完整解析规则，不包含ESP32固件工程。
+共享普通 Lottie 是25 FPS。BVH仍负责选择动作phase和片段边界，但进入片段后由Agent按阶段实际经过时间驱动独立的25 FPS源码时钟；耳朵轨迹安全降速不会再拉慢表情。浏览器仍禁用autoplay，只渲染Agent发送的绝对帧。真实ESP32或其主机桥接节点需实现上述 display 与 gaze 两个独立话题；本仓库提供发布端、网页参考接收端和完整解析规则，不包含ESP32固件工程。
 
-动作专用 Lottie 均为25 FPS，现有BVH约为24 FPS；运行时不按两个时钟换算，而是使用动作全局帧号直接 seek。单段 BVH 的全局起点为0；分段 BVH 从文件名中的范围起点继续，例如 `M3U1I1E0` 从0、108、168帧继续，`M3U1I1E1` 从0、122、182帧继续，`M4U0I0E0` 从0、22、208帧继续，`M4U0I1E0` 从0、110、287帧继续。这样既避免循环段跳回表情第0帧，也保证睡眠唤醒直接从半梦半醒渐出表情第287帧开始。超过 Lottie 最后一个合法帧时保持末帧。`output_snapshot.json` 的 `display` 会记录 `motion_frame`、`motion_start_frame`、`action_frame`、源码帧率、实际驱动帧率和末帧策略。
+动作专用 Lottie 均为25 FPS。单段 BVH 的表情阶段起点为0；分段 BVH 使用文件名中的范围起点，例如 `M3U1I1E0` 为0、108、168帧，`M4U0I0E0` 为0、22、208帧，`M4U0I1E0` 为0、110、287帧。phase切换时从对应起点开始，再按25 FPS独立推进；循环phase在自己的帧范围循环，非循环phase到范围末端后保持。这样保留睡眠唤醒从半梦半醒第287帧开始等语义，同时不受BVH安全降速影响。`output_snapshot.json` 的 `display` 会同时记录 `source_fps/effective_fps`、`motion_fps`、动作帧和末帧策略。
 
 身体方向换算：
 
@@ -357,11 +358,11 @@ right_roll =  4.74 + degrees(rightear_roll_link)
 right_pitch= -5.80 + degrees(rightear_pitch_link)
 ```
 
-硬件输出限制：
+Agent实际下发指令限制（ROS/电机层仍保留原有的yaw ±0.70 rad安全钳制）：
 
 | 轴 | 最小 | 最大 |
 |---|---:|---:|
-| body yaw | -0.70 rad | 0.70 rad |
+| body yaw | -0.261799 rad (-15°) | 0.261799 rad (+15°) |
 | body roll | -0.54 rad | 0.54 rad |
 | body pitch | -0.40 rad | 0.50 rad |
 | left roll | -13.23° | 25.09° |
@@ -446,7 +447,8 @@ right_pitch= -5.80 + degrees(rightear_pitch_link)
 | `[face_tracking]` | 逐动作人脸跟踪、基座角向锚点、目标滤波、头部角度限制和瞳孔像素限制 |
 | `[touch_interaction]` | M3触摸位置对应的靠近、回避与姿态平滑策略 |
 | `[output]` | 硬件门、播放/发布频率、静止段待机混合、滤波、限制前过渡和各输出topic |
-| `[api]` | HTTP监听地址、端口、远程C线开关、Token环境变量和请求体上限 |
+| `[api]` | 本机状态HTTP监听地址与端口 |
+| `[remote_audio_input]` | 独立C线监听地址、固定8879端口、Token、来源、请求体上限和快照 |
 | `[supervisor]` | 子进程重启退避和关停超时 |
 
 摄像头选择示例：
@@ -532,7 +534,7 @@ PYTHONPATH=src python run_agent.py assets
 PYTHONPATH=src python run_agent.py assets --deep
 ```
 
-`check` 会解析全部BVH、验证7轴矩阵、数值有限性、关节范围、专用 Lottie、catalog完整覆盖、共享源码路径、片段边界及phase规则，不会修改动作集。`check --json` 的 `lottie_timing` 会列出每个动作使用的源码、源码帧率、末帧策略或 `hold/source_time/fit` 模式；`lottie_catalog` 汇总22个 profile 和7个共享源码。25/约24 FPS不相等属于显式诊断，实际显示仍由BVH帧权威驱动。
+`check` 会解析全部BVH、验证7轴矩阵、数值有限性、关节范围、专用 Lottie、catalog完整覆盖、共享源码路径、片段边界及phase规则，不会修改动作集。`check --json` 的 `lottie_timing` 会列出源码原生帧率、独立显示帧率、动作帧率、末帧策略和 `hold/source_time/fit` 模式；`lottie_catalog` 汇总22个 profile 和7个共享源码。BVH只负责phase和规则边界，实际表情以源码原生时钟推进。
 
 ### ROS2检查
 
@@ -563,7 +565,7 @@ ros2 topic echo /bangboo/simulation/physical_input
 | `decision_snapshot.json` | Decision service | M、E/U/I、动作、事件和输入时效 |
 | `output_snapshot.json` | Output service | 实例ID、软件/硬件模式、BVH阶段、环境观察随机参数、7轴目标、`face_tracking`目标状态、四轴 `gaze` 像素偏移、`touch_interaction`触摸位置响应、结构化 `display` 表情状态和音频；PNG继续提供兼容字段 `expression_path` |
 
-HTTP服务使用配置中的地址和端口（当前为 `0.0.0.0:8878`）：
+状态HTTP服务使用配置中的地址和端口（当前为 `127.0.0.1:8878`）：
 
 | 方法与路径 | 内容 |
 |---|---|
@@ -573,7 +575,6 @@ HTTP服务使用配置中的地址和端口（当前为 `0.0.0.0:8878`）：
 | `GET /api/v1/output` | 输出快照 |
 | `GET /api/v1/actions` | 32个动作标签的只读资源摘要 |
 | `GET /api/v1/vision-frame` | 最新B线 `image/jpeg` |
-| `POST /api/v1/perception/audio` | 鉴权接收远程C线AudioState，返回202 |
 
 示例：
 
@@ -584,23 +585,49 @@ curl -s http://127.0.0.1:8878/api/v1/decision | python3 -m json.tool
 curl -s http://127.0.0.1:8878/api/v1/output | python3 -m json.tool
 ```
 
-远程C线启动前必须设置Token；没有Token时POST端点返回503：
+远程C线使用独立的直连以太网监听器，不再复用状态API或SSH语音隧道。树莓派配置为
+`[remote_audio_input] host="192.168.50.2" port=8879`，并从
+`BANGBOO_AUDIO_TOKEN` 读取Token。`start.sh` 会自动读取权限应为0600的
+`~/.config/bangboo/audio.env`；systemd部署也可直接使用 `EnvironmentFile=`。
+
+监听器只接收 `source="orin"` 的结构化状态，不接收PCM：
 
 ```bash
-export BANGBOO_AUDIO_TOKEN='替换为足够长的随机值'
-./start.sh
+curl -sS http://192.168.50.2:8879/healthz | python3 -m json.tool
 ```
 
 客户端使用 `Authorization: Bearer ...`，并为每次启动生成新的 `session_id`，在同一会话内严格递增 `sequence`。示例：
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8878/api/v1/perception/audio \
+curl -sS -X POST http://192.168.50.2:8879/api/v1/perception/audio \
   -H "Authorization: Bearer $BANGBOO_AUDIO_TOKEN" \
   -H 'Content-Type: application/json' \
-  --data '{"source":"laptop","session_id":"boot-1","sequence":1,"state":{"speech_detected":false,"asr_text":"你好邦布","keyword":"hello","semantic_intent":"greeting","semantic_intent_confidence":0.95},"event_counters":{"keyword_just_detected":1}}'
+  --data '{"source":"orin","session_id":"boot-1","sequence":1,"captured_at":1786357000.0,"monotonic_at":10.0,"state":{"speech_detected":false,"asr_text":"你好邦布","keyword":"hello","semantic_intent":"greeting","semantic_intent_confidence":0.95,"asr_status":"ready"},"event_counters":{"keyword_just_detected":1}}'
 ```
 
-服务端用树莓派接收时刻设置C线新鲜度，并按 `source + session_id + sequence` 拒绝重复包。该POST只能写入感知C线，不能选择动作、写入决策或绕过硬件安全门。D线联调输入仍只经由显式启用的ROS2仿真后端。
+服务端用树莓派接收时刻设置C线新鲜度，按会话和序号拒绝重复包及旧会话回放，原子更新
+`runtime/remote_audio_snapshot.json`，并把最新状态写入Coordinator的 `audio_queue`。
+接收后的 `meta.transport` 固定为 `ethernet_http`。该POST只能写入感知C线，不能选择动作、
+写入决策或绕过硬件安全门。
+
+### Orin远程B线
+
+树莓派生产配置使用 `[remote_vision_input] enabled=true`，同时保持 `[camera] enabled=false`。
+Orin通过SSH隧道向以下接口发送推理后的结构化视觉状态：
+
+```http
+POST /api/v1/perception/vision
+Authorization: Bearer <BANGBOO_VISION_TOKEN>
+Content-Type: application/json
+```
+
+接收端限制body为256 KiB，严格校验动作相关字段，用 `(source, session_id, sequence)` 去重，
+并原子写入权限0600的 `runtime/remote_vision_snapshot.json`。Coordinator只根据树莓派本机
+`time.monotonic()` 和0.5秒TTL判断新鲜度；超时输出 `remote_stale` 安全中性B线，不使用
+Orin的单调时钟驱动动作。远程B线和本地camera不能同时启用。
+
+部署入口是项目根目录的 `./start_all.sh` 或 `./start_all.sh hardware`。该入口同时管理正确
+项目的Agent和仿真页面，并明确关闭ROS `camera_node` 与 `esp32_serial_node`。
 
 ## 16. 与网页仿真联调
 
@@ -730,7 +757,8 @@ ffmpeg是项目局部部署，只由 `start.sh` 注入PATH。Agent运行时可�
 | `user_library.py` / `profile_service.py` | 私有用户库、注册/匹配/评分与唯一写入进程 |
 | `motion.py` | 动作库扫描、BVH转换、阶段播放和表情映射 |
 | `output_service.py` | 7轴换算、滤波、ROS2/表情/音频输出 |
-| `api.py` | HTTP状态、视觉帧和鉴权远程C线输入 |
+| `api.py` | HTTP状态、视觉帧和鉴权远程B线输入 |
+| `remote_audio_receiver.py` | 直连以太网C线鉴权、校验、去重、快照和队列发布 |
 | `state_io.py` | 原子JSON与变化感知写入 |
 | `config/agent.toml` | 当前运行配置 |
 | `tests/test_agent.py` | 资源、决策、安全、输出和接口回归测试 |

@@ -90,6 +90,7 @@ def build_instance_mode(config: dict, duration: float | None) -> dict:
     }
     physical = config["physical_input"]
     api = config["api"]
+    remote_audio = config.get("remote_audio_input", {})
     return {
         "config_path": str(Path(config["config_path"]).resolve()),
         "config_sha256": _digest(effective_config),
@@ -104,6 +105,9 @@ def build_instance_mode(config: dict, duration: float | None) -> dict:
         "camera_device": config["camera"].get("device"),
         "audio_enabled": bool(config["audio_input"]["enabled"]),
         "audio_device": config["audio_input"].get("device"),
+        "remote_audio_enabled": bool(remote_audio.get("enabled", False)),
+        "remote_audio_host": str(remote_audio.get("host", "")),
+        "remote_audio_port": int(remote_audio.get("port", 0)),
         "api_enabled": bool(api["enabled"]),
         "api_host": str(api["host"]),
         "api_port": int(api["port"]),
@@ -298,6 +302,16 @@ class AgentSingleInstance:
             raise ApiPortConflict(
                 f"Agent API 端口 {api['host']}:{api['port']} 已被不受当前单实例锁管理的"
                 "进程占用；拒绝启动任何 Agent worker。"
+            )
+        remote_audio = self.config.get("remote_audio_input", {})
+        if bool(remote_audio.get("enabled", False)) and not _api_port_available(
+            str(remote_audio["host"]), int(remote_audio["port"])
+        ):
+            self.close(remove_state=False)
+            raise ApiPortConflict(
+                "远端音频接收端口 "
+                f"{remote_audio['host']}:{remote_audio['port']} 无法绑定或已被其他进程占用；"
+                "拒绝启动任何 Agent worker。"
             )
         self._metadata = self._new_metadata()
         atomic_write_json(self.state_path, self._metadata)

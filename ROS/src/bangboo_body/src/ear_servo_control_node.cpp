@@ -521,10 +521,8 @@ public:
     port_ = declare_parameter<std::string>("port", "auto");
     baud_rate_ = declare_parameter<int>("baud_rate", 1000000);
     serial_timeout_ms_ = declare_parameter<int>("serial_timeout_ms", 15);
-    serial_failure_limit_ = static_cast<int>(std::max<int64_t>(
-      1, declare_parameter<int64_t>("serial_failure_limit", 3)));
-    serial_hold_grace_seconds_ = std::max(
-      0.0, declare_parameter<double>("serial_hold_grace_seconds", 0.2));
+    serial_loss_disable_seconds_ = std::max(
+      0.1, declare_parameter<double>("serial_loss_disable_seconds", 5.0));
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 50.0);
     transition_seconds_ = declare_parameter<double>("transition_seconds", 0.05);
     agent_target_amplitude_scale_ = std::clamp(declare_parameter<double>(
@@ -790,6 +788,8 @@ private:
       bus_->write_byte(axis.servo_id, kTorqueEnableAddress, 1);
     }
     stall_condition_active_.fill(false);
+    serial_recovery_hold_active_.store(false);
+    serial_hold_resume_startup_home_.store(false);
     armed_.store(true);
     std::lock_guard<std::mutex> lock(state_mutex_);
     mode_ = "TRACKING";
@@ -800,6 +800,8 @@ private:
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     armed_.store(false);
     startup_homing_.store(false);
+    serial_recovery_hold_active_.store(false);
+    serial_hold_resume_startup_home_.store(false);
     stall_condition_active_.fill(false);
     if (!bus_) {
       return;
@@ -981,10 +983,10 @@ private:
     }
   }
 
-  void control_step()
+  bool control_step()
   {
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
-    if (!armed_.load()) {return;}
+    if (!armed_.load()) {return false;}
     const auto states = read_all();
     const auto now = std::chrono::steady_clock::now();
     const auto setpoints = sample_setpoints(now);
@@ -1015,6 +1017,7 @@ private:
     states_ = states;
     setpoints_ = setpoints;
     currents_ = currents;
+    return true;
   }
 
   bool startup_home_settled()
@@ -1051,6 +1054,59 @@ private:
     }
   }
 
+  void enter_serial_recovery_hold(
+    const std::string & message, std::chrono::steady_clock::time_point now)
+  {
+    bool expected = false;
+    if (!serial_recovery_hold_active_.compare_exchange_strong(expected, true)) {
+      return;
+    }
+
+    serial_hold_resume_startup_home_.store(startup_homing_.exchange(false));
+    stall_condition_active_.fill(false);
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      const Setpoint hold{
+        clamp(states_[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg), 0.0, 0.0};
+      setpoints_[i] = hold;
+      trajectory_start_[i] = hold;
+      trajectory_goal_[i] = hold;
+    }
+    trajectory_started_at_ = now;
+    last_setpoint_update_at_ = now;
+    trajectory_duration_ = transition_seconds_;
+    streaming_target_active_ = false;
+    stream_timeout_decelerating_ = false;
+    last_error_ = message;
+    mode_ = "SERIAL_HOLD";
+  }
+
+  void finish_serial_recovery_hold(int failed_cycles, double outage_seconds)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    const bool resume_startup_home = serial_hold_resume_startup_home_.exchange(false);
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      last_setpoint_update_at_ = now;
+      last_target_at_ = now;
+      last_error_.clear();
+      mode_ = "TRACKING";
+    }
+    stall_condition_active_.fill(false);
+    serial_recovery_hold_active_.store(false);
+    RCLCPP_WARN(
+      get_logger(),
+      "servo serial communication recovered after %.3fs and %d failed cycle(s); "
+      "holding the last reliable position until a fresh target arrives",
+      outage_seconds, failed_cycles);
+    if (resume_startup_home) {
+      RCLCPP_WARN(
+        get_logger(), "serial recovery interrupted startup_home; restarting homing from hold");
+      start_startup_home(
+        startup_home_duration_seconds_, startup_home_retry_active_.load());
+    }
+  }
+
   void control_loop()
   {
     const auto period = std::chrono::duration<double>(1.0 / std::max(1.0, control_rate_hz_));
@@ -1058,6 +1114,10 @@ private:
     int consecutive_serial_failures = 0;
     auto first_serial_failure_at = std::chrono::steady_clock::now();
     while (running_.load()) {
+      if (consecutive_serial_failures > 0 && !serial_recovery_hold_active_.load()) {
+        consecutive_serial_failures = 0;
+      }
+      bool serial_exchange_succeeded = false;
       try {
         if (armed_.load()) {
           const double command_age = std::chrono::duration<double>(
@@ -1065,7 +1125,11 @@ private:
           const auto now = std::chrono::steady_clock::now();
           const bool stream_expired = !startup_homing_.load() &&
             live_agent_target_received_.load() && command_age > command_timeout_seconds_;
-          if (startup_homing_.load()) {
+          if (serial_recovery_hold_active_.load()) {
+            // Ignore command and homing watchdogs while the bus is unavailable.
+            // The frozen setpoints are based on the last complete feedback cycle.
+            serial_exchange_succeeded = control_step();
+          } else if (startup_homing_.load()) {
             if (now >= startup_home_until_) {
               log_startup_home_diagnostics("timeout");
               if (startup_home_retry_count_.load() == 0) {
@@ -1082,7 +1146,7 @@ private:
               throw std::runtime_error(
                       "synchronized startup homing safety timeout after automatic retry");
             }
-            control_step();
+            serial_exchange_succeeded = control_step();
             if (now >= startup_home_complete_at_ && startup_home_settled()) {
               startup_homing_.store(false);
               startup_home_complete_.store(true);
@@ -1108,21 +1172,22 @@ private:
                 "ear target watchdog expired after %.3fs; decelerating before torque release",
                 command_age);
             }
-            control_step();
+            serial_exchange_succeeded = control_step();
             if (std::chrono::duration<double>(now - stream_timeout_started_at_).count() >= 0.5) {
               RCLCPP_ERROR(get_logger(), "ear target stream remained stale; disabling all servos");
               safe_stop();
             }
           } else {
             stream_timeout_decelerating_ = false;
-            control_step();
+            serial_exchange_succeeded = control_step();
           }
         }
-        if (consecutive_serial_failures > 0) {
-          RCLCPP_WARN(
-            get_logger(), "servo serial communication recovered after %d failed cycle(s)",
-            consecutive_serial_failures);
+        if (serial_exchange_succeeded && consecutive_serial_failures > 0) {
+          const double outage_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - first_serial_failure_at).count();
+          const int failed_cycles = consecutive_serial_failures;
           consecutive_serial_failures = 0;
+          finish_serial_recovery_hold(failed_cycles, outage_seconds);
         }
       } catch (const std::exception & error) {
         const std::string message = error.what();
@@ -1135,23 +1200,37 @@ private:
           const auto failed_at = std::chrono::steady_clock::now();
           if (consecutive_serial_failures == 0) {
             first_serial_failure_at = failed_at;
+            enter_serial_recovery_hold(message, failed_at);
           }
           ++consecutive_serial_failures;
           const double failure_age = std::chrono::duration<double>(
             failed_at - first_serial_failure_at).count();
-          if (consecutive_serial_failures < serial_failure_limit_ &&
-            failure_age < serial_hold_grace_seconds_)
-          {
-            RCLCPP_WARN(
-              get_logger(),
-              "transient servo communication failure %d/%d; retain previous current and retry: %s",
-              consecutive_serial_failures, serial_failure_limit_, message.c_str());
+          if (failure_age < serial_loss_disable_seconds_) {
+            if (consecutive_serial_failures == 1) {
+              RCLCPP_WARN(
+                get_logger(),
+                "servo communication lost; freeze at the last reliable position and wait "
+                "up to %.3fs for recovery: %s",
+                serial_loss_disable_seconds_, message.c_str());
+            } else {
+              RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 1000,
+                "waiting for servo communication recovery: failures=%d age=%.3fs/%.3fs "
+                "last_error=%s",
+                consecutive_serial_failures, failure_age, serial_loss_disable_seconds_,
+                message.c_str());
+            }
           } else {
+            std::ostringstream fault;
+            fault << std::fixed << std::setprecision(3) <<
+              "servo communication absent for " << failure_age << "s (" <<
+              consecutive_serial_failures << " failed cycles); serial-loss protection disabled " <<
+              "all servos; last_error=" << message;
             RCLCPP_ERROR(
               get_logger(),
-              "servo communication failed %d consecutive cycle(s) over %.3fs; stopping: %s",
-              consecutive_serial_failures, failure_age, message.c_str());
-            latch_fault(message);
+              "servo communication remained unavailable for %.3fs; disabling all servos",
+              failure_age);
+            latch_fault(fault.str());
           }
         } else {
           RCLCPP_ERROR(get_logger(), "servo control stopped: %s", message.c_str());
@@ -1313,6 +1392,12 @@ private:
       RCLCPP_ERROR_THROTTLE(
         get_logger(), *get_clock(), 2000,
         "ignore Agent ear target while fault is latched; send reset after inspection");
+      return;
+    }
+    if (serial_recovery_hold_active_.load()) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "ignore Agent ear targets while serial recovery hold is active");
       return;
     }
     if (startup_sync_required_ && !startup_home_complete_.load()) {
@@ -1487,6 +1572,8 @@ private:
     stream << std::fixed << std::setprecision(2) << "mode=" << mode_ << " port=" << port_ <<
       " armed=" << (armed_.load() ? "true" : "false") <<
       " fault_latched=" << (fault_latched_.load() ? "true" : "false") <<
+      " serial_recovery_hold=" <<
+      (serial_recovery_hold_active_.load() ? "true" : "false") <<
       " startup_home_complete=" << (startup_home_complete_.load() ? "true" : "false") <<
       " steady_timestamp_ns=" << steady_timestamp_ns <<
       " stream_sequence=" << last_stream_sequence_ <<
@@ -1576,8 +1663,7 @@ private:
   std::string port_;
   int baud_rate_{1000000};
   int serial_timeout_ms_{15};
-  int serial_failure_limit_{3};
-  double serial_hold_grace_seconds_{0.2};
+  double serial_loss_disable_seconds_{5.0};
   double control_rate_hz_{50.0};
   double transition_seconds_{0.05};
   double agent_target_amplitude_scale_{1.0};
@@ -1618,6 +1704,8 @@ private:
   std::atomic<bool> startup_home_retry_active_{false};
   std::atomic<bool> fault_latched_{false};
   std::atomic<bool> live_agent_target_received_{false};
+  std::atomic<bool> serial_recovery_hold_active_{false};
+  std::atomic<bool> serial_hold_resume_startup_home_{false};
   std::chrono::steady_clock::time_point startup_home_complete_at_{
     std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point startup_home_until_{std::chrono::steady_clock::now()};

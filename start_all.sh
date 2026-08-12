@@ -21,6 +21,28 @@ if [[ -z "${BANGBOO_AUDIO_TOKEN:-}" ]]; then
   echo "期望的环境文件: $AUDIO_ENV_FILE" >&2
 fi
 
+VISION_ENV_FILE="${BANGBOO_ENV_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/bangboo-agent/vision.env}"
+if [[ -f "$VISION_ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$VISION_ENV_FILE"
+  set +a
+fi
+if [[ -z "${BANGBOO_VISION_TOKEN:-}" ]]; then
+  echo "未设置BANGBOO_VISION_TOKEN，Orin视觉结果接收端无法启动。" >&2
+  echo "期望的环境文件: $VISION_ENV_FILE" >&2
+  exit 1
+fi
+
+if ! systemctl --user is-active --quiet bangboo-video-stream.service; then
+  echo "Pi到Orin视频推流未运行，正在启动bangboo-video-stream.service。"
+  systemctl --user start bangboo-video-stream.service
+fi
+if ! systemctl --user is-active --quiet bangboo-video-stream.service; then
+  echo "视频推流服务启动失败；请执行 systemctl --user status bangboo-video-stream.service" >&2
+  exit 1
+fi
+
 # Do not inherit another ROS workspace overlay (for example ~/Desktop/ros2_workspace).
 unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH LD_LIBRARY_PATH
 source /opt/ros/jazzy/setup.bash
@@ -150,9 +172,56 @@ if [[ "$MODE" == "hardware" ]] && pgrep -f '/ear_servo_control_node' >/dev/null 
   echo "请先执行 ./stop_ears_test.sh 并确认 pgrep -af ear_servo_control_node 无输出。" >&2
   exit 1
 fi
+if pgrep -f '/(camera_node|esp32_serial_node)' >/dev/null 2>&1; then
+  echo "检测到本地camera或ESP32节点仍在运行，拒绝启动混合实例。" >&2
+  echo "请先停止旧节点，并确认 pgrep -af 'camera_node|esp32_serial_node' 无输出。" >&2
+  exit 1
+fi
 if [[ "$MODE" == "hardware" ]] && ! ip link show can0 2>/dev/null | grep -q "state UP"; then
   echo "can0 未处于 UP，拒绝启动真机输出" >&2; exit 1
 fi
+
+project_ros_process_pids() {
+  local proc pid executable
+  for proc in /proc/[0-9]*; do
+    [[ -r "$proc/cmdline" ]] || continue
+    executable=""
+    IFS= read -r -d '' executable < "$proc/cmdline" || true
+    case "$executable" in
+      "$ROOT/ROS/install/"*|"$ROOT/ROS/build/"*|"$ROOT/install/"*|"$ROOT/build/"*)
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    case "${executable##*/}" in
+      dm_motors_node|body_control_node|ear_servo_control_node|raspi_audio_node|camera_node|esp32_serial_node)
+        pid="${proc#/proc/}"
+        [[ "$pid" != "$$" ]] && printf '%s\n' "$pid"
+        ;;
+    esac
+  done
+}
+
+signal_project_ros_processes() {
+  local signal="${1:-TERM}" pid
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    kill -"$signal" "$pid" 2>/dev/null || true
+  done < <(project_ros_process_pids)
+}
+
+project_ros_processes_alive() {
+  local pid
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    if kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  done < <(project_ros_process_pids)
+  return 1
+}
+
 cleanup() {
   trap - EXIT INT TERM
   for pid_file in "$ROOT/runtime/pids"/*.pid; do
@@ -160,6 +229,8 @@ cleanup() {
     pid="$(cat "$pid_file")"
     [[ "$pid" == "$$" ]] || kill -TERM "$pid" 2>/dev/null || true
   done
+  # ros2 launch children may already be orphaned when launch exits or is killed.
+  signal_project_ros_processes TERM
   for attempt in {1..30}; do
     alive=0
     for pid_file in "$ROOT/runtime/pids"/*.pid; do
@@ -167,6 +238,7 @@ cleanup() {
       pid="$(cat "$pid_file")"
       [[ "$pid" == "$$" ]] || { kill -0 "$pid" 2>/dev/null && alive=1; }
     done
+    project_ros_processes_alive && alive=1
     [[ "$alive" == 0 ]] && break
     sleep 0.1
   done
@@ -175,6 +247,7 @@ cleanup() {
     pid="$(cat "$pid_file")"
     [[ "$pid" == "$$" ]] || kill -KILL "$pid" 2>/dev/null || true
   done
+  signal_project_ros_processes KILL
   wait || true
   find "$ROOT/runtime/pids" -maxdepth 1 -type f -name '*.pid' -delete
 }
@@ -190,12 +263,11 @@ fi
 if [[ "$MODE" == "hardware" ]]; then
   ros2 launch bangboo_body sitting_bangboo_hardware.launch.py \
     audio_device:="$AUDIO_DEVICE" start_audio_node:="$START_AUDIO_NODE" \
+    start_camera_node:=false start_esp32_node:=false \
     >"$ROOT/runtime/logs/ros.log" 2>&1 &
-else
-  ros2 launch bangboo_body camera.launch.py >"$ROOT/runtime/logs/ros.log" 2>&1 &
+  echo $! > "$ROOT/runtime/pids/ros.pid"
 fi
-echo $! > "$ROOT/runtime/pids/ros.pid"
-AGENT_ARGS=(--physical-simulation)
+AGENT_ARGS=(--physical-simulation --no-camera)
 if [[ "$MODE" == "hardware" ]]; then
   AGENT_ARGS=(--enable-hardware --physical-simulation)
 fi
@@ -209,12 +281,59 @@ fi
   >"$ROOT/runtime/logs/simulation.log" 2>&1 &
 echo $! > "$ROOT/runtime/pids/simulation.pid"
 start_expression_browser
+
+STARTUP_READY=false
+for attempt in {1..400}; do
+  [[ -f "$ROOT/runtime/pids/agent.pid" ]] || break
+  [[ -f "$ROOT/runtime/pids/simulation.pid" ]] || break
+  kill -0 "$(cat "$ROOT/runtime/pids/agent.pid")" 2>/dev/null || break
+  kill -0 "$(cat "$ROOT/runtime/pids/simulation.pid")" 2>/dev/null || break
+  if curl --fail --silent --max-time 0.5 --output /dev/null \
+      http://127.0.0.1:8878/healthz; then
+    if [[ "$MODE" != "hardware" ]]; then
+      STARTUP_READY=true
+      break
+    fi
+    if grep -Eq 'servo control stopped:|mode=ERROR|fault is latched' \
+        "$ROOT/runtime/logs/ros.log" 2>/dev/null; then
+      echo "耳朵控制器在启动回中期间进入故障状态。" >&2
+      break
+    fi
+    CURRENT_NODES="$(timeout 1 ros2 node list 2>/dev/null || true)"
+    if grep -qx /dm_motors_node <<<"$CURRENT_NODES" && \
+       grep -qx /ear_servo_control_node <<<"$CURRENT_NODES" && \
+       grep -qx /body_control_node <<<"$CURRENT_NODES" && \
+       grep -qx /bangboo_agent_physical_output <<<"$CURRENT_NODES" && \
+       ! grep -qx /camera_node <<<"$CURRENT_NODES" && \
+       ! grep -qx /esp32_serial_node <<<"$CURRENT_NODES" && \
+       grep -Fq 'startup neutral actually reached and settled' \
+         "$ROOT/runtime/logs/ros.log" && \
+       grep -Fq 'synchronized ear neutral settled' \
+         "$ROOT/runtime/logs/ros.log"; then
+      STARTUP_READY=true
+      break
+    fi
+  fi
+  sleep 0.1
+done
+if [[ "$STARTUP_READY" != true ]]; then
+  echo "Bangboo启动自检失败；正在安全停止，检查 $ROOT/runtime/logs。" >&2
+  if [[ "$MODE" == "hardware" && -f "$ROOT/runtime/logs/ros.log" ]]; then
+    grep -E 'startup neutral|ear neutral|startup_home|servo control stopped|mode=ERROR|fault is latched' \
+      "$ROOT/runtime/logs/ros.log" | tail -n 30 >&2 || true
+  fi
+  exit 1
+fi
+
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo "Bangboo 已启动（模式: $MODE）"
 echo "本机页面: http://127.0.0.1:8890"
 echo "纯表情页: $EXPRESSION_URL"
 [[ -n "$IP_ADDR" ]] && echo "远程页面: http://$IP_ADDR:8890"
 echo "日志目录: $ROOT/runtime/logs"
+echo "Pi到Orin视频: H.264 + MPEG-TS + UDP -> 192.168.50.1:5000（640x480@20, pkt_size=1316）"
+echo "Orin视觉回传: POST /api/v1/perception/vision（Agent仅监听127.0.0.1:8878，供SSH隧道访问）"
+echo "本地camera_node和esp32_serial_node: 已关闭"
 if [[ -n "${BANGBOO_AUDIO_TOKEN:-}" ]]; then
   echo "远程语音接收: 127.0.0.1:8878（Token 已加载）"
 else

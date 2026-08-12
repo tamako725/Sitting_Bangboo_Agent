@@ -41,7 +41,7 @@ body_control_node:
     friction_feedforward_enabled: true
     friction_feedforward_deadband: 0.003      # rad, about 0.17 degrees
     friction_feedforward_full_error: 0.020    # rad, about 1.15 degrees
-    friction_feedforward_max_torque: 0.20     # N*m hard configuration clamp
+    friction_feedforward_max_torque: 0.70     # N*m hard configuration clamp
     # Angle-based gravity compensation is also active during startup alignment.
     gravity_feedforward_enabled: true
     gravity_feedforward_max_torque: 1.0       # N*m hard configuration clamp
@@ -70,14 +70,18 @@ body_control_node:
     yaw.mit_position_min: -0.7
     yaw.mit_position_max: 0.7
     yaw.mit_velocity: 0.0
-    yaw.mit_kp: 6.0
+    yaw.mit_kp: 8.0
     yaw.mit_kd: 0.3
     yaw.mit_torque: 0.0
     yaw.max_target_velocity: 0.4
     yaw.max_target_acceleration: 1.0
     # Increased by 0.03 rad from the original 0.05 rad startup tolerance.
     yaw.startup_alignment_position_tolerance_rad: 0.08
-    yaw.friction_feedforward_torque: 0.20
+    # Body-control coordinates: negative yaw is the mechanically weaker direction
+    # (equivalent to positive Agent yaw). Keep the stronger direction at 0.5 N*m.
+    yaw.friction_feedforward_torque: 0.50
+    yaw.friction_feedforward_positive_torque: 0.50
+    yaw.friction_feedforward_negative_torque: 0.70
     yaw.friction_feedforward_torque_rate: 1.0
     yaw.gravity_feedforward_rear_torque: 0.0
     yaw.gravity_feedforward_torque_rate: 1.0
@@ -127,8 +131,12 @@ body_control_node:
     pitch.startup_alignment_position_tolerance_rad: 0.05
     pitch.friction_feedforward_torque: 0.0
     pitch.friction_feedforward_torque_rate: 1.0
-    # Apply a constant positive gravity-compensation torque throughout the Pitch range.
-    pitch.gravity_feedforward_constant_torque: 0.7
+    # Apply +0.3 N*m at the rear mechanical limit
+    # (neutral + mit_position_min = -1.5188 rad), then reduce linearly to
+    # zero at neutral. Neutral and forward positions receive no compensation.
+    pitch.gravity_feedforward_constant_torque: 0.0
+    pitch.gravity_feedforward_rear_torque: 0.3
+    pitch.gravity_feedforward_zero_position: -1.1188
     pitch.gravity_feedforward_torque_rate: 1.0
     # Set to -1.0 if the physical pitch motor direction is reversed.
     pitch.position_sign: 1.0

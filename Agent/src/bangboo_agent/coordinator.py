@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 
+from .adapters.remote_vision import RemoteVisionInput
 from .ipc import drain_latest, put_latest
 from .state_io import ChangeAwareWriter
 
@@ -9,10 +10,15 @@ from .state_io import ChangeAwareWriter
 def _line_view(value: dict | None, ttl: float, now: float) -> dict:
     if not value:
         return {"available": False, "stale": True, "age_seconds": None, "data": None}
-    captured = value.get("meta", {}).get("monotonic_at")
+    meta = value.get("meta", {})
+    captured = meta.get("monotonic_at")
     age = max(0.0, now - float(captured)) if captured is not None else float("inf")
-    return {"available": value.get("meta", {}).get("status") == "ok",
-            "stale": age > ttl, "age_seconds": round(age, 3), "data": value}
+    status = meta.get("status")
+    stale = age > ttl or status in {
+        "remote_unavailable", "remote_invalid", "remote_stale",
+    }
+    return {"available": status == "ok" and not stale,
+            "stale": stale, "age_seconds": round(age, 3), "data": value}
 
 
 def coordinator_worker(config: dict, camera_queue, audio_queue, physical_queue,
@@ -21,13 +27,22 @@ def coordinator_worker(config: dict, camera_queue, audio_queue, physical_queue,
     runtime = config["paths"]["runtime"]
     writer = ChangeAwareWriter(f"{runtime}/perception_snapshot.json",
                                config["coordinator"]["snapshot_heartbeat_seconds"])
+    remote_input = (
+        RemoteVisionInput(config["remote_vision_input"])
+        if config.get("remote_vision_input", {}).get("enabled", False)
+        else None
+    )
     latest = {"camera": None, "audio": None, "physical": None}
     period = 1.0 / float(config["coordinator"]["publish_fps"])
     sequence = 0
     next_file_write = 0.0
     while not stop_event.is_set():
         started = time.monotonic()
-        latest["camera"] = drain_latest(camera_queue, latest["camera"])
+        latest["camera"] = (
+            remote_input.read(started)
+            if remote_input is not None
+            else drain_latest(camera_queue, latest["camera"])
+        )
         latest["audio"] = drain_latest(audio_queue, latest["audio"])
         latest["physical"] = drain_latest(physical_queue, latest["physical"])
         lines = {

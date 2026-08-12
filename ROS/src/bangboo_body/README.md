@@ -78,8 +78,10 @@ ros2 launch bangboo_body motor_manual.launch.py
 `body_control_node` 在开始中立位过渡时发送同持续时间的 `startup_home`，
 使身体和耳朵同步回中。耳朵使用固定起终点的 minimum-jerk 轨迹，3 秒后
 继续保持中位，只有四轴位置与速度都进入配置容差才开放 Agent；第一条
-Agent 目标不会缩短尚未完成的启动轨迹。同步完成前会忽略 Agent 耳朵目标。任一舵机通信或
-状态错误会锁存 `ERROR` 并关闭全部耳朵力矩；检查硬件后必须显式发送
+Agent 目标不会缩短尚未完成的启动轨迹。同步完成前会忽略 Agent 耳朵目标。短暂串口通信
+丢失时，控制器冻结在最后一次完整反馈的位置，暂停接收新动作并持续重试；通信恢复后先保持
+该位置，再由新的 Agent 目标平滑接管。只有连续通信丢失达到配置的 5 秒才锁存 `ERROR` 并
+尝试关闭全部耳朵力矩。其他舵机状态或安全保护错误仍立即锁存；检查硬件后必须显式发送
 `reset`，再由 `startup_home` 重新进入控制，流式 Agent 目标不会自动复位故障。
 
 Agent流式协议为 `stream sequence steady_timestamp_ns action phase frame q[4] v[4] a[4] raw_q[4]`；

@@ -46,8 +46,18 @@ openblas_threads = 1
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
 
-[audio_input]
+[remote_vision_input]
 enabled = true
+token_env = "BANGBOO_VISION_TOKEN"
+allowed_source = "orin"
+snapshot = "runtime/remote_vision_snapshot.json"
+vision_ttl_seconds = 0.5
+max_body_bytes = 262144
+retired_session_cache = 8
+wall_clock_synchronized = false
+
+[audio_input]
+enabled = false
 backend = "remote_http"
 device = "default"
 sample_rate = 16000
@@ -68,6 +78,19 @@ asr_pre_roll_ms = 200
 asr_result_ttl_seconds = 5.0
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
+
+[remote_audio_output]
+enabled = false
+
+[remote_audio_input]
+enabled = true
+host = "192.168.50.2"
+port = 8879
+token_env = "BANGBOO_AUDIO_TOKEN"
+allowed_source = "orin"
+max_body_bytes = 65536
+snapshot = "runtime/remote_audio_snapshot.json"
+retired_session_cache = 8
 
 [user_library]
 enabled = true
@@ -140,7 +163,11 @@ max_pitch_speed_degrees_per_second = 30.0
 perception_ttl_seconds = 0.75
 perception_poll_seconds = 0.05
 max_pitch_degrees = 22.0
-max_yaw_degrees = 25.0
+max_yaw_degrees = 20.0
+# The 20-degree anchor yields 15 degrees through the sustained 0.75 tracking
+# window. Clamp stronger blends to the same final Agent command range; the ROS
+# motor safety limits remain independent and unchanged.
+max_blended_yaw_degrees = 15.0
 # Pupil offsets use the 640x262 face-canvas coordinate system. X is positive
 # right and Y is positive down; both eyes currently move together.
 gaze_enabled = true
@@ -169,7 +196,7 @@ update_fps = 100.0
 # The hardware ear loop is 50 Hz. Publish one state-continuous target per
 # control tick instead of making the controller re-plan twice per tick.
 ear_publish_fps = 50.0
-# Lottie is BVH-frame locked (about 24 FPS); 30 Hz avoids dropping integer frames.
+# Lottie advances on its native 25 FPS phase clock; 30 Hz avoids dropping source frames.
 display_publish_fps = 30.0
 gaze_publish_fps = 30.0
 # Keep a short first-order guard after the continuous trajectory layer. It is
@@ -237,12 +264,9 @@ right_pitch_positive = 1.40
 
 [api]
 enabled = true
-host = "0.0.0.0"
+host = "127.0.0.1"
 port = 8878
 video_stale_seconds = 2.0
-remote_audio_enabled = true
-remote_audio_token_env = "BANGBOO_AUDIO_TOKEN"
-remote_audio_max_body_bytes = 65536
 
 [supervisor]
 restart_min_seconds = 0.5

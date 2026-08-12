@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import ipaddress
+import math
 from pathlib import Path
 import tomllib
 
@@ -16,6 +18,18 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
     for name in ("action_library", "runtime", "user_library"):
         value = Path(config["paths"][name]).expanduser()
         config["paths"][name] = str((root / value).resolve() if not value.is_absolute() else value.resolve())
+    remote = config.get("remote_vision_input")
+    if remote is not None:
+        snapshot = Path(remote["snapshot"]).expanduser()
+        remote["snapshot"] = str(
+            (root / snapshot).resolve() if not snapshot.is_absolute() else snapshot.resolve()
+        )
+    remote_audio = config.get("remote_audio_input")
+    if remote_audio is not None:
+        snapshot = Path(remote_audio["snapshot"]).expanduser()
+        remote_audio["snapshot"] = str(
+            (root / snapshot).resolve() if not snapshot.is_absolute() else snapshot.resolve()
+        )
     model_fields = {
         "camera": (
             "yolo_model",
@@ -36,6 +50,57 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
     return config
 
 
+def validate_runtime_config(config: dict) -> None:
+    remote = config.get("remote_vision_input", {})
+    remote_enabled = bool(remote.get("enabled", False))
+    if remote_enabled and bool(config["camera"].get("enabled", False)):
+        raise ValueError(
+            "remote_vision_input and camera cannot both be enabled as B-line authorities"
+        )
+    if remote_enabled and not bool(config["api"].get("enabled", False)):
+        raise ValueError("remote_vision_input requires the Agent API to be enabled")
+    if remote_enabled:
+        ttl = float(remote.get("vision_ttl_seconds", 0.5))
+        maximum = int(remote.get("max_body_bytes", 262144))
+        retired = int(remote.get("retired_session_cache", 8))
+        if not math.isfinite(ttl) or ttl <= 0.0:
+            raise ValueError("remote_vision_input.vision_ttl_seconds must be positive")
+        if maximum < 1 or maximum > 16 * 1024 * 1024:
+            raise ValueError(
+                "remote_vision_input.max_body_bytes must be between 1 and 16777216"
+            )
+        if retired < 1 or retired > 1024:
+            raise ValueError(
+                "remote_vision_input.retired_session_cache must be between 1 and 1024"
+            )
+    remote_audio = config.get("remote_audio_input", {})
+    remote_audio_enabled = bool(remote_audio.get("enabled", False))
+    if remote_audio_enabled and bool(config["audio_input"].get("enabled", False)):
+        raise ValueError(
+            "remote_audio_input and audio_input cannot both be enabled as C-line authorities"
+        )
+    if remote_audio_enabled:
+        host = str(remote_audio.get("host", ""))
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError as error:
+            raise ValueError("remote_audio_input.host must be a literal IP address") from error
+        if address.is_unspecified:
+            raise ValueError("remote_audio_input.host must not be a wildcard address")
+        if int(remote_audio.get("port", 0)) != 8879:
+            raise ValueError("remote_audio_input.port must be 8879")
+        maximum = int(remote_audio.get("max_body_bytes", 65536))
+        retired = int(remote_audio.get("retired_session_cache", 8))
+        if maximum < 1024 or maximum > 16 * 1024 * 1024:
+            raise ValueError(
+                "remote_audio_input.max_body_bytes must be between 1024 and 16777216"
+            )
+        if retired < 1 or retired > 1024:
+            raise ValueError(
+                "remote_audio_input.retired_session_cache must be between 1 and 1024"
+            )
+
+
 def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
                            no_camera: bool = False, no_audio: bool = False,
                            no_api: bool = False, physical_simulation: bool = False,
@@ -47,6 +112,8 @@ def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
         result["camera"]["enabled"] = False
     if no_audio:
         result["audio_input"]["enabled"] = False
+        if "remote_audio_input" in result:
+            result["remote_audio_input"]["enabled"] = False
     if no_api:
         result["api"]["enabled"] = False
     if physical_simulation:
@@ -61,4 +128,5 @@ def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
             "backend": "raspberry_pi_gpio",
             "publish_fps": 50.0,
         })
+    validate_runtime_config(result)
     return result

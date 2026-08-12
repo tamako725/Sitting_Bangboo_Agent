@@ -761,6 +761,9 @@ class FaceAttentionController:
         self.max_yaw = math.radians(
             max(0.0, float(values.get("max_yaw_degrees", 25.0)))
         )
+        self.max_blended_yaw = math.radians(
+            max(0.0, float(values.get("max_blended_yaw_degrees", 0.0)))
+        )
         self._rng = np.random.default_rng(random_seed)
         self._last_sequence: int | None = None
         self._track_id: str | None = None
@@ -1304,6 +1307,20 @@ class FaceAttentionController:
                     desired_yaw - authored_yaw
                 )
 
+        blended_yaw_before_limit = float(result[YAW_INDEX])
+        blended_yaw_limited = False
+        if effective_weight > 1e-4 and self.max_blended_yaw > 0.0:
+            result[YAW_INDEX] = float(
+                np.clip(
+                    result[YAW_INDEX],
+                    -self.max_blended_yaw,
+                    self.max_blended_yaw,
+                )
+            )
+            blended_yaw_limited = not math.isclose(
+                result[YAW_INDEX], blended_yaw_before_limit, abs_tol=1e-12
+            )
+
         result[PITCH_INDEX] = float(
             np.clip(
                 result[PITCH_INDEX],
@@ -1347,6 +1364,8 @@ class FaceAttentionController:
             touch_allowed=touch_allowed,
             gaze_active=gaze_active,
             gaze_weight=gaze_weight,
+            blended_yaw_limited=blended_yaw_limited,
+            blended_yaw_before_limit=blended_yaw_before_limit,
         )
 
     def _state(
@@ -1362,6 +1381,8 @@ class FaceAttentionController:
         touch_allowed: bool,
         gaze_active: bool | None = None,
         gaze_weight: float | None = None,
+        blended_yaw_limited: bool = False,
+        blended_yaw_before_limit: float = 0.0,
     ) -> dict:
         resolved_gaze_active = active if gaze_active is None else gaze_active
         resolved_gaze_weight = weight if gaze_weight is None else gaze_weight
@@ -1386,6 +1407,13 @@ class FaceAttentionController:
             "gaze_weight": round(float(resolved_gaze_weight), 6),
             "target_gain": round(float(target_gain), 6),
             "target_status": target_status,
+            "max_blended_yaw_degrees": round(
+                math.degrees(self.max_blended_yaw), 4
+            ),
+            "blended_yaw_limited": bool(blended_yaw_limited),
+            "blended_yaw_before_limit_degrees": round(
+                math.degrees(blended_yaw_before_limit), 4
+            ),
             "target_track_id": self._track_id,
             "anchor_coordinate_frame": "robot_base_commanded_angles",
             "spatial_anchor_valid": self._spatial_anchor_valid,

@@ -83,7 +83,7 @@ class LatestSender:
                 response.raise_for_status()
                 self.last_error = None
                 current = None
-            except Exception as error:  # The audio loop must survive SSH reconnects.
+            except Exception as error:  # The audio loop must survive Ethernet reconnects.
                 message = f"{type(error).__name__}: {error}"
                 if message != self.last_error:
                     print(f"[remote-audio] send failed: {message}", file=sys.stderr, flush=True)
@@ -102,11 +102,13 @@ def parse_device(value: str):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=os.environ.get(
-        "BANGBOO_AUDIO_ENDPOINT", "http://127.0.0.1:18765/api/v1/perception/audio"))
+        "BANGBOO_AUDIO_ENDPOINT",
+        "http://192.168.50.2:8879/api/v1/perception/audio",
+    ))
     parser.add_argument("--token", default=os.environ.get("BANGBOO_AUDIO_TOKEN"))
     parser.add_argument("--device", default=os.environ.get("BANGBOO_MIC_DEVICE"))
     parser.add_argument("--list-devices", action="store_true")
-    parser.add_argument("--source", default="laptop")
+    parser.add_argument("--source", default="orin")
     parser.add_argument("--session-id", default=uuid.uuid4().hex)
     parser.add_argument("--publish-fps", type=float, default=10.0)
     parser.add_argument("--http-timeout", type=float, default=2.0)
@@ -270,6 +272,7 @@ def main() -> int:
                     sender.submit({
                         "source": args.source, "session_id": args.session_id,
                         "sequence": sequence, "captured_at": time.time(),
+                        "monotonic_at": now,
                         "state": dict(state), "event_counters": dict(counters),
                     })
                     next_publish = now + 1.0 / args.publish_fps

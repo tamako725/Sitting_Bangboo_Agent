@@ -10,6 +10,7 @@
   <body>
     <main class="expression-viewport" aria-label="Bangboo 实时表情">
       <div class="expression-surface">
+        <canvas id="expression-front-buffer" width="640" height="262" aria-hidden="true"></canvas>
         <img id="expression-image" alt="" aria-hidden="true" />
         <div id="expression-lottie" aria-hidden="true"></div>
       </div>

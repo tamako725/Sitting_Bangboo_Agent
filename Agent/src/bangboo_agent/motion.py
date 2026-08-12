@@ -23,6 +23,37 @@ IDLE_MOTION_CODE = "M4U0I0E1"
 DIRECT_LOTTIE_PHASE_END_FRAMES = {
     (SLEEP_MOTION_CODE, "loop"): 206,
 }
+# Full-canvas pixel audits found these authored frames to be pure black (or so
+# close to black that they are indistinguishable on the face display). Replace
+# each one with the nearest intact expression frame at the shared output layer,
+# so catalog expressions and action-local expressions behave identically on the
+# simulator and physical display.
+LOTTIE_FRAME_REPLACEMENTS = {
+    "认真表情过渡动画4秒.json": {24: 23, 66: 65},
+    "犯困睡觉.json": {77: 76, 183: 182},
+    "开心过渡动画.json": {22: 21, 94: 93, 114: 113},
+    "激动过渡动画.json": {22: 21, 93: 92},
+    "晕过渡动画.json": {24: 23, 65: 64},
+    "M1-U0-I1-E0（温和找人）表情动画.json": {
+        4: 3, 6: 5, 41: 40, 43: 42, 76: 75,
+        110: 109, 111: 109, 124: 123, 126: 125,
+    },
+    "M1-U0-I1-E1(主动邀请关注)表情动画.json": {
+        11: 10, 13: 12, 49: 48, 51: 50,
+        80: 79, 82: 81, 113: 112, 115: 114,
+    },
+    "M2-U0-I1-E0（温柔回应）.json": {
+        39: 38, 41: 40, 64: 63, 146: 145,
+    },
+    "M2-U1-I1-E0 (戒备偷看) .json": {17: 16, 31: 30, 81: 80},
+    "M2-U1-I1-E1（慌张害羞）.json": {
+        49: 48, 51: 50, 93: 92, 102: 101, 115: 114,
+    },
+    "M3-U1-I1-E0 （害羞接受）.json": {17: 16, 38: 37, 87: 86},
+    "M3-U1-I1-E1 （慌张被摸）.json": {69: 68, 187: 186, 235: 234},
+    "M4-U0-I0-E0（睡觉）.json": {21: 20, 207: 206},
+    "M4-U0-I1-E0（半梦半醒）.json": {107: 106, 298: 297},
+}
 JOINT_NAMES = (
     "pitch_link", "roll_link", "yaw_link", "leftear_pitch_link",
     "leftear_roll_link", "rightear_pitch_link", "rightear_roll_link",
@@ -60,6 +91,12 @@ ENVIRONMENT_MOTION_VARIATION_CODES = frozenset(
         "M2U1I0E1",
     }
 )
+
+
+def _safe_lottie_frame(path: str | Path, frame: int) -> int:
+    """Return a nearby intact frame for every audited blank Lottie frame."""
+    replacements = LOTTIE_FRAME_REPLACEMENTS.get(Path(path).name)
+    return replacements.get(frame, frame) if replacements else frame
 
 
 def _range_start(path: Path) -> int:
@@ -1312,6 +1349,11 @@ class MotionPlayer:
         self.exit_bridge_due_at: float | None = None
         self._last_commit_at: float | None = None
         self._last_committed_pose: np.ndarray | None = None
+        # Keep the derivative history of the final pose sent to the outputs
+        # separate from the analytic BVH state. ``sample()`` refreshes
+        # ``last_velocity`` with the current curve velocity before overlays are
+        # committed, so it cannot serve as the previous output velocity.
+        self._last_committed_velocity: np.ndarray | None = None
 
     def _begin_motion_instance(self, code: str) -> None:
         self._environment_instance_id += 1
@@ -1558,6 +1600,7 @@ class MotionPlayer:
         bridge_duration = 0.0
         bridge_progress = 1.0
         phase_frame = 0
+        phase_elapsed_seconds = 0.0
         velocity = np.zeros(7, dtype=np.float64)
         acceleration = np.zeros(7, dtype=np.float64)
         jerk = np.zeros(7, dtype=np.float64)
@@ -1595,6 +1638,7 @@ class MotionPlayer:
                     motion = self.library.motion(path)
                     frame_count = len(motion["targets"])
                     elapsed = max(0.0, now - self.started_at)
+                    phase_elapsed_seconds = elapsed
                     raw_position = _snap_frame_position(elapsed * motion["fps"])
                     frame_position = min(raw_position, len(motion["targets"]) - 1)
                     terminal_hold_seconds = max(
@@ -1610,6 +1654,7 @@ class MotionPlayer:
                         motion = self.library.motion(path)
                         frame_count = len(motion["targets"])
                         elapsed = max(0.0, now - self.started_at)
+                        phase_elapsed_seconds = elapsed
                         frame_position = _snap_frame_position(elapsed * motion["fps"])
                         frame = int(frame_position)
                         phase_frame = frame
@@ -1680,6 +1725,7 @@ class MotionPlayer:
                 "audio_code": self.audio_override_code or self.code, "phase": phase,
                 "frame": int(frame), "frame_count": int(frame_count), "fps": float(fps),
                 "phase_frame": int(phase_frame),
+                "phase_elapsed_seconds": float(phase_elapsed_seconds),
                 "motion_path": str(path) if path else None, "joints": self.last_pose.copy(),
                 "joint_velocity": velocity.copy(),
                 "joint_acceleration": acceleration.copy(),
@@ -1734,8 +1780,22 @@ class MotionPlayer:
             dt = float(now) - self._last_commit_at
             if 1e-4 <= dt <= 0.1:
                 velocity = (clipped - self._last_committed_pose) / dt
-                self.last_acceleration = (velocity - self.last_velocity) / dt
+                if self._last_committed_velocity is None:
+                    # One position interval establishes the first output
+                    # velocity; two are required for an output acceleration.
+                    self.last_acceleration = np.zeros_like(velocity)
+                else:
+                    self.last_acceleration = (
+                        velocity - self._last_committed_velocity
+                    ) / dt
                 self.last_velocity = velocity
+                self._last_committed_velocity = velocity.copy()
+            else:
+                # Do not differentiate across a scheduler pause or stale
+                # output interval.
+                self._last_committed_velocity = None
+        else:
+            self._last_committed_velocity = None
         self.last_pose = clipped
         self._last_committed_pose = clipped.copy()
         self._last_commit_at = float(now) if now is not None else self._last_commit_at
@@ -1828,9 +1888,9 @@ def _catalog_lottie_frame(
     local_range: list,
     source_range: list,
     playback: str,
-    source_time_frame: int | None = None,
+    source_time_seconds: float | None = None,
 ) -> int:
-    """Map one local BVH frame to an absolute Lottie frame deterministically."""
+    """Map one action phase to a native-rate absolute Lottie frame."""
     local_start, local_end = int(local_range[0]), local_range[1]
     source_start, source_end = map(int, source_range)
     offset = max(0, motion_frame - local_start)
@@ -1839,32 +1899,24 @@ def _catalog_lottie_frame(
 
     if playback == "hold":
         source_offset = 0
-    elif playback == "source_time":
-        if motion_fps <= 0 or source_fps <= 0:
+    elif playback in {"source_time", "fit"}:
+        if source_fps <= 0:
             source_offset = 0
         else:
-            source_time_offset = max(
-                0,
-                int(source_time_frame) - local_start
-                if source_time_frame is not None else offset,
-            )
-            source_offset = math.floor(
-                source_time_offset * source_fps / motion_fps
-            ) % source_count
-    elif playback == "fit":
-        effective_end = (
-            motion_frame_count - 1 if local_end is None else int(local_end)
-        )
-        local_span = max(0, effective_end - local_start)
-        if local_span == 0 or source_span == 0:
-            source_offset = 0
-        else:
-            bounded = min(offset, local_span)
-            # Integer half-up rounding gives Python and JavaScript identical
-            # endpoint-preserving results without floating-point drift.
+            if source_time_seconds is None:
+                elapsed_seconds = offset / motion_fps if motion_fps > 0 else 0.0
+            else:
+                elapsed_seconds = max(
+                    0.0,
+                    float(source_time_seconds)
+                    - (local_start / motion_fps if motion_fps > 0 else 0.0),
+                )
+            native_offset = math.floor(elapsed_seconds * source_fps + 1e-9)
             source_offset = (
-                bounded * source_span + local_span // 2
-            ) // local_span
+                native_offset % source_count
+                if playback == "source_time"
+                else min(native_offset, source_span)
+            )
     else:
         raise ValueError(f"unsupported catalog playback: {playback!r}")
     return source_start + source_offset
@@ -1888,10 +1940,15 @@ def _catalog_display_frame(
     motion_fps = float(sample.get("fps", 0.0))
     playback = str(rule["playback"])
     phase_frame = max(0, int(sample.get("phase_frame", motion_frame)))
-    source_time_frame = (
-        phase_frame if str(sample.get("phase") or "") == "loop" else motion_frame
-    )
-    lottie_frame = _catalog_lottie_frame(
+    phase_elapsed_seconds = sample.get("phase_elapsed_seconds")
+    if phase_elapsed_seconds is None:
+        source_time_frame = (
+            phase_frame if str(sample.get("phase") or "") == "loop" else motion_frame
+        )
+        phase_elapsed_seconds = (
+            source_time_frame / motion_fps if motion_fps > 0 else 0.0
+        )
+    requested_lottie_frame = _catalog_lottie_frame(
         motion_frame=motion_frame,
         motion_frame_count=motion_frame_count,
         motion_fps=motion_fps,
@@ -1899,9 +1956,10 @@ def _catalog_display_frame(
         local_range=rule["local_bvh_frames"],
         source_range=source_range,
         playback=playback,
-        source_time_frame=source_time_frame,
+        source_time_seconds=float(phase_elapsed_seconds),
     )
-    return {
+    lottie_frame = _safe_lottie_frame(source["path"], requested_lottie_frame)
+    result = {
         "type": "lottie",
         "path": source["path"],
         "name": source["name"],
@@ -1915,10 +1973,11 @@ def _catalog_display_frame(
         "in_frame": source["in_frame"],
         "out_frame": source["out_frame"],
         "source_fps": source["source_fps"],
-        "effective_fps": motion_fps,
+        "effective_fps": source["source_fps"],
+        "motion_fps": motion_fps,
         "fps_matched": math.isclose(
             source["source_fps"], motion_fps, rel_tol=0.0, abs_tol=1e-3),
-        "sync_mode": "bvh_frame",
+        "sync_mode": "phase_source_time",
         "end_behavior": playback,
         "motion_frame": motion_frame,
         "phase_frame": phase_frame,
@@ -1926,6 +1985,9 @@ def _catalog_display_frame(
         "width": source["width"],
         "height": source["height"],
     }
+    if lottie_frame != requested_lottie_frame:
+        result["replaced_blank_frame"] = requested_lottie_frame
+    return result
 
 
 def _direct_lottie_display_frame(
@@ -1937,7 +1999,10 @@ def _direct_lottie_display_frame(
     if animation is None:
         return None
     motion_frame = max(0, int(sample.get("frame", 0)))
+    motion_fps = float(sample.get("fps", 0.0))
+    source_fps = float(animation["source_fps"])
     motion_start_frame = 0
+    motion_index = None
     motion_path = sample.get("motion_path")
     if motion_path:
         motion_name = Path(str(motion_path)).name
@@ -1947,18 +2012,33 @@ def _direct_lottie_display_frame(
         )
         if known_path is not None:
             motion_start_frame = _range_start(known_path)
+            motion_index = assets.motions.index(known_path)
     action_frame = motion_start_frame + motion_frame
-    phase_end_frame = DIRECT_LOTTIE_PHASE_END_FRAMES.get(
-        (assets.code, str(sample.get("phase") or ""))
-    )
+    phase = str(sample.get("phase") or (
+        assets.phases[motion_index] if motion_index is not None else "once"
+    ))
+    phase_end_frame = DIRECT_LOTTIE_PHASE_END_FRAMES.get((assets.code, phase))
+    if phase_end_frame is None and motion_index is not None \
+            and motion_index + 1 < len(assets.motions):
+        phase_end_frame = _range_start(assets.motions[motion_index + 1])
+    if phase_end_frame is None:
+        phase_end_frame = animation["out_frame"] - 1
+    phase_end_frame = min(phase_end_frame, animation["out_frame"] - 1)
+    elapsed_seconds = sample.get("phase_elapsed_seconds")
+    if elapsed_seconds is None:
+        elapsed_seconds = motion_frame / motion_fps if motion_fps > 0 else 0.0
+    native_offset = math.floor(max(0.0, float(elapsed_seconds)) * source_fps + 1e-9)
+    phase_frame_count = max(1, phase_end_frame - motion_start_frame + 1)
     display_action_frame = (
-        min(action_frame, phase_end_frame)
-        if phase_end_frame is not None else action_frame
+        motion_start_frame + native_offset % phase_frame_count
+        if phase == "loop"
+        else min(motion_start_frame + native_offset, phase_end_frame)
     )
     local_frame = min(display_action_frame, animation["frame_count"] - 1)
-    lottie_frame = animation["in_frame"] + local_frame
-    motion_fps = float(sample.get("fps", 0.0))
-    return {
+    requested_lottie_frame = animation["in_frame"] + local_frame
+    lottie_frame = _safe_lottie_frame(animation["path"], requested_lottie_frame)
+    local_frame = lottie_frame - animation["in_frame"]
+    result = {
         "type": "lottie",
         "path": animation["path"],
         "name": animation["name"],
@@ -1968,22 +2048,26 @@ def _direct_lottie_display_frame(
         "in_frame": animation["in_frame"],
         "out_frame": animation["out_frame"],
         "source_fps": animation["source_fps"],
-        "effective_fps": motion_fps,
+        "effective_fps": source_fps,
+        "motion_fps": motion_fps,
         "fps_matched": math.isclose(
             animation["source_fps"], motion_fps, rel_tol=0.0, abs_tol=1e-3),
-        "sync_mode": "bvh_frame",
-        "end_behavior": "hold_last",
+        "sync_mode": "phase_source_time",
+        "end_behavior": "loop" if phase == "loop" else "hold_last",
         "motion_frame": motion_frame,
         "motion_start_frame": motion_start_frame,
         "action_frame": action_frame,
-        "loop_boundary_hold": display_action_frame != action_frame,
+        "loop_boundary_hold": phase == "loop" and display_action_frame == phase_end_frame,
         "width": animation["width"],
         "height": animation["height"],
     }
+    if lottie_frame != requested_lottie_frame:
+        result["replaced_blank_frame"] = requested_lottie_frame
+    return result
 
 
 def display_frame(library: ActionLibrary, sample: dict) -> dict | None:
-    """Resolve the display asset for one BVH sample without free-running animation time."""
+    """Resolve the display asset from its native clock inside the active motion phase."""
     assets = library.actions.get(sample.get("code"))
     if not assets:
         return None

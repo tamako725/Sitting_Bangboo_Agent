@@ -73,6 +73,8 @@ struct AxisState
   double max_target_acceleration{1.0};
   double startup_alignment_position_tolerance_rad{0.05};
   double friction_feedforward_torque{0.0};
+  double friction_feedforward_positive_torque{0.0};
+  double friction_feedforward_negative_torque{0.0};
   double friction_feedforward_torque_rate{1.0};
   double gravity_feedforward_constant_torque{0.0};
   double gravity_feedforward_rear_torque{0.0};
@@ -309,6 +311,12 @@ private:
       axis.friction_feedforward_torque = std::clamp(std::abs(declare_parameter<double>(
         axis.name + ".friction_feedforward_torque", 0.0)), 0.0,
         friction_feedforward_max_torque_);
+      axis.friction_feedforward_positive_torque = std::clamp(std::abs(declare_parameter<double>(
+        axis.name + ".friction_feedforward_positive_torque",
+        axis.friction_feedforward_torque)), 0.0, friction_feedforward_max_torque_);
+      axis.friction_feedforward_negative_torque = std::clamp(std::abs(declare_parameter<double>(
+        axis.name + ".friction_feedforward_negative_torque",
+        axis.friction_feedforward_torque)), 0.0, friction_feedforward_max_torque_);
       axis.friction_feedforward_torque_rate = std::max(0.01, declare_parameter<double>(
         axis.name + ".friction_feedforward_torque_rate", 1.0));
       axis.gravity_feedforward_constant_torque = std::clamp(declare_parameter<double>(
@@ -575,11 +583,12 @@ private:
       return 0.0;
     }
     const auto & axis = axes_[index];
-    const double magnitude = axis.friction_feedforward_torque;
+    const double error = limited_mit_position(axis) - axis.position;
+    const double magnitude = error >= 0.0 ? axis.friction_feedforward_positive_torque :
+      axis.friction_feedforward_negative_torque;
     if (!axis.active || magnitude <= 0.0 || !axis.has_feedback || !axis.online) {
       return 0.0;
     }
-    const double error = limited_mit_position(axis) - axis.position;
     const double absolute_error = std::abs(error);
     if (!std::isfinite(error) || absolute_error <= friction_feedforward_deadband_) {
       return 0.0;

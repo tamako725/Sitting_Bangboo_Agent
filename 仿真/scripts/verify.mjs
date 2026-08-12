@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { relativeLottieFrame } from '../src/expression-display.js';
+import { hasVisibleExpressionPixels } from '../src/persistent-expression-surface.js';
 import {
   FACE_TARGET_DISTANCE_METERS,
   FACE_TARGET_LOST_TTL_MS,
@@ -31,10 +32,17 @@ const requiredIds = [
   "decision-i-ambient", "decision-i-impulse", "decision-stimuli",
 ];
 const html = await readFile(resolve(root, 'index.html'), 'utf8');
+const expressionHtml = await readFile(resolve(root, 'expression.html'), 'utf8');
 for (const id of requiredIds) {
   if (!html.includes(`id="${id}"`)) throw new Error(`页面缺少 #${id}`);
 }
 if ((html.match(/class="panel-toggle"/g) ?? []).length !== 5) throw new Error('五个监控窗均须提供缩小按钮');
+if (!expressionHtml.includes('id="expression-front-buffer"')) {
+  throw new Error('实机全屏页缺少持久表情前台Canvas');
+}
+if (!expressionHtml.includes('id="expression-front-buffer" width="640" height="262"')) {
+  throw new Error('实机表情缓冲必须与640x262的面部合成分辨率一致');
+}
 const source = await readFile(resolve(root, 'src/main.js'), 'utf8');
 if (!source.includes("localStorage.setItem(panelStateKey") || !source.includes("/api/vision-stream")) {
   throw new Error('缩小状态或持久视频流逻辑缺失');
@@ -113,13 +121,36 @@ if (!serverSource.includes("argument.rpartition(\" \")")
 const expressionSource = await readFile(resolve(root, 'src/expression-display.js'), 'utf8');
 if (!expressionSource.includes("renderer: 'canvas'")
     || !expressionSource.includes('autoplay: false')
-    || !expressionSource.includes('relativeLottieFrame(absoluteFrame, this.inPoint)')
-    || !expressionSource.includes('goToAndStop(relativeFrame, true)')) {
-  throw new Error('Lottie Canvas逐帧锁定渲染逻辑缺失');
+    || !expressionSource.includes('relativeLottieFrame(record.desiredFrame, record.inPoint)')
+    || !expressionSource.includes('record.animation.goToAndStop(relativeFrame, true)')
+    || !expressionSource.includes('transition:closed-eyes')
+    || !expressionSource.includes('this.current')
+    || !expressionSource.includes('this.pending')) {
+  throw new Error('Lottie Canvas逐帧锁定、闭眼过渡或双缓冲逻辑缺失');
+}
+const persistentSurfaceSource = await readFile(
+  resolve(root, 'src/persistent-expression-surface.js'),
+  'utf8',
+);
+if (!persistentSurfaceSource.includes("globalCompositeOperation = 'copy'")
+    || !persistentSurfaceSource.includes('this.stagingCanvas')
+    || !persistentSurfaceSource.includes('this.retainedCanvas')
+    || !persistentSurfaceSource.includes("addEventListener('contextrestored'")) {
+  throw new Error('实机前台Canvas缺少离屏校验、单次覆盖或上下文恢复逻辑');
 }
 assert.equal(relativeLottieFrame(0, 0), 0, 'M1 ip=0 的帧号必须保持不变');
 assert.equal(relativeLottieFrame(10, 10), 0, '非零 ip 的起始绝对帧必须 seek 到相对帧0');
 assert.equal(relativeLottieFrame(12, 10), 2, '非零 ip 的绝对帧必须正确转换');
+const blackPixels = { data: new Uint8ClampedArray(12 * 4) };
+assert.equal(hasVisibleExpressionPixels(blackPixels), false, '纯黑候选帧必须拒绝');
+const sparsePixels = { data: new Uint8ClampedArray(12 * 4) };
+for (let index = 0; index < 7; index += 1) {
+  sparsePixels.data.set([0, 255, 0, 255], index * 4);
+}
+assert.equal(hasVisibleExpressionPixels(sparsePixels), false, '零星噪点不能覆盖有效表情');
+const visiblePixels = { data: new Uint8ClampedArray(sparsePixels.data) };
+visiblePixels.data.set([0, 255, 0, 255], 7 * 4);
+assert.equal(hasVisibleExpressionPixels(visiblePixels), true, '完整候选表情必须允许提交');
 assert.equal(FACE_TARGET_DISTANCE_METERS, 0.65, '人脸方向参考距离必须为0.65米');
 assert.equal(FACE_TARGET_LOST_TTL_MS, 500, '丢失人脸0.5秒后必须隐藏参考球');
 assert.equal(FACE_TARGET_SMOOTH_SECONDS, 0.15, '参考球平滑时间必须为0.15秒');

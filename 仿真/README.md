@@ -106,7 +106,7 @@ lottie <Lottie JSON绝对路径> <整数帧号>
 clear
 ```
 
-Lottie 路径允许包含空格，接收端始终从命令末尾解析帧号。协议帧号使用 Lottie 源码的绝对帧，必须位于 `[ip, op)`；JSON 只在资源路径改变时加载一次，同一资源的后续命令只更新帧号。网页播放器禁用 Lottie 的 autoplay。由于 lottie-web 的 seek 参数相对 `ip`，前端执行 `goToAndStop(frame - ip, true)`，最终渲染的仍是协议指定的绝对帧。Agent/BVH 当前帧是唯一时间权威，JSON 自带帧率不会使表情自行跑离动作。
+Lottie 路径允许包含空格，接收端始终从命令末尾解析帧号。协议帧号使用 Lottie 源码的绝对帧，必须位于 `[ip, op)`；JSON 只在资源路径改变时加载一次，同一资源的后续命令只更新帧号。网页播放器禁用 Lottie 的 autoplay。由于 lottie-web 的 seek 参数相对 `ip`，前端执行 `goToAndStop(frame - ip, true)`，最终渲染的仍是协议指定的绝对帧。Agent使用BVH phase选择表情片段，但片段内帧号按Lottie原生帧率推进，不跟随耳朵轨迹降速。
 
 切换到另一个 Lottie JSON 时，后端递增 `expression.asset_version`，前端销毁旧实例并加载新源码；同一路径逐帧更新只递增 `frame_sequence`，不会重复下载 JSON。`M1U0I1E0` 的 `ip=0`，原有 0–140 同号锁定及第 140 帧保持行为不受绝对帧修正影响。
 
