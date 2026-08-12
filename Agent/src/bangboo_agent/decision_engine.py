@@ -162,8 +162,7 @@ STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES = {
     "keyword": 24.0,
     # 2026-07新增：intent:teasing/gesture:thumbs_down带来的U值上升，回落速度减慢到
     # 默认值的5倍(40.0*5=200.0)。注意这个半衰期是按刺激类型整体覆盖的，不区分E/U/I——
-    # intent:teasing的E本来就是0，不受影响；gesture:thumbs_down的E(-16)/I(-10)也会
-    # 跟着一起变慢，不是只有U单独变慢。
+    # 这两个刺激的强负向E/I也会跟着一起变慢，不是只有U单独变慢。
     "intent:teasing": 200.0,
     "gesture:thumbs_down": 200.0,
     # 2026-07新增：剧烈晃动(shaking_intense)停止后，大约1分钟回到基线附近——
@@ -183,6 +182,15 @@ CEILING_WEAK = 10.0
 POSITIVE_INTERACTION_E_CEILING = 66.0
 POSITIVE_INTERACTION_I_CEILING = 52.0
 
+# 明确负面互动需要把刚由一次正向互动激活的E/I同时压回迟滞下阈值。按最不利
+# 好感度5.0反推：正向刺激会放大到150%，负向刺激缩小到50%，且第一次只生效
+# ceiling的60%；因此E/I分别至少需要约-151.3/-139.3。略留余量，确保一次负面
+# 互动即可把E_bit/I_bit从1降为0。倒赞的U按最不利的“最高好感度、刚触发会降低U
+# 的亲昵互动”反推至少需要约109；取120确保同一决策帧越过U上阈值35。
+NEGATIVE_INTERACTION_E_CEILING = -160.0
+NEGATIVE_INTERACTION_U_CEILING = 120.0
+NEGATIVE_INTERACTION_I_CEILING = -145.0
+
 # 各刺激类型的ceiling表：(E, U, I)，均为占位版本，未实测校准。
 STIMULUS_CEILINGS = {
     # 事件型信号(events dict里"只在触发那一帧为True"的标志)
@@ -196,7 +204,11 @@ STIMULUS_CEILINGS = {
     "gesture:thumbs_up": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
     "gesture:victory": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
     "gesture:love_you": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
-    "gesture:thumbs_down": (-16.0, 40.0, -10.0),  # 倒竖大拇指：不友好
+    "gesture:thumbs_down": (
+        NEGATIVE_INTERACTION_E_CEILING,
+        NEGATIVE_INTERACTION_U_CEILING,
+        NEGATIVE_INTERACTION_I_CEILING,
+    ),  # 倒竖大拇指：一次激活高U，并一次关闭E/I激活
     "gesture:open_palm": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
 
     # 语义意图(线路C.5)"情绪修饰类"8个intent，语义变化(含从别的intent切回来)边沿触发一次。
@@ -208,10 +220,18 @@ STIMULUS_CEILINGS = {
     "intent:comfort_seeking": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
     "intent:emotional_disclosure": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
     "intent:touch_affection": (POSITIVE_INTERACTION_E_CEILING, -14.0, POSITIVE_INTERACTION_I_CEILING),
-    "intent:teasing": (0.0, 50.0, -30.0),  # 调侃/戏弄：U远超CEILING_STRONG档，I大幅降低
+    "intent:teasing": (
+        NEGATIVE_INTERACTION_E_CEILING,
+        50.0,
+        NEGATIVE_INTERACTION_I_CEILING,
+    ),  # 调侃/戏弄：保留U+50，并一次关闭E/I激活
                                              # (2026-07更新，先后从U+14/I+14 -> U+30/I-14
                                              # -> U+50/I-14 -> U+50/I-30)
-    "intent:goodbye": (0.0, 0.0, -20.0),  # 2026-07更新：E不再降低(原-8)，只降I
+    "intent:goodbye": (
+        NEGATIVE_INTERACTION_E_CEILING,
+        0.0,
+        NEGATIVE_INTERACTION_I_CEILING,
+    ),  # 告别：U不变，一次关闭E/I激活
 
     # 首次建立对视的一次性强激活；持续对视的弱加成位于氛围层。
     "eye_contact:established": (

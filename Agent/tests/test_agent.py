@@ -642,6 +642,129 @@ def test_other_direct_lottie_loops_have_no_blank_or_eye_family_seam():
             )
 
 
+def test_all_lottie_blinks_have_no_blank_frame_next_to_closed_eyes():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    lottie_paths = {
+        assets.emote_lottie.resolve()
+        for assets in library.actions.values()
+        if assets.emote_lottie is not None
+    }
+    lottie_paths.update(
+        library.catalog_source(source_id)["path"].resolve()
+        for source_id in library.catalog_source_ids()
+    )
+
+    failures = []
+    for path in sorted(lottie_paths):
+        animation = json.loads(path.read_text(encoding="utf-8"))
+        first = int(animation["ip"])
+        last = int(animation["op"]) - 1
+        for side in ("左眼", "右眼"):
+            eye_layers = [
+                layer for layer in animation["layers"]
+                if side in str(layer.get("nm", ""))
+            ]
+            bar_layers = [
+                layer for layer in eye_layers
+                if any(name in str(layer.get("nm", "")) for name in ("闭眼", "睡觉"))
+            ]
+            if not bar_layers:
+                continue
+
+            bar_visible = {
+                frame: any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in bar_layers
+                )
+                for frame in range(first, last + 1)
+            }
+            eye_visible = {
+                frame: any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in eye_layers
+                )
+                for frame in range(first, last + 1)
+            }
+            for frame in range(first, last + 1):
+                if not bar_visible[frame]:
+                    continue
+                for neighbor in (frame - 1, frame + 1):
+                    if first <= neighbor <= last and not eye_visible[neighbor]:
+                        failures.append(f"{path.name}:{side}:frame={neighbor}")
+
+    assert failures == []
+
+
+def test_all_lottie_blink_bars_never_overlap_open_eye_layers():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    lottie_paths = {
+        assets.emote_lottie.resolve()
+        for assets in library.actions.values()
+        if assets.emote_lottie is not None
+    }
+    lottie_paths.update(
+        library.catalog_source(source_id)["path"].resolve()
+        for source_id in library.catalog_source_ids()
+    )
+
+    failures = []
+    for path in sorted(lottie_paths):
+        animation = json.loads(path.read_text(encoding="utf-8"))
+        for side in ("左眼", "右眼"):
+            eye_layers = [
+                layer for layer in animation["layers"]
+                if side in str(layer.get("nm", ""))
+            ]
+            bar_layers = [
+                layer for layer in eye_layers
+                if any(name in str(layer.get("nm", "")) for name in ("闭眼", "睡觉"))
+            ]
+            open_layers = [layer for layer in eye_layers if layer not in bar_layers]
+            for frame in range(int(animation["ip"]), int(animation["op"])):
+                bar_visible = any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in bar_layers
+                )
+                open_visible = any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in open_layers
+                )
+                if bar_visible and open_visible:
+                    failures.append(f"{path.name}:{side}:frame={frame}")
+
+    assert failures == []
+
+
+def test_all_lottie_frames_keep_an_eye_family_visible():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    lottie_paths = {
+        assets.emote_lottie.resolve()
+        for assets in library.actions.values()
+        if assets.emote_lottie is not None
+    }
+    lottie_paths.update(
+        library.catalog_source(source_id)["path"].resolve()
+        for source_id in library.catalog_source_ids()
+    )
+
+    failures = []
+    for path in sorted(lottie_paths):
+        animation = json.loads(path.read_text(encoding="utf-8"))
+        for side in ("左眼", "右眼"):
+            eye_layers = [
+                layer for layer in animation["layers"]
+                if side in str(layer.get("nm", ""))
+            ]
+            for frame in range(int(animation["ip"]), int(animation["op"])):
+                if not any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in eye_layers
+                ):
+                    failures.append(f"{path.name}:{side}:frame={frame}")
+
+    assert failures == []
+
+
 def _loop_wrap_samples(library: ActionLibrary, code: str):
     assets = library.actions[code]
     loop_index = assets.phases.index("loop")

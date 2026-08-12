@@ -189,6 +189,70 @@ def test_negative_interactions_keep_their_existing_negative_effect(
     assert result["I"] < I_BASELINE
 
 
+@pytest.mark.parametrize(
+    ("vision", "audio", "stimulus", "raises_u"),
+    [
+        ({}, {"semantic_intent": "teasing"}, "intent:teasing", True),
+        ({}, {"semantic_intent": "goodbye"}, "intent:goodbye", False),
+        ({"hand_gesture": "thumbs_down"}, {}, "gesture:thumbs_down", True),
+    ],
+)
+@pytest.mark.parametrize("friendliness_score", [None, 5.0])
+def test_one_negative_interaction_deactivates_newly_activated_e_and_i(
+    vision,
+    audio,
+    stimulus,
+    raises_u,
+    friendliness_score,
+):
+    engine = EUIEngine()
+    activated = engine.update(
+        {},
+        {"semantic_intent": "greeting"},
+        {},
+        now=0.0,
+        friendliness_score=friendliness_score,
+    )
+    deactivated = engine.update(
+        vision,
+        audio,
+        {},
+        now=0.1,
+        friendliness_score=friendliness_score,
+    )
+
+    assert activated["E_bit"] == activated["I_bit"] == 1
+    assert stimulus in deactivated["fired_stimuli"]
+    assert deactivated["E_bit"] == deactivated["I_bit"] == 0
+    if raises_u:
+        assert deactivated["U"] > activated["U"]
+    else:
+        assert deactivated["U"] == pytest.approx(activated["U"])
+
+
+def test_one_thumbs_down_immediately_activates_u_after_positive_interaction():
+    engine = EUIEngine()
+    activated = engine.update(
+        {},
+        {"semantic_intent": "touch_affection"},
+        {},
+        now=0.0,
+        friendliness_score=5.0,
+    )
+
+    rejected = engine.update(
+        {"hand_gesture": "thumbs_down"},
+        {},
+        {},
+        now=0.1,
+        friendliness_score=5.0,
+    )
+
+    assert activated["E_bit"] == activated["I_bit"] == 1
+    assert "gesture:thumbs_down" in rejected["fired_stimuli"]
+    assert rejected["U_bit"] == 1
+
+
 def test_eye_contact_strong_activation_rearms_only_after_forty_seconds_lost():
     engine = EUIEngine()
     looking = {"eye_contact": True}

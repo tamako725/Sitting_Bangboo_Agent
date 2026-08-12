@@ -12,20 +12,38 @@ export function relativeLottieFrame(absoluteFrame, inPoint) {
 }
 
 export class ExpressionDisplay {
-  constructor({ image, lottieContainer, faceProvider, onError, onReady }) {
+  constructor({
+    image,
+    lottieContainer,
+    faceProvider,
+    onError,
+    onReady,
+    lottiePlayer = lottie,
+    fetchImpl = (...args) => fetch(...args),
+    requestFrame = (callback) => requestAnimationFrame(callback),
+  }) {
     this.image = image;
     this.lottieContainer = lottieContainer;
     this.faceProvider = faceProvider;
     this.onError = onError;
     this.onReady = onReady;
+    this.lottiePlayer = lottiePlayer;
+    this.fetchImpl = fetchImpl;
+    this.requestFrame = requestFrame;
     this.assetKey = null;
     this.type = null;
     this.animation = null;
+    this.currentLayer = null;
     this.animationReady = false;
     this.desiredFrame = 0;
     this.inPoint = 0;
     this.appliedFrame = null;
     this.currentCanvas = null;
+    this.pendingAssetKey = null;
+    this.pendingAnimation = null;
+    this.pendingLayer = null;
+    this.pendingFrame = 0;
+    this.pendingInPoint = 0;
     this.token = 0;
   }
 
@@ -48,10 +66,12 @@ export class ExpressionDisplay {
     }
 
     this.desiredFrame = Number.isInteger(expression.frame) ? expression.frame : 0;
-    if (assetKey !== this.assetKey || this.type !== 'lottie') {
-      void this.loadLottie(expression, assetKey);
-    } else {
+    if (assetKey === this.assetKey && this.type === 'lottie') {
       this.applyLottieFrame();
+    } else if (assetKey === this.pendingAssetKey) {
+      this.pendingFrame = this.desiredFrame;
+    } else {
+      void this.loadLottie(expression, assetKey);
     }
   }
 
@@ -73,18 +93,21 @@ export class ExpressionDisplay {
   }
 
   async loadLottie(expression, assetKey) {
-    const token = this.beginAsset(assetKey, 'lottie');
-    this.inPoint = Number.isInteger(expression.in_point) ? expression.in_point : 0;
-    this.image.classList.remove('visible');
-    this.image.removeAttribute('src');
+    const token = this.beginPendingAsset(assetKey);
+    this.pendingInPoint = Number.isInteger(expression.in_point) ? expression.in_point : 0;
+    this.pendingFrame = this.desiredFrame;
     this.lottieContainer.classList.add('visible');
     try {
-      const response = await fetch(expression.url, { cache: 'no-store' });
+      const response = await this.fetchImpl(expression.url, { cache: 'no-store' });
       if (!response.ok) throw new Error(`Lottie JSON HTTP ${response.status}`);
       const animationData = await response.json();
       if (token !== this.token) return;
-      const animation = lottie.loadAnimation({
-        container: this.lottieContainer,
+      const layer = this.lottieContainer.ownerDocument.createElement('div');
+      layer.className = 'expression-lottie-layer';
+      layer.style.visibility = 'hidden';
+      this.lottieContainer.append(layer);
+      const animation = this.lottiePlayer.loadAnimation({
+        container: layer,
         renderer: 'canvas',
         loop: false,
         autoplay: false,
@@ -95,24 +118,71 @@ export class ExpressionDisplay {
         },
       });
       animation.setSubframe(false);
-      this.animation = animation;
+      this.pendingAnimation = animation;
+      this.pendingLayer = layer;
       animation.addEventListener('DOMLoaded', () => {
-        if (token !== this.token || animation !== this.animation) return;
-        this.animationReady = true;
-        this.currentCanvas = this.lottieContainer.querySelector('canvas');
-        this.applyLottieFrame(true);
-        this.onReady?.();
+        if (token !== this.token || animation !== this.pendingAnimation) return;
+        const canvas = layer.querySelector('canvas');
+        if (!canvas) {
+          this.failPending(token, new Error('Lottie 动画没有生成Canvas'));
+          return;
+        }
+        this.renderPendingFrame(token, animation, layer, canvas, assetKey);
       });
       const failed = () => {
-        if (token === this.token && animation === this.animation) {
-          this.fail(new Error('Lottie 动画解析失败'));
+        if (token === this.token && animation === this.pendingAnimation) {
+          this.failPending(token, new Error('Lottie 动画解析失败'));
         }
       };
       animation.addEventListener('data_failed', failed);
       animation.addEventListener('error', failed);
     } catch (error) {
-      if (token === this.token) this.fail(error);
+      if (token === this.token) this.failPending(token, error);
     }
+  }
+
+  renderPendingFrame(token, animation, layer, canvas, assetKey) {
+    if (token !== this.token || animation !== this.pendingAnimation) return;
+    const absoluteFrame = this.pendingFrame;
+    animation.goToAndStop(
+      relativeLottieFrame(absoluteFrame, this.pendingInPoint),
+      true,
+    );
+    this.requestFrame(() => {
+      if (token !== this.token || animation !== this.pendingAnimation) return;
+      if (absoluteFrame !== this.pendingFrame) {
+        this.renderPendingFrame(token, animation, layer, canvas, assetKey);
+        return;
+      }
+      this.commitPendingLottie(animation, layer, canvas, assetKey, absoluteFrame);
+    });
+  }
+
+  commitPendingLottie(animation, layer, canvas, assetKey, absoluteFrame) {
+    const oldAnimation = this.animation;
+    const oldLayer = this.currentLayer;
+    layer.style.visibility = 'visible';
+    this.animation = animation;
+    this.currentLayer = layer;
+    this.currentCanvas = canvas;
+    this.assetKey = assetKey;
+    this.type = 'lottie';
+    this.inPoint = this.pendingInPoint;
+    this.desiredFrame = absoluteFrame;
+    this.appliedFrame = absoluteFrame;
+    this.animationReady = true;
+    this.pendingAssetKey = null;
+    this.pendingAnimation = null;
+    this.pendingLayer = null;
+    this.image.classList.remove('visible');
+    this.image.removeAttribute('src');
+    if (oldAnimation) oldAnimation.destroy();
+    if (oldLayer && oldLayer !== layer) oldLayer.remove();
+    for (const child of [...this.lottieContainer.children]) {
+      if (child !== layer) child.remove();
+    }
+    this.faceProvider()?.showCanvas(canvas, `${assetKey}:${absoluteFrame}`);
+    this.onReady?.();
   }
 
   applyLottieFrame(force = false) {
@@ -124,7 +194,7 @@ export class ExpressionDisplay {
     this.animation.goToAndStop(relativeFrame, true);
     this.appliedFrame = absoluteFrame;
     const token = this.token;
-    requestAnimationFrame(() => {
+    this.requestFrame(() => {
       if (token !== this.token
           || absoluteFrame !== this.appliedFrame
           || !this.currentCanvas) return;
@@ -148,6 +218,7 @@ export class ExpressionDisplay {
 
   beginAsset(assetKey, type) {
     this.token += 1;
+    this.destroyPendingAnimation();
     this.destroyAnimation();
     this.assetKey = assetKey;
     this.type = type;
@@ -158,10 +229,33 @@ export class ExpressionDisplay {
     return this.token;
   }
 
+  beginPendingAsset(assetKey) {
+    this.token += 1;
+    this.destroyPendingAnimation();
+    this.pendingAssetKey = assetKey;
+    return this.token;
+  }
+
   destroyAnimation() {
     if (this.animation) this.animation.destroy();
+    if (this.currentLayer) this.currentLayer.remove();
     this.animation = null;
+    this.currentLayer = null;
     this.animationReady = false;
+  }
+
+  destroyPendingAnimation() {
+    if (this.pendingAnimation) this.pendingAnimation.destroy();
+    if (this.pendingLayer) this.pendingLayer.remove();
+    this.pendingAssetKey = null;
+    this.pendingAnimation = null;
+    this.pendingLayer = null;
+  }
+
+  failPending(token, error) {
+    if (token !== this.token) return;
+    this.destroyPendingAnimation();
+    this.fail(error);
   }
 
   fail(error) {
@@ -171,6 +265,7 @@ export class ExpressionDisplay {
 
   clear() {
     this.token += 1;
+    this.destroyPendingAnimation();
     this.destroyAnimation();
     this.assetKey = null;
     this.type = null;

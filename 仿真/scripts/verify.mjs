@@ -2,7 +2,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { relativeLottieFrame } from '../src/expression-display.js';
+import { ExpressionDisplay, relativeLottieFrame } from '../src/expression-display.js';
 import {
   FACE_TARGET_DISTANCE_METERS,
   FACE_TARGET_LOST_TTL_MS,
@@ -121,6 +121,111 @@ if (!expressionSource.includes("renderer: 'canvas'")
 assert.equal(relativeLottieFrame(0, 0), 0, 'M1 ip=0 的帧号必须保持不变');
 assert.equal(relativeLottieFrame(10, 10), 0, '非零 ip 的起始绝对帧必须 seek 到相对帧0');
 assert.equal(relativeLottieFrame(12, 10), 2, '非零 ip 的绝对帧必须正确转换');
+
+const fakeClassList = () => ({
+  values: new Set(),
+  add(...names) { names.forEach((name) => this.values.add(name)); },
+  remove(...names) { names.forEach((name) => this.values.delete(name)); },
+});
+const fakeDocument = {
+  createElement(tagName) {
+    const element = {
+      tagName: tagName.toUpperCase(),
+      children: [],
+      classList: fakeClassList(),
+      style: {},
+      ownerDocument: fakeDocument,
+      parentNode: null,
+      append(...children) {
+        children.forEach((child) => {
+          child.parentNode = this;
+          this.children.push(child);
+        });
+      },
+      replaceChildren(...children) {
+        this.children.forEach((child) => { child.parentNode = null; });
+        this.children = [];
+        this.append(...children);
+      },
+      remove() {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter((child) => child !== this);
+        this.parentNode = null;
+      },
+      querySelector(selector) {
+        if (selector !== 'canvas') return null;
+        for (const child of this.children) {
+          if (child.tagName === 'CANVAS') return child;
+          const nested = child.querySelector?.(selector);
+          if (nested) return nested;
+        }
+        return null;
+      },
+    };
+    return element;
+  },
+};
+const expressionRoot = fakeDocument.createElement('div');
+const expressionImage = {
+  classList: fakeClassList(),
+  complete: false,
+  naturalWidth: 0,
+  removeAttribute() {},
+};
+const loadedAnimations = [];
+const fakeLottiePlayer = {
+  loadAnimation({ container }) {
+    const canvas = fakeDocument.createElement('canvas');
+    container.append(canvas);
+    const listeners = new Map();
+    const animation = {
+      destroyed: false,
+      frame: null,
+      addEventListener(name, callback) { listeners.set(name, callback); },
+      setSubframe() {},
+      goToAndStop(frame) { this.frame = frame; },
+      destroy() { this.destroyed = true; },
+      emit(name) { listeners.get(name)?.(); },
+    };
+    loadedAnimations.push(animation);
+    return animation;
+  },
+};
+const renderFrames = [];
+const displayForSwapTest = new ExpressionDisplay({
+  image: expressionImage,
+  lottieContainer: expressionRoot,
+  faceProvider: () => null,
+  lottiePlayer: fakeLottiePlayer,
+  fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+  requestFrame: (callback) => { renderFrames.push(callback); },
+});
+const flushPromises = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+};
+displayForSwapTest.show({
+  active: true, type: 'lottie', asset_version: 1,
+  frame: 0, in_point: 0, url: '/expression-one.json',
+});
+await flushPromises();
+loadedAnimations[0].emit('DOMLoaded');
+renderFrames.shift()();
+const firstSurface = expressionRoot.children[0];
+displayForSwapTest.show({
+  active: true, type: 'lottie', asset_version: 2,
+  frame: 7, in_point: 0, url: '/expression-two.json',
+});
+assert.ok(expressionRoot.children.includes(firstSurface), '加载新Lottie时必须保留旧画面');
+assert.equal(loadedAnimations[0].destroyed, false, '新Lottie首帧绘制前不能销毁旧动画');
+await flushPromises();
+loadedAnimations[1].emit('DOMLoaded');
+assert.equal(loadedAnimations[0].destroyed, false, 'DOMLoaded后仍须等待新首帧实际绘制');
+renderFrames.shift()();
+assert.equal(loadedAnimations[0].destroyed, true, '新首帧绘制后应释放旧动画');
+assert.equal(loadedAnimations[1].frame, 7, '切换时必须直接绘制最新目标帧');
+assert.equal(expressionRoot.children.length, 1, '切换完成后只保留新Lottie画布');
 assert.equal(FACE_TARGET_DISTANCE_METERS, 0.65, '人脸方向参考距离必须为0.65米');
 assert.equal(FACE_TARGET_LOST_TTL_MS, 500, '丢失人脸0.5秒后必须隐藏参考球');
 assert.equal(FACE_TARGET_SMOOTH_SECONDS, 0.15, '参考球平滑时间必须为0.15秒');

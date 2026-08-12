@@ -1,78 +1,78 @@
 {
   "schema_version": 1,
-  "manifest_crc32": 3502094744,
+  "manifest_crc32": 22266385,
   "expressions": [
     {
       "id": 1,
       "path": "动作集/M1U0I1E0/EMOTE/M1-U0-I1-E0（温和找人）表情动画.json",
       "asset": "expression_001.json",
-      "sha256": "d2c8a33f5327378bec37368664e6193e273f5cff536e0e29e447ae386364c474",
+      "sha256": "2899218cd5adf514ee87fca78d11dad295a02570951fe26cc5919ebf0b744dd6",
       "fps": 25.0,
       "frames": 141,
-      "bytes": 18183
+      "bytes": 12679
     },
     {
       "id": 2,
       "path": "动作集/M1U0I1E1/EMOTE/M1-U0-I1-E1(主动邀请关注)表情动画.json",
       "asset": "expression_002.json",
-      "sha256": "31548f563a4afd3eafba653add98397f2defbccb05593d4f4eccb505b1f00f46",
+      "sha256": "97c6b25bfafc0263c0aa11c32cbe81716df0d35760317bc2d3c21ef72d90de9c",
       "fps": 25.0,
       "frames": 120,
-      "bytes": 17656
+      "bytes": 18168
     },
     {
       "id": 3,
       "path": "动作集/M2U0I1E0/EMOTE/M2-U0-I1-E0（温柔回应）.json",
       "asset": "expression_003.json",
-      "sha256": "e6afa57679c5302d76c25ec625d09c5077bdc316deb6f99e858faa96d43e49cd",
+      "sha256": "ec4fd80f3b5665cf446a755cd5431453706623431958b42bcfb6d64ad70e819f",
       "fps": 25.0,
       "frames": 195,
-      "bytes": 16867
+      "bytes": 13643
     },
     {
       "id": 4,
       "path": "动作集/M2U1I1E0/EMOTE/M2-U1-I1-E0 (戒备偷看) .json",
       "asset": "expression_004.json",
-      "sha256": "e08ecdbe1799e6139d1d5a7be5128492581976369c49e8977fcdcab1cdb0a8f2",
+      "sha256": "933102162ac5ce52aa1cd134e73cd430f18ee8f190f0aca0e2dcad80e73ea984",
       "fps": 25.0,
       "frames": 203,
-      "bytes": 20597
+      "bytes": 17533
     },
     {
       "id": 5,
       "path": "动作集/M2U1I1E1/EMOTE/M2-U1-I1-E1（慌张害羞）.json",
       "asset": "expression_005.json",
-      "sha256": "c6f742e8d0183d3fea7cd829611c1ccbc1d66b430876467249da498bdec07526",
+      "sha256": "f70f253f185a7f42c873515247c904a93fc685743f7fb1ff3e3ebd433f6c918d",
       "fps": 25.0,
       "frames": 137,
-      "bytes": 22756
+      "bytes": 18714
     },
     {
       "id": 6,
       "path": "动作集/M3U1I1E0/EMOTE/M3-U1-I1-E0 （害羞接受）.json",
       "asset": "expression_006.json",
-      "sha256": "08b9f21f14c70b051b52cee6a75bc76c1f74208733d8dafdec506f27e0f0ae3e",
+      "sha256": "c601dd628b85911440f487bf16b8b20e5fc4f6d6092cba9650aad185baba20c4",
       "fps": 25.0,
       "frames": 193,
-      "bytes": 16117
+      "bytes": 13425
     },
     {
       "id": 7,
       "path": "动作集/M3U1I1E1/EMOTE/M3-U1-I1-E1 （慌张被摸）.json",
       "asset": "expression_007.json",
-      "sha256": "5c6416ea74d1b112fa8d18110f414da74a75ba9bb8f1274024827ed6a073e3b8",
+      "sha256": "23d88ae936b46900f9c3b3763ecaf8b962f46046cfe8d5a591466e53ec3d360f",
       "fps": 25.0,
       "frames": 271,
-      "bytes": 20509
+      "bytes": 16081
     },
     {
       "id": 8,
       "path": "动作集/M4U0I0E0/EMOTE/M4-U0-I0-E0（睡觉）.json",
       "asset": "expression_008.json",
-      "sha256": "d8a42737ddf11bc5c4cb650024034a62a60077a01369eaf8c69fff04f62052b6",
+      "sha256": "3fc125828948d41785ac95ba0b323e08a3e6aaefc22ef1c8dc834ad9478174cd",
       "fps": 25.0,
       "frames": 240,
-      "bytes": 15251
+      "bytes": 15689
     },
     {
       "id": 9,
@@ -87,10 +87,10 @@
       "id": 10,
       "path": "动作集/M4U0I1E0/EMOTE/M4-U0-I1-E0（半梦半醒）.json",
       "asset": "expression_010.json",
-      "sha256": "b6e466b1ac120f87024a2a5fb7d8c0abbb2a4f16b8de33f605e6bb272e614c7c",
+      "sha256": "a9d143a59c34353a36c332a9e34a2c222ae5711b02283c56af2b7171f93c287d",
       "fps": 25.0,
       "frames": 354,
-      "bytes": 21857
+      "bytes": 22665
     },
     {
       "id": 11,
@@ -105,55 +105,55 @@
       "id": 12,
       "path": "邦布面部表情Lottie动画/2. 认真/认真表情过渡动画4秒.json",
       "asset": "expression_012.json",
-      "sha256": "93a5863641516d928e87e08d961b2c0334b0d6f80e7aaf2150e1056dab7d63e6",
+      "sha256": "a9e86c6bd3549c3c771762bb08df4c95e37e70bdf9c3b4ba3996a5c1f2b5349d",
       "fps": 25.0,
       "frames": 100,
-      "bytes": 13150
+      "bytes": 11830
     },
     {
       "id": 13,
       "path": "邦布面部表情Lottie动画/3. 委屈/委屈眨眼2次.json",
       "asset": "expression_013.json",
-      "sha256": "e309869f33b87e5b77267a969d3e09b1783c097b0316c4b7ad5391f73866e953",
+      "sha256": "598ef33dc06971ee2aa16585ac40bc5c75aca09bd8bd8d698763809de9d66246",
       "fps": 25.0,
       "frames": 100,
-      "bytes": 22019
+      "bytes": 18465
     },
     {
       "id": 14,
       "path": "邦布面部表情Lottie动画/4. 眨眼切换、睡觉/犯困睡觉.json",
       "asset": "expression_014.json",
-      "sha256": "d93f21c88b398ae30c8042521ef0fc8a97da13b7f7c429bb9278a777a68b0712",
+      "sha256": "d7aed38d7aa5145da5b166ccbd4c80a2822289ef69db4759d4b1e1ca3c6fcf53",
       "fps": 25.0,
       "frames": 200,
-      "bytes": 17875
+      "bytes": 18349
     },
     {
       "id": 15,
       "path": "邦布面部表情Lottie动画/5. 开心/开心过渡动画.json",
       "asset": "expression_015.json",
-      "sha256": "bc6f1e6289e605a39f5528d3108a826c43cce890cf7cc5f640c700cf40b95ee7",
+      "sha256": "08e246395ad99a085232193f4295d00da0208af411ad841ef4e76359064a5a47",
       "fps": 25.0,
       "frames": 125,
-      "bytes": 20242
+      "bytes": 16932
     },
     {
       "id": 16,
       "path": "邦布面部表情Lottie动画/6. 激动/激动过渡动画.json",
       "asset": "expression_016.json",
-      "sha256": "73c16ae083ae3edff0b32defdefd21b55129178eb55c11c4e28757c6f9463700",
+      "sha256": "84ad90b7bdcad30018b5dd2ad9dfe171602cfb527d4e029fea9480f5208251b1",
       "fps": 25.0,
       "frames": 125,
-      "bytes": 21312
+      "bytes": 16262
     },
     {
       "id": 17,
       "path": "邦布面部表情Lottie动画/7. 晕/晕过渡动画.json",
       "asset": "expression_017.json",
-      "sha256": "d1a09aae9ebcc22716e725a453f36719c2834f1b98320543e9cff52005b7e004",
+      "sha256": "85dbb48184c28db85de382578c8e60c1f5e463f242b3cf571bcb9ccaac5a870c",
       "fps": 25.0,
       "frames": 100,
-      "bytes": 12551
+      "bytes": 11125
     }
   ]
 }

@@ -10,7 +10,7 @@
 - `main/bangboo_expression_assets.c`：链接器资源表；
 - `expression_manifest.json`：树莓派使用的路径、ID、帧数、SHA-256和清单CRC。
 
-当前清单包含17个动画，CRC32为 `0x2CE98DE7`。改变任意资源后必须重新运行打包工具，并同步更新树莓派清单；CRC不一致时固件拒绝显示，防止错误ID显示成另一种表情。
+当前清单包含17个动画，CRC32为 `0x0153C211`。改变任意资源后必须重新运行打包工具，并同步更新树莓派清单；CRC不一致时固件拒绝显示，防止错误ID显示成另一种表情。
 
 ```bash
 ./tools/package_expressions.py \
