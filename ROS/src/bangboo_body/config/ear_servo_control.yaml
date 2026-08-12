@@ -41,22 +41,21 @@ ear_servo_control_node:
     startup_home_speed_tolerance_deg_s: 10.0
     # Stop applying outward current 3 degrees before each calibrated boundary.
     limit_margin_deg: 3.0
-    # Permit up to 10 raw encoder counts beyond calibrated bounds before faulting.
-    position_slack: 10
+    # Permit up to 30 raw encoder counts beyond calibrated bounds before faulting.
+    position_slack: 30
     enable_position_limit_protection: true
     restore_position_mode: true
-    # HLS3606 current-mode ceiling. HLS current raw values are interpreted as mA.
-    max_current_raw: 350
-    # Disable and latch a fault when an axis stays blocked under high measured current.
-    enable_stall_protection: true
-    stall_position_error_deg: 3.0
-    stall_speed_threshold_deg_s: 1.0
-    stall_current_threshold_raw: 250
-    stall_duration_seconds: 0.4
-    # Startup homing uses the same ceiling; measured-current stall protection stays active.
-    startup_home_max_current_raw: 350
-    # The automatic retry keeps the same ceiling and remains covered by stall protection.
-    startup_home_retry_max_current_raw: 350
+    # HLS3606 current-mode peak ceiling. HLS current raw values are interpreted as mA.
+    max_current_raw: 900
+    # If measured current remains above 350 mA for one second, keep torque enabled
+    # and latch only that axis to a 350 mA command-current limit until re-armed.
+    enable_overcurrent_protection: true
+    overcurrent_threshold_raw: 350
+    overcurrent_duration_seconds: 1.0
+    overcurrent_limit_raw: 350
+    # Startup homing and its automatic retry use the same 900 mA peak ceiling.
+    startup_home_max_current_raw: 900
+    startup_home_retry_max_current_raw: 900
     # Missing fresh test commands always releases torque.
     command_timeout_seconds: 1.5
     left_roll.servo_id: 3

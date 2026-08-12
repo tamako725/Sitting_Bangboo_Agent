@@ -5,11 +5,24 @@ export const FACE_TARGET_LOST_TTL_MS = 500;
 export const FACE_TARGET_SMOOTH_SECONDS = 0.15;
 export const FACE_REFERENCE_ORIGIN = Object.freeze([0.095, -0.015, 0.161]);
 
+// Agent coordinates are +X forward, +Y left, +Z up. The replacement URDF
+// uses +Y forward, -X left, +Z up.
+export function canonicalPointToUrdf([forward, left, up]) {
+  return [-left, forward, up];
+}
+
 export function faceTargetPosition(
   observation,
   distance = FACE_TARGET_DISTANCE_METERS,
   origin = FACE_REFERENCE_ORIGIN,
+  tracking = null,
 ) {
+  const resolved = tracking?.target_point_robot_base_m;
+  if (tracking?.spatial_anchor_valid
+      && Array.isArray(resolved) && resolved.length === 3
+      && resolved.every((value) => Number.isFinite(Number(value)))) {
+    return resolved.map(Number);
+  }
   const azimuth = Number(observation?.azimuth_degrees);
   const elevation = Number(observation?.elevation_degrees);
   if (!Number.isFinite(azimuth) || !Number.isFinite(elevation)
@@ -75,11 +88,16 @@ export class FaceTargetOverlay {
     this.group = group;
   }
 
-  observe(observation, now = performance.now()) {
+  observe(observation, tracking = null, now = performance.now()) {
     if (!this.group) return;
-    const position = faceTargetPosition(observation, this.distance);
+    const position = faceTargetPosition(
+      observation,
+      this.distance,
+      FACE_REFERENCE_ORIGIN,
+      tracking,
+    );
     if (position === null) return;
-    this.target.set(...position);
+    this.target.set(...canonicalPointToUrdf(position));
     if (!this.group.visible || now - this.lastSeenAt > this.lostTtlMs) {
       this.group.position.copy(this.target);
     }

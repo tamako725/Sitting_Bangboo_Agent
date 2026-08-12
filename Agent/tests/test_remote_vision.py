@@ -327,11 +327,16 @@ def test_coordinator_uses_remote_snapshot_as_the_only_b_line(tmp_path, monkeypat
 def test_correct_project_startup_disables_camera_and_esp32_and_starts_simulation():
     project = Path(__file__).parents[2]
     launcher = (project / "start_all.sh").read_text(encoding="utf-8")
+    stopper = (project / "stop_all.sh").read_text(encoding="utf-8")
     hardware_launch = (
         project / "ROS/src/bangboo_body/launch/sitting_bangboo_hardware.launch.py"
     ).read_text(encoding="utf-8")
     assert "/home/onana/Sitting_Bangboo_Agent" not in launcher
     assert "bangboo-video-stream.service" in launcher
+    assert "systemctl --user disable --now bangboo-agent.service" in launcher
+    assert "systemctl --user disable --now bangboo-agent.service" in stopper
+    assert "ros2 daemon start" in launcher
+    assert "ROS_NODE_LIST_TIMEOUT_SECONDS=5" in launcher
     assert "start_camera_node:=false" in launcher
     assert "start_esp32_node:=false" in launcher
     assert '"$ROOT/Agent/start.sh"' in launcher

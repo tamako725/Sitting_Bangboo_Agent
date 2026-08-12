@@ -20,11 +20,11 @@
 | 输出状态 | Agent `/api/v1/output` | BVH阶段、7轴目标、表情和音频路径 |
 | D线抚摸输入 | ROS2 `/bangboo/simulation/physical_input` | 10个模型热点；仅肚子含力度；六轴IMU固定为零 |
 
-只有使用 `--enable-hardware` 启动 Agent 时，四个ROS2输出话题才会发布。该参数同时允许真实硬件订阅者接收命令，因此联调前应确认机械空间和急停状态，或确保实体电机、耳朵及ESP32接收节点未连接。
+只有使用 `--enable-hardware` 启动 Agent 时，五个ROS2输出话题才会发布。该参数同时允许真实硬件订阅者接收命令，因此联调前应确认机械空间和急停状态，或确保实体电机、耳朵及ESP32接收节点未连接。
 
 ## 目录组成
 
-- `src/simulation_server.py`：四个ROS2输出topic与耳舵机状态topic订阅、D线触摸topic发布、Agent只读API代理、MJPEG共享缓存、表情/音频校验和结束接口。
+- `src/simulation_server.py`：五个ROS2输出topic与耳舵机状态topic订阅、D线触摸topic发布、Agent只读API代理、MJPEG共享缓存、表情/音频校验和结束接口。
 - `src/main.js`：五个监控面板、3D触摸热点、50 Hz 状态轮询、视频流、浏览器音频和结束按钮。
 - `src/expression-display.js`：兼容 PNG 的 Lottie Canvas 加载、逐帧定位和预览渲染。
 - `src/face-display.js`：将 PNG 或 Lottie Canvas 同步到机器人面屏的 Three.js CanvasTexture。
@@ -42,7 +42,7 @@ npm run build
 npm run verify
 ```
 
-修改 `index.html`、`src/main.js`、`src/styles.css` 或 `src/face-display.js` 后，需要重新执行 `npm run build`，否则 `./start.sh` 仍会使用旧的 `dist/` 页面。
+修改 `index.html`、`expression.html`、`src/`、`package.json` 或 Vite 配置后，需要重新执行 `npm run build`。`./start.sh` 会比较源码与两个生产入口的修改时间；检测到陈旧 `dist/` 时会拒绝启动并给出重建命令，避免部署后继续运行旧表情网页。
 
 ## 启动顺序
 
@@ -71,7 +71,8 @@ ROS_DOMAIN_ID=77 ./start.sh
 ./start.sh --no-host-audio    # 禁止主机gst-play播放，仍可在网页手动启用声音
 ./start.sh --audio-device plughw:CARD=MAX98357A,DEV=0  # 固定输出到I²S功放
 ./start.sh --port 8891        # 8890被占用时改用其他端口
-./start.sh --agent-api http://127.0.0.1:8878
+./start.sh --agent-api http://127.0.0.1:8878 \
+  --vision-api http://192.168.50.1:8878
 ```
 
 页面“结束仿真”按钮只停止本目录的网页/ROS2仿真服务，不会停止 Agent，也不会发送停止动作。
@@ -123,11 +124,13 @@ B线画面在 Agent 中完成处理，仿真只转发，不会再次打开摄像
 - 人脸关键点、DeepFace、头部方向和Pose的处理顺序与旧 `bombu_live_demo.py` 对齐。
 - JPEG质量由 Agent `camera.jpeg_quality` 控制；设 `camera.share_annotated_frames=false` 会停止共享视频。
 
-后端只拉取一次Agent JPEG并缓存，再通过持久MJPEG连接分发给所有浏览器页面，不会为每个页面重复执行识别。Agent响应包含帧序号、帧年龄和过期标记；短暂超时保留最后一帧，浏览器使用0.5至4秒渐进退避重连。
+后端通过 `--vision-api` 使用独立的视觉上源，不会把Orin误当作本机的决策/输出Agent API。它优先建立唯一的 `/api/v1/vision-stream` MJPEG连接并缓存帧，再分发给所有浏览器；MJPEG不可用时自动轮询 `/api/v1/vision-frame`。它们都不可用时，页面保留其他仿真功能并明确显示Orin视觉API离线。
+
+Orin端必须去掉启动参数 `--no-api`，并确保 `[api]` 中 `enabled=true`、`host="0.0.0.0"`、`port=8878`。重启Orin Agent后，先在树莓派验证 `curl http://192.168.50.1:8878/healthz`，再启动仿真。`start_all.sh` 默认使用该Orin地址，也可通过 `BANGBOO_VISION_API` 覆盖。
 
 ## 资源与安全边界
 
-PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作集` 或其同级共享根目录 `../邦布面部表情Lottie动画`；其他路径、符号链接越界、错误扩展名和不存在的文件都会被拒绝。Lottie 仍只接受自包含 JSON：后端会校验大小、画布、帧率、`ip/op`、命令绝对帧和图层，并拒绝引用外部图片的动画；`.lottie`/dotLottie 容器不在当前协议范围内。资源 HTTP 响应使用固定 MIME 和 `nosniff`。网页仅发布范围固定的仿真D线触觉状态，不能选择动作、写入决策或触发安全状态，所有反应仍经过 Agent 的 M3 决策与输出链路。
+PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作集` 或其同级共享根目录 `../邦布面部表情Lottie动画`；其他路径、符号链接越界、错误扩展名和不存在的文件都会被拒绝。Lottie 仍只接受自包含 JSON：后端会校验大小、画布、帧率、`ip/op`、命令绝对帧和图层，并拒绝引用外部图片的动画；`.lottie`/dotLottie 容器不在当前协议范围内。资源 HTTP 响应使用固定 MIME 和 `nosniff`。网页仅发布范围固定的仿真D线触觉状态，按下未满0.8秒上报 `stroke`，持续达到0.8秒后上报 `hold`，松开恢复 `none`；它不能直接选择动作、写入决策或触发安全状态，所有反应仍经过 Agent 的 M3 决策与输出链路。
 
 浏览器将触摸操作POST到本仿真服务的 `/api/touch-input`，再由后端发布固定 `schema_version=1` 的ROS2 JSON包。该接口不是Agent的 `8878` 只读API。结束仿真时会先发布释放状态。
 
@@ -147,7 +150,7 @@ PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作
 
 ### 模型不动、没有表情或声音
 
-确认 Agent 使用 `--enable-hardware` 启动，并检查四个ROS2话题是否存在。表情/音频还要求当前动作标签在 `../动作集` 中具有匹配资源。Lottie 联调时可检查 `/api/state` 中 `expression.asset_version` 是否只在资源切换时变化，而 `expression.frame_sequence` 是否随逐帧命令递增。
+确认 Agent 使用 `--enable-hardware` 启动，并检查五个ROS2话题是否存在。表情/音频还要求当前动作标签在 `../动作集` 中具有匹配资源。Lottie 联调时可检查 `/api/state` 中 `expression.asset_version` 是否只在资源切换时变化，而 `expression.frame_sequence` 是否随逐帧命令递增。
 
 仿真内置ROS接收看门狗：当Agent API持续有硬件输出，但body/ears话题超过3秒未更新时，
 会重建ROS node/executor，并在5秒冷却后允许再次尝试。重建期间3D模型临时使用Agent API

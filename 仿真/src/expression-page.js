@@ -1,22 +1,15 @@
 import { ExpressionDisplay } from './expression-display.js';
-import { PersistentExpressionSurface } from './persistent-expression-surface.js';
 import './expression-page.css';
 
 const STATE_POLL_INTERVAL_MS = 50;
 const image = document.getElementById('expression-image');
 const lottieContainer = document.getElementById('expression-lottie');
-const persistentSurface = new PersistentExpressionSurface(
-  document.getElementById('expression-front-buffer'),
-);
 const display = new ExpressionDisplay({
   image,
   lottieContainer,
-  faceProvider: () => persistentSurface,
+  faceProvider: () => null,
   onError: (error) => console.error('Fullscreen expression rendering failed', error),
 });
-// Keep lightweight runtime evidence available for kiosk diagnostics without
-// exposing or mutating the ExpressionDisplay state machine.
-globalThis.__bangbooExpressionSurface = persistentSurface;
 
 let running = true;
 const wait = (milliseconds) => new Promise(

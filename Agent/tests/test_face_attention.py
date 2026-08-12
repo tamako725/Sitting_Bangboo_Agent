@@ -12,6 +12,7 @@ from bangboo_agent.face_attention import (
     ALL_ACTION_CODES,
     ENVIRONMENT_GAZE_ACTION_CODES,
     FACE_LOCK_WINDOW_MARGIN_FRAMES,
+    OBSERVATION_CONTINUOUS_FACE_CODES,
     PITCH_INDEX,
     YAW_INDEX,
     EyeGazeController,
@@ -134,8 +135,25 @@ def test_every_logical_action_has_an_explicit_face_tracking_policy():
     assert ACTION_POLICIES["M1U1I1E0"].mode == "shy_peek"
     assert ACTION_POLICIES["M2U0I1E0"].mode == "window"
     assert ACTION_POLICIES["M2U1I0E0"].mode == "angry_response"
+    assert ACTION_POLICIES["M2U1I0E1"].mode == "observation_face"
+    assert ACTION_POLICIES["M4U0I0E1"].mode == "idle_face"
     assert ACTION_POLICIES["M4U0I1E1"].mode == "quiet_companion"
+    assert ACTION_POLICIES["M4U1I0E1"].mode == "uneasy_idle"
     assert ACTION_POLICIES["M4U0I0E0"].mode == "off"
+    assert ACTION_POLICIES["M4U1I0E0"].mode == "off"
+    assert OBSERVATION_CONTINUOUS_FACE_CODES == {
+        "M1U0I0E0",
+        "M1U0I0E1",
+        "M1U0I1E1",
+        "M1U1I0E0",
+        "M1U1I0E1",
+        "M2U1I0E1",
+    }
+    assert ENVIRONMENT_GAZE_ACTION_CODES - OBSERVATION_CONTINUOUS_FACE_CODES == {
+        "M1U0I1E0",
+        "M1U1I1E0",
+        "M1U1I1E1",
+    }
 
 
 def test_face_box_error_is_added_to_interpolated_commanded_head_pose():
@@ -385,12 +403,15 @@ def test_every_enabled_policy_has_a_reachable_tracking_part():
         "M2U0I1E0": _sample("M2U0I1E0", "once", 100),
         "M2U0I1E1": _sample("M2U0I1E1", "loop", 20, 53),
         "M2U1I0E0": _sample("M2U1I0E0", "once", 125),
+        "M2U1I0E1": _sample("M2U1I0E1", "loop", 20, 37),
         "M2U1I1E0": _sample("M2U1I1E0", "loop", 20, 61),
         "M2U1I1E1": _sample("M2U1I1E1", "once", 30),
         "M3U0I1E1": _sample("M3U0I1E1", "loop", 20, 48),
         "M3U1I1E0": _sample("M3U1I1E0", "loop", 20, 61),
+        "M4U0I0E1": _sample("M4U0I0E1", "loop", 20, 141),
         "M4U0I1E0": _sample("M4U0I1E0", "exit", 50, 68),
         "M4U0I1E1": _sample("M4U0I1E1", "loop", 20, 141),
+        "M4U1I0E1": _sample("M4U1I0E1", "loop", 20, 189),
         "M4U1I1E0": _sample("M4U1I1E0", "once", 115, 501),
         "M4U1I1E1": _sample("M4U1I1E1", "loop", 20, 189),
     }
@@ -424,6 +445,47 @@ def test_every_enabled_policy_has_a_reachable_tracking_part():
         assert state["active"] is False, code
 
 
+def test_plain_m4_idle_tracks_a_moving_face_without_retriggering_action():
+    controller = FaceAttentionController(_config(), random_seed=7)
+    source = np.zeros(7)
+    sample = _sample("M4U0I0E1", "loop", 20, 141)
+    controller.update_from_perception(
+        _perception(1, azimuth=-12.0, elevation=-5.0, now=1.0), 1.0
+    )
+    first, first_state = controller.apply(
+        source, sample, 1.0, touch_area="none"
+    )
+    controller.update_from_perception(
+        _perception(2, azimuth=14.0, elevation=7.0, now=1.1), 1.1
+    )
+    moved, moved_state = controller.apply(
+        source, sample, 1.1, touch_area="none"
+    )
+
+    assert first_state["mode"] == "idle_face"
+    assert moved_state["mode"] == "idle_face"
+    assert first_state["weight"] == moved_state["weight"] == 1.0
+    assert math.isclose(first[YAW_INDEX], math.radians(-12.0), abs_tol=1e-9)
+    assert math.isclose(moved[YAW_INDEX], math.radians(14.0), abs_tol=1e-9)
+    assert math.isclose(moved[PITCH_INDEX], math.radians(7.0), abs_tol=1e-9)
+
+
+def test_uneasy_m4_idle_starts_with_a_restrained_face_glance():
+    source = np.zeros(7)
+    adjusted, state = _controller(
+        azimuth=15.0, elevation=5.0
+    ).apply(
+        source,
+        _sample("M4U1I0E1", "loop", 20, 189),
+        1.0,
+        touch_area="none",
+    )
+
+    assert state["mode"] == "uneasy_idle:face"
+    assert state["weight"] == 0.45
+    assert adjusted[YAW_INDEX] > 0.0
+
+
 def test_gentle_response_retargets_authored_yaw_and_preserves_other_joints():
     controller = _controller()
     source = np.array([0.0, 0.2, math.radians(-10.0), 0.1, 0.2, 0.3, 0.4])
@@ -443,7 +505,7 @@ def test_gentle_response_retargets_authored_yaw_and_preserves_other_joints():
     assert state["action_code"] == "M2U0I1E0"
 
 
-def test_face_tracking_clamps_blended_yaw_but_preserves_inactive_authored_yaw():
+def test_face_tracking_clamps_the_final_blended_yaw_for_all_sources():
     controller = FaceAttentionController(
         _config(max_yaw_degrees=20.0, max_blended_yaw_degrees=15.0),
         random_seed=7,
@@ -459,8 +521,9 @@ def test_face_tracking_clamps_blended_yaw_but_preserves_inactive_authored_yaw():
         1.0,
         touch_area="none",
     )
-    assert math.isclose(math.degrees(low_weight[YAW_INDEX]), 8.0, abs_tol=1e-9)
-    assert low_state["blended_yaw_limited"] is False
+    assert math.isclose(math.degrees(low_weight[YAW_INDEX]), 15.0, abs_tol=1e-9)
+    assert low_state["blended_yaw_limited"] is True
+    assert low_state["blended_yaw_before_limit_degrees"] == 20.0
 
     high_weight, high_state = controller.apply(
         source,
@@ -481,9 +544,10 @@ def test_face_tracking_clamps_blended_yaw_but_preserves_inactive_authored_yaw():
         1.2,
         touch_area="none",
     )
-    assert math.isclose(math.degrees(inactive[YAW_INDEX]), 30.0, abs_tol=1e-9)
-    assert inactive_state["active"] is False
-    assert inactive_state["blended_yaw_limited"] is False
+    assert math.isclose(math.degrees(inactive[YAW_INDEX]), 15.0, abs_tol=1e-9)
+    assert inactive_state["active"] is True
+    assert inactive_state["policy_mode"] == "idle_face"
+    assert inactive_state["blended_yaw_limited"] is True
 
 
 def test_angry_response_tracks_face_and_locks_gaze_for_the_full_clip():
@@ -608,97 +672,129 @@ def test_gentle_search_scans_away_then_locks_the_detected_face():
     assert math.isclose(face[0], math.radians(6.0), abs_tol=1e-9)
     assert face_state["mode"] == "search-face-lock"
 
-
-def test_generic_m1_actions_add_only_small_tracking_in_the_final_twenty_percent():
-    source = np.zeros(7)
-    source[2] = math.radians(0.25)
-
-    cases = {
-        "M1U0I0E0": (175, 240, 251),
-        "M1U1I1E1": (300, 380, 401),
-    }
-    for code, (before_frame, tail_frame, frame_count) in cases.items():
-        before_tail, before_state = _controller(
-            azimuth=20.0, elevation=8.0
-        ).apply(
-            source,
-            _sample(code, "once", before_frame, frame_count),
-            1.0,
-            touch_area="none",
-        )
-        np.testing.assert_allclose(before_tail, source, err_msg=code)
-        assert before_state["active"] is False, code
-
-        tail, tail_state = _controller(azimuth=20.0, elevation=8.0).apply(
-            source,
-            _sample(code, "once", tail_frame, frame_count),
-            1.0,
-            touch_area="none",
-        )
-        assert tail_state["active"] is True, code
-        assert tail_state["mode"] == "m1-tail", code
-        assert math.isclose(tail_state["weight"], 0.40, abs_tol=1e-9), code
-        assert source[2] < tail[2] < math.radians(20.0), code
-        assert source[0] < tail[0] < math.radians(8.0), code
-
-
-def test_new_m1_head_windows_preserve_scans_and_lock_during_returns():
-    cases = (
-        (
-            "M1U0I0E1",
-            _sample("M1U0I0E1", "once", 45),
-            _sample("M1U0I0E1", "once", 70),
-            0.35,
-            _sample("M1U0I0E1", "once", 180),
-            0.55,
-        ),
-        (
-            "M1U1I0E0",
-            _sample("M1U1I0E0", "once", 30),
-            _sample("M1U1I0E0", "once", 83),
-            0.75,
-            _sample("M1U1I0E0", "once", 180),
-            0.75,
-        ),
-        (
-            "M1U1I0E1",
-            _sample("M1U1I0E1", "loop", 16, 33),
-            _sample("M1U1I0E1", "exit", 20, 26),
-            0.55,
-            _sample("M1U1I0E1", "exit", 25, 26),
-            0.55,
-        ),
-        (
-            "M1U1I1E0",
-            _sample("M1U1I1E0", "once", 0),
-            _sample("M1U1I1E0", "once", 160),
-            0.35,
-            _sample("M1U1I1E0", "once", 240),
-            0.35,
-        ),
+    held_controller = _controller(azimuth=20.0, elevation=6.0)
+    held, held_state = held_controller.apply(
+        source,
+        _sample("M1U0I1E0", "once", 160),
+        1.0,
+        touch_area="none",
     )
+    assert math.isclose(held[2], math.radians(20.0), abs_tol=1e-9)
+    assert math.isclose(held[0], math.radians(6.0), abs_tol=1e-9)
+    assert held_state["mode"] == "search-face-lock"
+
+
+def test_observation_actions_use_the_absolute_face_target_for_the_full_action():
     source = np.zeros(7)
-    source[2] = math.radians(0.25)
+    source[PITCH_INDEX] = math.radians(-7.0)
+    source[YAW_INDEX] = math.radians(-18.0)
+    samples = {
+        "M1U0I0E0": _sample("M1U0I0E0", "once", 20),
+        "M1U0I0E1": _sample("M1U0I0E1", "once", 20),
+        "M1U0I1E1": _sample("M1U0I1E1", "once", 20),
+        "M1U1I0E0": _sample("M1U1I0E0", "once", 20),
+        "M1U1I0E1": _sample("M1U1I0E1", "entry", 20, 63),
+        "M2U1I0E1": _sample("M2U1I0E1", "loop", 20, 37),
+    }
 
-    for code, scanning, returning, return_weight, held, held_weight in cases:
-        untouched, scan_state = _controller(
+    for code, sample in samples.items():
+        tracked, state = _controller(
             azimuth=20.0, elevation=8.0
-        ).apply(source, scanning, 1.0, touch_area="none")
-        np.testing.assert_allclose(untouched, source, err_msg=code)
-        assert scan_state["active"] is False, code
+        ).apply(source, sample, 1.0, touch_area="none")
+        assert state["active"] is True, code
+        assert state["mode"] == "observation-face", code
+        assert math.isclose(state["weight"], 1.0, abs_tol=1e-9), code
+        assert math.isclose(
+            tracked[PITCH_INDEX], math.radians(8.0), abs_tol=1e-9
+        ), code
+        assert math.isclose(
+            tracked[YAW_INDEX], math.radians(20.0), abs_tol=1e-9
+        ), code
 
-        for sample, expected_weight in (
-            (returning, return_weight),
-            (held, held_weight),
-        ):
-            locked, state = _controller(
-                azimuth=20.0, elevation=8.0
-            ).apply(source, sample, 1.0, touch_area="none")
-            assert state["active"] is True, code
-            assert math.isclose(
-                state["weight"], expected_weight, abs_tol=1e-6
-            ), code
-            assert source[2] < locked[2] < math.radians(20.0), code
+
+def test_observation_actions_keep_authored_motion_until_a_face_is_available():
+    source = np.linspace(-0.2, 0.2, 7)
+    samples = {
+        "M1U0I0E0": _sample("M1U0I0E0", "once", 20),
+        "M1U0I0E1": _sample("M1U0I0E1", "once", 20),
+        "M1U0I1E1": _sample("M1U0I1E1", "once", 20),
+        "M1U1I0E0": _sample("M1U1I0E0", "once", 20),
+        "M1U1I0E1": _sample("M1U1I0E1", "entry", 20, 63),
+        "M2U1I0E1": _sample("M2U1I0E1", "loop", 20, 37),
+    }
+
+    for code, sample in samples.items():
+        tracked, state = FaceAttentionController(
+            _config(), random_seed=7
+        ).apply(source, sample, 1.0, touch_area="none")
+        np.testing.assert_allclose(tracked, source, err_msg=code)
+        assert state["active"] is False, code
+        assert state["target_status"] == "unavailable", code
+
+
+def test_shy_initiation_preserves_look_away_then_locks_the_face_earlier():
+    source = np.zeros(7)
+    source[PITCH_INDEX] = math.radians(-6.0)
+    source[YAW_INDEX] = math.radians(-15.0)
+
+    away, away_state = _controller(azimuth=20.0, elevation=8.0).apply(
+        source,
+        _sample("M1U1I1E1", "once", 218, 401),
+        1.0,
+        touch_area="none",
+    )
+    np.testing.assert_allclose(away, source)
+    assert away_state["active"] is False
+
+    transition, transition_state = _controller(
+        azimuth=20.0, elevation=8.0
+    ).apply(
+        source,
+        _sample("M1U1I1E1", "once", 230, 401),
+        1.0,
+        touch_area="none",
+    )
+    assert 0.0 < transition_state["weight"] < 1.0
+    assert source[PITCH_INDEX] < transition[PITCH_INDEX] < math.radians(8.0)
+    assert source[YAW_INDEX] < transition[YAW_INDEX] < math.radians(20.0)
+
+    tracked, tracked_state = _controller(azimuth=20.0, elevation=8.0).apply(
+        source,
+        _sample("M1U1I1E1", "once", 240, 401),
+        1.0,
+        touch_area="none",
+    )
+    assert tracked_state["active"] is True
+    assert tracked_state["mode"] == "shy_initiation"
+    assert math.isclose(tracked_state["weight"], 1.0, abs_tol=1e-9)
+    assert math.isclose(tracked[PITCH_INDEX], math.radians(8.0), abs_tol=1e-9)
+    assert math.isclose(tracked[YAW_INDEX], math.radians(20.0), abs_tol=1e-9)
+
+
+def test_shy_peek_keeps_authored_look_away_and_low_weight_face_glances():
+    source = np.zeros(7)
+    source[PITCH_INDEX] = math.radians(-6.0)
+    source[YAW_INDEX] = math.radians(-15.0)
+
+    away, away_state = _controller(azimuth=20.0, elevation=8.0).apply(
+        source,
+        _sample("M1U1I1E0", "once", 0),
+        1.0,
+        touch_area="none",
+    )
+    np.testing.assert_allclose(away, source)
+    assert away_state["active"] is False
+
+    peek, peek_state = _controller(azimuth=20.0, elevation=8.0).apply(
+        source,
+        _sample("M1U1I1E0", "once", 18),
+        1.0,
+        touch_area="none",
+    )
+    assert peek_state["active"] is True
+    assert math.isclose(peek_state["weight"], 0.12, abs_tol=1e-9)
+    assert source[PITCH_INDEX] < peek[PITCH_INDEX] < math.radians(8.0)
+    assert source[YAW_INDEX] < peek[YAW_INDEX] < math.radians(20.0)
 
 
 def test_m1_tail_tracking_does_not_create_motion_without_a_motion_phase():
@@ -904,6 +1000,58 @@ def test_eye_gaze_environment_actions_follow_authored_head_pose():
         assert gaze["authored_yaw_degrees"] == -10.0
         assert gaze["authored_pitch_degrees"] == 8.0
         assert gaze["environment_action"] is True
+
+
+def test_expanded_observation_head_tracking_does_not_expand_pupil_face_lock():
+    source = np.zeros(7)
+    source[PITCH_INDEX] = math.radians(-7.0)
+    source[YAW_INDEX] = math.radians(-18.0)
+    cases = (
+        ("M1U0I0E0", "once", 20, 251),
+        ("M1U0I0E1", "once", 20, 251),
+        ("M1U1I0E0", "once", 20, 251),
+        ("M1U1I0E1", "entry", 20, 63),
+        ("M1U1I1E1", "once", 240, 401),
+        ("M2U1I0E1", "loop", 20, 37),
+    )
+
+    for code, phase, frame, frame_count in cases:
+        sample = _gaze_sample(
+            code, pitch_degrees=-7.0, yaw_degrees=-18.0, phase=phase
+        )
+        sample.update(frame=frame, frame_count=frame_count)
+        tracked, state = _controller(
+            azimuth=20.0, elevation=8.0
+        ).apply(source, sample, 1.0, touch_area="none")
+        gaze = EyeGazeController(_config()).update(state, sample)
+
+        assert state["active"] is True, code
+        assert not np.allclose(
+            tracked[[PITCH_INDEX, YAW_INDEX]],
+            source[[PITCH_INDEX, YAW_INDEX]],
+        )
+        assert state["gaze_active"] is False, code
+        assert state["gaze_weight"] == 0.0, code
+        assert gaze["source"] == "authored", code
+
+
+def test_gentle_search_head_stays_locked_after_search_without_extending_gaze():
+    source = np.zeros(7)
+    sample = _gaze_sample(
+        "M1U0I1E0", pitch_degrees=0.0, yaw_degrees=0.0
+    )
+    sample.update(frame=160, frame_count=251)
+
+    tracked, state = _controller(
+        azimuth=20.0, elevation=8.0
+    ).apply(source, sample, 1.0, touch_area="none")
+    gaze = EyeGazeController(_config()).update(state, sample)
+
+    assert math.isclose(tracked[PITCH_INDEX], math.radians(8.0), abs_tol=1e-9)
+    assert math.isclose(tracked[YAW_INDEX], math.radians(20.0), abs_tol=1e-9)
+    assert state["mode"] == "search-face-lock"
+    assert state["gaze_active"] is False
+    assert gaze["source"] == "authored"
 
 
 def test_eye_gaze_non_environment_actions_remain_centred():
@@ -1174,5 +1322,6 @@ def test_physical_output_wires_live_perception_through_face_attention():
     assert "FaceAttentionController" in source
     assert "update_from_perception" in source
     assert "face_attention.apply" in source
-    assert "face_attention.commit_output_pose(interaction_joints, started)" in source
-    assert "player.commit_output_pose" in source
+    assert "head_velocity_limiter.apply" in source
+    assert "face_attention.commit_output_pose(limited_joints, started)" in source
+    assert "player.commit_output_pose(limited_joints, started)" in source

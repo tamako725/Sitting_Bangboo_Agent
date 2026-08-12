@@ -13,42 +13,307 @@ MAX98357A 真机音频的独占播放、DMA 自动恢复和 systemd 部署见
 | [`Agent/`](./Agent/README.md) | B/C/D 感知、0.3.0规则决策、可选用户陪伴/好感度、7轴输出和只读状态 API |
 | [`仿真/`](./仿真/README.md) | 显示 Agent 输出，并提供 D 线触摸热点的 ROS2 联调页面 |
 
-## 快速使用
+## Orin、树莓派与端口拓扑
 
-默认启动整套项目：
+生产部署使用 Orin `192.168.50.1/24` 和树莓派 `192.168.50.2/24` 的直连以太网。
+视频、视觉结果和语音结果是三条相互独立的链路：
 
-~~~bash
-./start_all.sh              # 安全仿真模式
-./start_all.sh hardware     # 真机模式
-~~~
+| 方向 | 内容 | 传输与端口 |
+|---|---|---|
+| 树莓派 → Orin | CSI 原始视频 | H.264/MPEG-TS/UDP，Orin `192.168.50.1:5000` |
+| Orin → 树莓派 | B线结构化视觉结果 | Orin本机 `127.0.0.1:18765` 经SSH本地转发到Pi `127.0.0.1:8878` |
+| Orin → 树莓派 | C线结构化语音结果 | 直连HTTP，Pi `192.168.50.2:8879`，不走SSH隧道 |
+| 树莓派 → Orin | 网页中的Orin推理画面 | Pi访问Orin `http://192.168.50.1:8878/api/v1/vision-stream` |
+| 浏览器 → 树莓派 | 状态、表情与仿真页面 | HTTP `http://<树莓派IP>:8890` |
 
-当前树莓派部署不启动本地 `camera_node` 或 `esp32_serial_node`。CSI摄像头由
-`bangboo-video-stream.service` 独占，以H.264/MPEG-TS/UDP、640×480@20 FPS、
-`pkt_size=1316`发送到Orin `192.168.50.1:5000`；Agent的B线只读取Orin回传的结构化结果。
-无参数的安全模式启动远程B/C线接收、D线网页触摸、Agent决策、软件输出和网页服务，
-但不启动实体电机。真机机身和耳朵只在显式传入 `hardware` 时启用。
+Pi 的 `8878` 只监听回环地址，不能直接暴露给网络；所以视觉POST必须走SSH转发。
+Pi 的远程语音接收器单独绑定直连地址 `192.168.50.2:8879`。两条POST链路分别使用
+`BANGBOO_VISION_TOKEN` 和 `BANGBOO_AUDIO_TOKEN`，不要复用Token，也不要把Token提交到Git。
 
-启动脚本从 `~/.config/bangboo-agent/vision.env` 加载 `BANGBOO_VISION_TOKEN`，并在视频
-推流未运行时自动启动对应user service。Agent API仅监听 `127.0.0.1:8878`，Orin应通过
-SSH隧道访问。真机启动完成前会确认DM、耳朵、机身和Agent输出节点存在，并确认camera与
-ESP32节点不存在；检查失败会自动停止本次启动链。
+## 首次部署
 
-总启动脚本会在表情服务就绪后，使用独立 Firefox 窗口以 kiosk 全屏模式打开
-<http://127.0.0.1:8890/expression.html>。执行 ./stop_all.sh 会同时关闭该窗口；
-无图形界面运行时可设置 BANGBOO_NO_BROWSER=1 禁用自动打开。
+### 1. 拉取指定分支
 
-同一局域网的远程浏览器可访问 `http://<树莓派IP>:8890/`，纯表情页为
-`http://<树莓派IP>:8890/expression.html`。停止整套项目：
+在树莓派执行：
 
 ```bash
+cd /home/onana/Desktop
+git clone --branch agent/remote-audio-vision-pipeline \
+  git@github.com:OnanaRobotics-MMAgent/Sitting_Bangboo_Agent.git
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
+git lfs install
+git lfs pull
+```
+
+已有目录更新时执行：
+
+```bash
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
+git switch agent/remote-audio-vision-pipeline
+git pull --ff-only origin agent/remote-audio-vision-pipeline
+git lfs pull
+```
+
+### 2. 配置直连网卡
+
+下面命令设置的是本次开机的地址；`<ORIN直连网卡>` 替换为Orin实际网卡名。正式部署
+应再通过NetworkManager或netplan把地址持久化。
+
+树莓派：
+
+```bash
+sudo ip link set eth0 up
+sudo ip address replace 192.168.50.2/24 dev eth0
+ping -c 3 192.168.50.1
+```
+
+Orin：
+
+```bash
+ip -br link
+sudo ip link set <ORIN直连网卡> up
+sudo ip address replace 192.168.50.1/24 dev <ORIN直连网卡>
+ping -c 3 192.168.50.2
+```
+
+### 3. 创建视觉和语音Token
+
+先在树莓派创建两个独立Token文件：
+
+```bash
+install -d -m 700 ~/.config/bangboo-agent ~/.config/bangboo
+VISION_TOKEN="$(openssl rand -hex 32)"
+AUDIO_TOKEN="$(openssl rand -hex 32)"
+printf 'BANGBOO_VISION_TOKEN=%s\n' "$VISION_TOKEN" \
+  > ~/.config/bangboo-agent/vision.env
+printf 'BANGBOO_AUDIO_TOKEN=%s\n' "$AUDIO_TOKEN" \
+  > ~/.config/bangboo/audio.env
+chmod 600 ~/.config/bangboo-agent/vision.env ~/.config/bangboo/audio.env
+unset VISION_TOKEN AUDIO_TOKEN
+```
+
+用安全方式把两个文件复制到Orin相同路径。先在Orin创建目录：
+
+```bash
+# 在Orin执行
+install -d -m 700 ~/.config/bangboo-agent ~/.config/bangboo
+```
+
+再从树莓派复制；`<ORIN用户>`替换为Orin登录用户名：
+
+```bash
+# 在树莓派执行
+scp ~/.config/bangboo-agent/vision.env \
+  <ORIN用户>@192.168.50.1:~/.config/bangboo-agent/vision.env
+scp ~/.config/bangboo/audio.env \
+  <ORIN用户>@192.168.50.1:~/.config/bangboo/audio.env
+```
+
+最后回到Orin确认权限：
+
+```bash
+chmod 600 ~/.config/bangboo-agent/vision.env ~/.config/bangboo/audio.env
+```
+
+### 4. 准备Agent、ROS和网页
+
+```bash
+cd /home/onana/Desktop/Sitting_Bangboo_Agent/Agent
+uv sync --extra test
+
+cd /home/onana/Desktop/Sitting_Bangboo_Agent/ROS
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --packages-select bangboo_body
+
+cd /home/onana/Desktop/Sitting_Bangboo_Agent/仿真
+npm install
+npm run build
+```
+
+## 建立Orin↔树莓派音视频桥
+
+### 1. Pi到Orin视频UDP桥
+
+树莓派上的 `bangboo-video-stream.service` 独占CSI摄像头，执行链为
+`rpicam-vid → ffmpeg/libx264 → MPEG-TS/UDP`，参数固定为640×480、20 FPS、
+`pkt_size=1316`，目标为 `192.168.50.1:5000`。
+
+首次部署先安装仓库内已验证的脚本和user service：
+
+```bash
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
+sudo apt install ffmpeg
+./deploy/install_video_stream_service.sh
+```
+
+后续直接使用systemd管理：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now bangboo-video-stream.service
+systemctl --user status bangboo-video-stream.service --no-pager -l
+journalctl --user -u bangboo-video-stream.service -f
+```
+
+`start_all.sh` 检测到服务未运行时也会自动启动它。Orin视觉程序必须在UDP 5000端口
+接收MPEG-TS/H.264；调试时可先停掉会占用5000端口的视觉程序，再用以下命令验流：
+
+```bash
+# 仅在Orin诊断视频，不要与正式视觉接收程序同时运行
+ffprobe -v error -show_streams \
+  'udp://0.0.0.0:5000?fifo_size=1000000&overrun_nonfatal=1'
+```
+
+### 2. Orin到Pi视觉结果SSH桥
+
+先启动Pi Agent或完整项目，使Pi本机 `127.0.0.1:8878` 可用。然后在Orin保持下面的
+SSH进程运行：
+
+```bash
+ssh -NT \
+  -L 127.0.0.1:18765:127.0.0.1:8878 \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 \
+  -o ServerAliveCountMax=3 \
+  onana@192.168.50.2
+```
+
+Orin视觉发送端使用：
+
+```text
+POST http://127.0.0.1:18765/api/v1/perception/vision
+Authorization: Bearer <BANGBOO_VISION_TOKEN>
+```
+
+同一Orin视觉服务还应启用API，监听 `0.0.0.0:8878`，供Pi网页读取
+`/api/v1/vision-stream`；启动Orin视觉Agent时不能传 `--no-api`。
+
+### 3. Orin到Pi语音结果直连桥
+
+语音在Orin完成16 kHz采集、VAD、ASR、热词和语义分类，网络上只发送结构化结果，
+不发送PCM。Orin语音发送端使用：
+
+```text
+POST http://192.168.50.2:8879/api/v1/perception/audio
+Authorization: Bearer <BANGBOO_AUDIO_TOKEN>
+```
+
+此链路不使用 `18766`，也不建立第二条SSH隧道。每次Orin进程启动应生成新的
+`session_id`，同一会话内的 `sequence` 必须严格递增。
+
+## 树莓派设置CAN0
+
+当前CAN适配器为CANable/SLCAN，CAN速率 `-s8` 即1 Mbps，串口速率1 Mbps。
+先安装工具并用项目脚本自动识别 `/dev/serial/by-id`：
+
+```bash
+sudo apt install can-utils
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
+sudo /usr/bin/python3 ROS/src/bangboo_body/scripts/bangboo_usb_autoconnect.py \
+  --can-interface can0 \
+  --slcan-speed=-s8 \
+  --uart-speed 1000000 \
+  --chmod 666
+```
+
+确认CAN0已经UP；真机启动脚本只检查这个状态，不会替你创建接口：
+
+```bash
+ip -details link show can0
+candump can0
+```
+
+`candump`用于现场诊断，确认有报文后按 `Ctrl+C` 退出，再启动完整项目，避免长时间占用终端。
+
+## 完整启动顺序
+
+### Orin终端
+
+1. 确认 `192.168.50.1` 已配置并能ping通Pi。
+2. 启动监听UDP 5000的视觉推理程序，并让它的API监听 `0.0.0.0:8878`。
+3. 启动语音识别/发送程序，目标为Pi `192.168.50.2:8879`。
+4. 启动并保持前述SSH `18765 → Pi 8878` 隧道。
+
+Orin感知程序属于独立工程，本仓库不包含它的入口脚本；其发送端必须严格使用上面列出的
+三个端口和两个Token文件。不要用 `ffprobe`/`ffplay` 与正式视觉程序同时监听UDP 5000。
+
+### 树莓派终端1：打开目录并启动
+
+真机启动前确认机械空间、急停、CAN0和耳朵串口安全：
+
+```bash
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
+ip link show can0
+systemctl --user status bangboo-video-stream.service --no-pager
+./start_all.sh hardware
+```
+
+真机模式会启动DM机身节点、四轴耳朵节点、Agent、GPIO触觉、动作音频、网页仿真与
+Firefox表情页；不会启动本地 `camera_node` 或 `esp32_serial_node`。GPIO6映射左脸，
+GPIO27（物理针脚13）映射右脸，内部上拉、低电平有效。
+
+只做安全联调、不向实体电机下发动作：
+
+```bash
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
+./start_all.sh
+```
+
+无桌面环境时禁用Firefox自动启动：
+
+```bash
+BANGBOO_NO_BROWSER=1 ./start_all.sh hardware
+```
+
+### 树莓派终端2：运行检查
+
+```bash
+curl -fsS http://127.0.0.1:8878/healthz | python3 -m json.tool
+curl -fsS http://192.168.50.2:8879/healthz | python3 -m json.tool
+curl -fsS http://192.168.50.1:8878/healthz | python3 -m json.tool
+systemctl --user is-active bangboo-video-stream.service
+ss -ltnp | grep -E ':8878|:8879|:8890'
+source /opt/ros/jazzy/setup.bash
+source /home/onana/Desktop/Sitting_Bangboo_Agent/ROS/install/setup.bash
+ros2 node list
+```
+
+结构化结果快照和日志：
+
+```bash
+python3 -m json.tool Agent/runtime/remote_vision_snapshot.json
+python3 -m json.tool Agent/runtime/remote_audio_snapshot.json
+tail -f runtime/logs/agent.log runtime/logs/ros.log runtime/logs/simulation.log
+```
+
+网页入口：
+
+- 本机总览：<http://127.0.0.1:8890/>
+- 本机纯表情：<http://127.0.0.1:8890/expression.html>
+- 远程浏览器：`http://<树莓派局域网IP>:8890/`
+
+## 关闭顺序
+
+在树莓派另一个终端关闭完整项目：
+
+```bash
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
 ./stop_all.sh
 ```
 
-Orin发送端保持使用经SSH转发的地址：
+该命令关闭ROS、Agent、网页仿真、Firefox和动作音频，但有意保留 `can0` 与Pi到Orin
+视频推流。需要彻底停止通信和CAN时再执行：
 
-```text
-http://127.0.0.1:18765/api/v1/perception/vision
+```bash
+systemctl --user stop bangboo-video-stream.service
+sudo ip link set can0 down
+sudo pkill -f 'slcand.*can0'
 ```
+
+最后在Orin停止视觉/语音进程，并对SSH隧道按 `Ctrl+C`。如果隧道以systemd运行，使用
+对应服务的 `systemctl --user stop <服务名>`，不要用模糊的全局 `pkill ssh`。
+
+## 独立开发入口
 
 动作审阅：
 
@@ -58,28 +323,29 @@ npm install
 npm run dev                 # http://127.0.0.1:5173
 ```
 
-只运行 Agent 软件链和 API：
+只运行树莓派Agent软件链和API：
 
 ```bash
 cd Agent
-./start.sh                  # API: http://127.0.0.1:8878
+./start.sh --no-camera       # API: http://127.0.0.1:8878
 ```
 
-完整网页联调需两个终端：
+完整网页联调需两个终端并使用相同ROS Domain：
 
 ```bash
-# 终端 1
+# 终端1
 cd Agent
 ROS_DOMAIN_ID=77 ./start.sh --enable-hardware --physical-simulation
 
-# 终端 2
+# 终端2
 cd 仿真
 npm install
 npm run build
 ROS_DOMAIN_ID=77 ./start.sh  # http://127.0.0.1:8890
 ```
 
-`--enable-hardware` 会发布真实 ROS2 输出topic。联调前请确认实体执行器已断开，或机械空间与急停状态安全。
+`--enable-hardware` 会发布真实ROS2输出topic。联调前请确认实体执行器已断开，或机械空间、
+限位和急停状态安全。
 
 ## 校验
 

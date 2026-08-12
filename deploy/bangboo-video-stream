@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# IMX219 raw frames -> low-latency H.264 -> MPEG-TS -> Orin wired UDP input.
+rpicam-vid \
+    --camera 0 \
+    --timeout 0 \
+    --width 640 \
+    --height 480 \
+    --framerate 20 \
+    --codec yuv420 \
+    --flush \
+    --nopreview \
+    --output - \
+| ffmpeg \
+    -hide_banner \
+    -loglevel warning \
+    -f rawvideo \
+    -pixel_format yuv420p \
+    -video_size 640x480 \
+    -framerate 20 \
+    -i pipe:0 \
+    -an \
+    -c:v libx264 \
+    -preset ultrafast \
+    -tune zerolatency \
+    -profile:v baseline \
+    -level:v 3.0 \
+    -pix_fmt yuv420p \
+    -r 20 \
+    -g 20 \
+    -keyint_min 20 \
+    -sc_threshold 0 \
+    -b:v 1500k \
+    -maxrate 1500k \
+    -bufsize 3000k \
+    -mpegts_flags +resend_headers \
+    -muxdelay 0 \
+    -muxpreload 0 \
+    -flush_packets 1 \
+    -f mpegts \
+    'udp://192.168.50.1:5000?pkt_size=1316'

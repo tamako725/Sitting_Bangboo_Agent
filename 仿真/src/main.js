@@ -7,18 +7,28 @@ import { FaceTargetOverlay } from './face-target-overlay.js';
 import './styles.css';
 
 const JOINTS = ['pitch_link', 'roll_link', 'yaw_link', 'leftear_pitch_link', 'leftear_roll_link', 'rightear_pitch_link', 'rightear_roll_link'];
+const URDF_JOINTS = Object.freeze({
+  pitch_link: 'neck_pitch_1',
+  roll_link: 'neck_row_2',
+  yaw_link: 'neck_yaw_3',
+  leftear_pitch_link: 'ear_left_pitch_7',
+  leftear_roll_link: 'ear_left_row_6',
+  rightear_pitch_link: 'ear_right_pitch4',
+  rightear_roll_link: 'ear_right_row_5',
+});
 const LABELS = ['头俯仰', '头横滚', '头偏航', '左耳俯仰', '左耳横滚', '右耳俯仰', '右耳横滚'];
+const MODEL_GROUND_Y = -0.193;
 const TOUCH_AREA_INFO = {
-  cheek_left: { label: '左侧脸', link: 'yaw_link', position: [0.050, 0.094, 0.030], scale: [0.020, 0.012, 0.029] },
-  cheek_right: { label: '右侧脸', link: 'yaw_link', position: [0.050, -0.094, 0.030], scale: [0.020, 0.012, 0.029] },
-  head_top: { label: '头顶', link: 'yaw_link', position: [0.010, 0, 0.089], scale: [0.034, 0.034, 0.011] },
-  head_back_left: { label: '左后脑勺', link: 'yaw_link', position: [-0.074, 0.025, 0.035], scale: [0.011, 0.020, 0.035] },
-  head_back_right: { label: '右后脑勺', link: 'yaw_link', position: [-0.074, -0.025, 0.035], scale: [0.011, 0.020, 0.035] },
-  belly: { label: '肚子', force: true, link: 'base_link', position: [0.101, -0.010, -0.005], scale: [0.010, 0.055, 0.044] },
-  butt_left: { label: '左屁股', link: 'base_link', position: [-0.101, 0.042, -0.025], scale: [0.010, 0.033, 0.026] },
-  butt_right: { label: '右屁股', link: 'base_link', position: [-0.101, -0.042, -0.025], scale: [0.010, 0.033, 0.026] },
-  hand_left: { label: '左手', link: 'base_link', position: [0.012, 0.126, -0.006], scale: [0.029, 0.011, 0.038] },
-  hand_right: { label: '右手', link: 'base_link', position: [0.012, -0.126, -0.006], scale: [0.029, 0.011, 0.038] },
+  cheek_left: { label: '左侧脸', link: 'neck_yaw_3', position: [-0.105, 0.040, 0.030], scale: [0.012, 0.020, 0.029] },
+  cheek_right: { label: '右侧脸', link: 'neck_yaw_3', position: [0.105, 0.040, 0.030], scale: [0.012, 0.020, 0.029] },
+  head_top: { label: '头顶', link: 'neck_yaw_3', position: [0, 0, 0.120], scale: [0.034, 0.034, 0.011] },
+  head_back_left: { label: '左后脑勺', link: 'neck_yaw_3', position: [-0.030, -0.105, 0.035], scale: [0.020, 0.011, 0.035] },
+  head_back_right: { label: '右后脑勺', link: 'neck_yaw_3', position: [0.030, -0.105, 0.035], scale: [0.020, 0.011, 0.035] },
+  belly: { label: '肚子', force: true, link: 'base_link', position: [0, 0.130, -0.070], scale: [0.055, 0.010, 0.044] },
+  butt_left: { label: '左屁股', link: 'base_link', position: [-0.055, -0.125, -0.110], scale: [0.033, 0.010, 0.026] },
+  butt_right: { label: '右屁股', link: 'base_link', position: [0.055, -0.125, -0.110], scale: [0.033, 0.010, 0.026] },
+  hand_left: { label: '左手', link: 'base_link', position: [-0.190, 0, -0.060], scale: [0.011, 0.029, 0.038] },
+  hand_right: { label: '右手', link: 'base_link', position: [0.190, 0, -0.060], scale: [0.011, 0.029, 0.038] },
 };
 const FORCE_TOUCH_AREAS = new Set(Object.entries(TOUCH_AREA_INFO).filter(([, info]) => info.force).map(([area]) => area));
 const touchAreaLabel = (area) => TOUCH_AREA_INFO[area]?.label ?? (area === 'none' ? '无' : String(area ?? '—'));
@@ -80,13 +90,15 @@ class Viewer {
     this.lastTime = performance.now();
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.4));
     $('viewport').append(this.renderer.domElement);
-    this.camera.position.set(0.62, 0.34, 0.72);
-    this.controls.target.set(0.08, 0.12, 0);
+    this.camera.position.set(0.50, 0.28, -0.72);
+    this.controls.target.set(0, 0.07, 0);
     this.controls.enableDamping = true;
     this.scene.add(new THREE.HemisphereLight(0xe6f7ff, 0x1b2830, 2.5));
     const key = new THREE.DirectionalLight(0xffffff, 2.8);
     key.position.set(0.6, 0.8, 0.5);
-    this.scene.add(key, new THREE.GridHelper(1.2, 24, 0x33515d, 0x17262d));
+    const grid = new THREE.GridHelper(1.2, 24, 0x33515d, 0x17262d);
+    grid.position.y = MODEL_GROUND_Y;
+    this.scene.add(key, grid);
     new ResizeObserver(() => this.resize()).observe($('viewport'));
     this.animate();
   }
@@ -177,8 +189,8 @@ class Viewer {
     if (Array.isArray(values) && values.length === 7) this.targets.set(values.map(Number));
   }
 
-  setFaceTarget(observation) {
-    this.faceTargetOverlay.observe(observation);
+  setFaceTarget(observation, tracking) {
+    this.faceTargetOverlay.observe(observation, tracking);
   }
 
   resize() {
@@ -197,7 +209,7 @@ class Viewer {
     const blend = 1 - Math.exp(-dt / 0.045);
     if (this.robot) JOINTS.forEach((name, index) => {
       this.current[index] += (this.targets[index] - this.current[index]) * blend;
-      this.robot.setJointValue(name, this.current[index]);
+      this.robot.setJointValue(URDF_JOINTS[name], this.current[index]);
     });
     this.faceTargetOverlay.animate(now, dt);
     this.controls.update();
@@ -528,12 +540,20 @@ function renderIdentity(identity) {
   }
 }
 
-function renderVision(perception) {
+function renderVision(perception, transport) {
   const line = perception?.lines?.B;
   const data = lineData(perception, 'B');
   const meta = data.meta ?? {};
-  const kind = meta.status === 'ok' && line?.available ? 'ok' : meta.status === 'reconnecting' ? 'bad' : 'waiting';
-  setStatus($('vision-status'), meta.status === 'ok' ? `设备 ${shown(data.device)}` : shown(meta.status, '等待输入'), kind);
+  const streamFresh = Boolean(transport?.fresh);
+  const streamSource = transport?.source === 'mjpeg_stream'
+    ? 'Orin MJPEG 实时流'
+    : transport?.source === 'jpeg_frame' ? 'Orin 单帧回退' : '等待 Orin 视频';
+  const kind = streamFresh ? 'ok' : transport?.error ? 'bad' : 'waiting';
+  setStatus($('vision-status'), streamSource, kind);
+  const age = Number.isFinite(Number(transport?.age_seconds))
+    ? `${Number(transport.age_seconds).toFixed(2)}s`
+    : '—';
+  $('vision-transport').textContent = `上源：${shown(transport?.upstream, '192.168.50.1:8878')} · ${streamSource} · 帧龄 ${age}`;
   $('vision-person').textContent = yesNo(data.person_present);
   $('vision-primary').textContent = yesNo(data.primary_user_detected);
   $('vision-eye').textContent = yesNo(data.eye_contact);
@@ -541,11 +561,14 @@ function renderVision(perception) {
   $('vision-distance').textContent = shown(data.distance_level);
   $('vision-confidence').textContent = fixed(data.confidence, 3);
   renderIdentity(data.identity);
-  if (meta.status === 'ok' && line?.available) {
+  if (streamFresh) {
     $('vision-placeholder').hidden = true;
     $('vision-image').classList.add('visible');
   } else {
     $('vision-placeholder').hidden = false;
+    $('vision-placeholder').textContent = transport?.error
+      ? 'Orin 视觉 API 不可用，正在重试 MJPEG 和单帧 JPEG'
+      : '正在连接 Orin 视觉推理流…';
   }
 }
 
@@ -762,20 +785,21 @@ function render(state) {
   viewer.setTargets(state.targets);
   (state.targets ?? []).forEach((value, index) => { const el = $(`joint-${index}`); if (el) el.textContent = `${(value * 180 / Math.PI).toFixed(1)}°`; });
   const agent = state.agent ?? {};
+  const output = agent.output ?? {};
   const visionLine = agent.perception?.lines?.B;
   viewer.setFaceTarget(
     visionLine?.available && !visionLine?.stale
       ? visionLine.data?.face_target_screen
       : null,
+    output.face_tracking,
   );
-  renderVision(agent.perception);
+  renderVision(agent.perception, state.vision_proxy);
   renderSpeech(agent.perception);
   renderTouch(state.touch_input, agent.perception);
   renderDecision(agent.decision, agent.perception);
   renderChannels(state.channels);
   earTrackingChart.update(state);
   renderMedia(state);
-  const output = agent.output ?? {};
   const targetSource = state.target_source === 'agent_api_fallback' ? 'Agent API兜底' : 'ROS2';
   const environmentMotion = output.environment_motion;
   const variation = environmentMotion?.active

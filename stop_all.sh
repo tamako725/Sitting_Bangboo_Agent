@@ -6,6 +6,15 @@ source "$ROOT/ROS/install/setup.bash"
 set -u
 PID_DIR="$ROOT/runtime/pids"
 
+# Disable and stop the legacy Restart=always user service as well as
+# PID-tracked launcher children, keeping this script as the single shutdown
+# entry point and preventing the Agent from returning at the next login.
+if systemctl --user is-enabled --quiet bangboo-agent.service 2>/dev/null; then
+  systemctl --user disable --now bangboo-agent.service
+elif systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+  systemctl --user stop bangboo-agent.service
+fi
+
 project_ros_process_pids() {
   local proc pid executable
   for proc in /proc/[0-9]*; do

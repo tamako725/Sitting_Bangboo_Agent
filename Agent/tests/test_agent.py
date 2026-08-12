@@ -891,7 +891,7 @@ def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
     assert config["face_tracking"]["max_yaw_speed_degrees_per_second"] == 45.0
     assert config["face_tracking"]["max_pitch_speed_degrees_per_second"] == 30.0
     assert config["face_tracking"]["max_yaw_degrees"] == 20.0
-    assert config["face_tracking"]["max_blended_yaw_degrees"] == 15.0
+    assert config["face_tracking"]["max_blended_yaw_degrees"] == 20.0
 
 
 def test_gaze_ros_stream_republishes_current_and_zero_offsets():
@@ -995,9 +995,9 @@ def test_ros2_output_leaves_signals_to_supervisor():
 def test_physical_output_order_signs_units_and_limits():
     joints = np.array([0.2, -0.3, 0.4, 0.1, -0.2, 0.3, -0.2])
     result = physical_targets(joints, 0.08)
-    assert result["body_payload"] == "-0.261799 0.300000 -0.200000"
+    assert result["body_payload"] == "-0.349066 0.300000 -0.200000"
     positive_yaw = physical_targets(np.array([0, 0, -1.0, 0, 0, 0, 0]), 0.08)
-    assert positive_yaw["body_payload"].startswith("0.261799 ")
+    assert positive_yaw["body_payload"].startswith("0.349066 ")
     assert math.isclose(result["ears"]["left_pitch"], -3.31 - math.degrees(0.1))
     assert math.isclose(result["ears"]["left_roll"], 0.09 - math.degrees(0.2))
     assert math.isclose(result["ears"]["right_pitch"], -5.80 + math.degrees(0.3))
@@ -1208,6 +1208,18 @@ def test_simulation_physical_packet_is_static_and_runtime_override_is_non_mutati
     assert original["physical_input"]["backend"] == "disabled"
     assert simulated["physical_input"]["backend"] == "ros2_simulation"
     assert simulated["physical_input"]["publish_fps"] == 20.0
+    gpio = with_runtime_overrides(original, physical_gpio=True)
+    assert gpio["physical_input"]["backend"] == "raspberry_pi_gpio"
+    assert gpio["physical_input"]["publish_fps"] == 50.0
+    assert gpio["physical_input"]["gpio_areas"]["6"] == "cheek_left"
+    assert gpio["physical_input"]["gpio_areas"]["27"] == "cheek_right"
+    combined = with_runtime_overrides(
+        original, physical_simulation=True, physical_gpio=True
+    )
+    assert combined["physical_input"]["backend"] == (
+        "raspberry_pi_gpio_and_ros2_simulation"
+    )
+    assert combined["physical_input"]["publish_fps"] == 50.0
 
 
 def test_eui_pursuit_is_stable_across_update_rates():

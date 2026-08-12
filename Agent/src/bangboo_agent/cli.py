@@ -231,8 +231,6 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(args.config)
 
     if args.command == "run":
-        if args.physical_simulation and args.physical_gpio:
-            parser.error("--physical-simulation and --physical-gpio are mutually exclusive")
         try:
             config = with_runtime_overrides(
                 config,

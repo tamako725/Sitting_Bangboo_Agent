@@ -545,21 +545,20 @@ public:
     target_log_period_ms_ = std::max(100, target_log_period_ms_);
     restore_position_mode_ = declare_parameter<bool>("restore_position_mode", true);
     max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
-      declare_parameter<int64_t>("max_current_raw", 350), 1, 2047));
-    enable_stall_protection_ = declare_parameter<bool>("enable_stall_protection", true);
-    stall_position_error_deg_ = std::max(
-      0.1, declare_parameter<double>("stall_position_error_deg", 3.0));
-    stall_speed_threshold_deg_s_ = std::max(
-      0.0, declare_parameter<double>("stall_speed_threshold_deg_s", 1.0));
-    stall_current_threshold_raw_ = static_cast<int>(std::clamp<int64_t>(
-      declare_parameter<int64_t>("stall_current_threshold_raw", 250), 1, 2047));
-    stall_duration_seconds_ = std::clamp(
-      declare_parameter<double>("stall_duration_seconds", 0.4), 0.3, 0.5);
+      declare_parameter<int64_t>("max_current_raw", 900), 1, 2047));
+    enable_overcurrent_protection_ = declare_parameter<bool>(
+      "enable_overcurrent_protection", true);
+    overcurrent_threshold_raw_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("overcurrent_threshold_raw", 350), 1, 2047));
+    overcurrent_duration_seconds_ = std::max(
+      0.1, declare_parameter<double>("overcurrent_duration_seconds", 1.0));
+    overcurrent_limit_raw_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("overcurrent_limit_raw", 350), 1, max_current_raw_));
     startup_home_max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
-      declare_parameter<int64_t>("startup_home_max_current_raw", 350), 1,
+      declare_parameter<int64_t>("startup_home_max_current_raw", 900), 1,
       max_current_raw_));
     startup_home_retry_max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
-      declare_parameter<int64_t>("startup_home_retry_max_current_raw", 350), 1,
+      declare_parameter<int64_t>("startup_home_retry_max_current_raw", 900), 1,
       startup_home_max_current_raw_));
     command_timeout_seconds_ = std::max(0.1,
       declare_parameter<double>("command_timeout_seconds", 1.5));
@@ -787,11 +786,13 @@ private:
       bus_->write_word(axis.servo_id, kGoalCurrentAddress, encode_signed_15(0));
       bus_->write_byte(axis.servo_id, kTorqueEnableAddress, 1);
     }
-    stall_condition_active_.fill(false);
+    overcurrent_condition_active_.fill(false);
+    current_limit_active_.fill(false);
     serial_recovery_hold_active_.store(false);
     serial_hold_resume_startup_home_.store(false);
     armed_.store(true);
     std::lock_guard<std::mutex> lock(state_mutex_);
+    current_limit_active_status_.fill(false);
     mode_ = "TRACKING";
   }
 
@@ -802,7 +803,8 @@ private:
     startup_homing_.store(false);
     serial_recovery_hold_active_.store(false);
     serial_hold_resume_startup_home_.store(false);
-    stall_condition_active_.fill(false);
+    overcurrent_condition_active_.fill(false);
+    current_limit_active_.fill(false);
     if (!bus_) {
       return;
     }
@@ -826,6 +828,7 @@ private:
       } catch (...) {}
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
+    current_limit_active_status_.fill(false);
     if (mode_ != "ERROR") {mode_ = "IDLE";}
   }
 
@@ -941,44 +944,46 @@ private:
     return current;
   }
 
-  void check_stall_protection(
+  void update_overcurrent_protection(
     const std::array<ServoState, 4> & states,
-    const std::array<Setpoint, 4> & setpoints,
     std::chrono::steady_clock::time_point now)
   {
-    if (!enable_stall_protection_) {
-      stall_condition_active_.fill(false);
+    if (!enable_overcurrent_protection_) {
+      overcurrent_condition_active_.fill(false);
+      current_limit_active_.fill(false);
       return;
     }
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       if (!axes_[i].enabled) {
-        stall_condition_active_[i] = false;
+        overcurrent_condition_active_[i] = false;
+        current_limit_active_[i] = false;
         continue;
       }
-      const double position_error_deg = setpoints[i].angle_deg - states[i].angle_deg;
-      const bool stall_condition =
-        std::abs(position_error_deg) > stall_position_error_deg_ &&
-        std::abs(states[i].speed_deg_s) < stall_speed_threshold_deg_s_ &&
-        std::abs(states[i].present_current) > stall_current_threshold_raw_;
-      if (!stall_condition) {
-        stall_condition_active_[i] = false;
+      if (current_limit_active_[i]) {
         continue;
       }
-      if (!stall_condition_active_[i]) {
-        stall_condition_active_[i] = true;
-        stall_condition_since_[i] = now;
+      const bool overcurrent =
+        std::abs(states[i].present_current) > overcurrent_threshold_raw_;
+      if (!overcurrent) {
+        overcurrent_condition_active_[i] = false;
         continue;
       }
-      const double stalled_seconds = std::chrono::duration<double>(
-        now - stall_condition_since_[i]).count();
-      if (stalled_seconds >= stall_duration_seconds_) {
-        std::ostringstream message;
-        message << std::fixed << std::setprecision(2) <<
-          "ear stall protection: axis=" << axes_[i].name <<
-          " error=" << position_error_deg << "deg speed=" << states[i].speed_deg_s <<
-          "deg/s feedback_current=" << states[i].present_current <<
-          "mA duration=" << stalled_seconds << "s";
-        throw std::runtime_error(message.str());
+      if (!overcurrent_condition_active_[i]) {
+        overcurrent_condition_active_[i] = true;
+        overcurrent_condition_since_[i] = now;
+        continue;
+      }
+      const double overcurrent_seconds = std::chrono::duration<double>(
+        now - overcurrent_condition_since_[i]).count();
+      if (overcurrent_seconds >= overcurrent_duration_seconds_) {
+        current_limit_active_[i] = true;
+        overcurrent_condition_active_[i] = false;
+        RCLCPP_WARN(
+          get_logger(),
+          "sustained overcurrent protection activated: axis=%s feedback_current=%dmA "
+          "duration=%.2fs command_current_limit=%dmA; torque remains enabled",
+          axes_[i].name.c_str(), states[i].present_current, overcurrent_seconds,
+          overcurrent_limit_raw_);
       }
     }
   }
@@ -990,7 +995,7 @@ private:
     const auto states = read_all();
     const auto now = std::chrono::steady_clock::now();
     const auto setpoints = sample_setpoints(now);
-    check_stall_protection(states, setpoints, now);
+    update_overcurrent_protection(states, now);
     std::array<int, 4> currents{};
     std::vector<std::pair<int, uint16_t>> goal_currents;
     goal_currents.reserve(axes_.size());
@@ -1005,9 +1010,12 @@ private:
       if (enable_position_limit_protection_) {
         current = apply_margin(axis, states[i], current);
       }
-      const int current_limit = startup_homing_.load() ?
+      int current_limit = startup_homing_.load() ?
         (startup_home_retry_active_.load() ? startup_home_retry_max_current_raw_ :
         startup_home_max_current_raw_) : max_current_raw_;
+      if (current_limit_active_[i]) {
+        current_limit = std::min(current_limit, overcurrent_limit_raw_);
+      }
       current = std::clamp(current, -current_limit, current_limit);
       goal_currents.emplace_back(axis.servo_id, encode_signed_15(current));
       currents[i] = current;
@@ -1017,6 +1025,7 @@ private:
     states_ = states;
     setpoints_ = setpoints;
     currents_ = currents;
+    current_limit_active_status_ = current_limit_active_;
     return true;
   }
 
@@ -1063,7 +1072,7 @@ private:
     }
 
     serial_hold_resume_startup_home_.store(startup_homing_.exchange(false));
-    stall_condition_active_.fill(false);
+    overcurrent_condition_active_.fill(false);
     std::lock_guard<std::mutex> lock(state_mutex_);
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       const Setpoint hold{
@@ -1092,7 +1101,7 @@ private:
       last_error_.clear();
       mode_ = "TRACKING";
     }
-    stall_condition_active_.fill(false);
+    overcurrent_condition_active_.fill(false);
     serial_recovery_hold_active_.store(false);
     RCLCPP_WARN(
       get_logger(),
@@ -1558,6 +1567,11 @@ private:
         stream << "disabled";
       }
     }
+    stream << " current_limited";
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      stream << " " << axes_[i].name << "=" <<
+        (current_limit_active_status_[i] ? "true" : "false");
+    }
     stream << " feedback_abs_sum=" << feedback_abs_sum;
     std::cout << stream.str() << std::endl;
   }
@@ -1587,7 +1601,9 @@ private:
           " " << axes_[i].name << "_target_acceleration=" <<
           setpoints_[i].acceleration_deg_s2 <<
           " " << axes_[i].name << "_position=" << states_[i].angle_deg <<
-          " " << axes_[i].name << "_current=" << currents_[i];
+          " " << axes_[i].name << "_current=" << currents_[i] <<
+          " " << axes_[i].name << "_current_limited=" <<
+          (current_limit_active_status_[i] ? "true" : "false");
       } else {
         stream << " " << axes_[i].name << "=disabled";
       }
@@ -1678,14 +1694,13 @@ private:
   int torque_report_period_ms_{1000};
   int target_log_period_ms_{500};
   bool restore_position_mode_{true};
-  int max_current_raw_{350};
-  bool enable_stall_protection_{true};
-  double stall_position_error_deg_{3.0};
-  double stall_speed_threshold_deg_s_{1.0};
-  int stall_current_threshold_raw_{250};
-  double stall_duration_seconds_{0.4};
-  int startup_home_max_current_raw_{350};
-  int startup_home_retry_max_current_raw_{350};
+  int max_current_raw_{900};
+  bool enable_overcurrent_protection_{true};
+  int overcurrent_threshold_raw_{350};
+  double overcurrent_duration_seconds_{1.0};
+  int overcurrent_limit_raw_{350};
+  int startup_home_max_current_raw_{900};
+  int startup_home_retry_max_current_raw_{900};
   double command_timeout_seconds_{1.5};
   bool open_control_terminal_{true};
   std::string target_topic_;
@@ -1724,8 +1739,10 @@ private:
   std::array<Setpoint, 4> setpoints_{};
   std::array<Setpoint, 4> trajectory_start_{};
   std::array<Setpoint, 4> trajectory_goal_{};
-  std::array<bool, 4> stall_condition_active_{};
-  std::array<std::chrono::steady_clock::time_point, 4> stall_condition_since_{};
+  std::array<bool, 4> overcurrent_condition_active_{};
+  std::array<std::chrono::steady_clock::time_point, 4> overcurrent_condition_since_{};
+  std::array<bool, 4> current_limit_active_{};
+  std::array<bool, 4> current_limit_active_status_{};
   std::chrono::steady_clock::time_point trajectory_started_at_{std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point last_setpoint_update_at_{
     std::chrono::steady_clock::now()};

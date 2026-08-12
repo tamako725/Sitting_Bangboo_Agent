@@ -12,13 +12,21 @@ import numpy as np
 
 from .face_attention import EyeGazeController, FaceAttentionController
 from .ipc import drain_latest, put_latest
-from .motion import (ACTION_PATTERN, RANGE_PATTERN, ActionLibrary, JOINT_NAMES,
-                     MotionPlayer, display_frame)
+from .motion import (
+    ACTION_PATTERN,
+    RANGE_PATTERN,
+    ActionLibrary,
+    HeadAngularVelocityLimiter,
+    JOINT_NAMES,
+    MotionPlayer,
+    authored_head_angular_speed_statistics,
+    display_frame,
+)
 from .state_io import ChangeAwareWriter, read_json
 from .touch_interaction import TouchInteractionController
 
 
-YAW_COMMAND_LIMIT_RADIANS = math.radians(15.0)
+YAW_COMMAND_LIMIT_RADIANS = math.radians(20.0)
 BODY_LIMITS = {
     "yaw": (-YAW_COMMAND_LIMIT_RADIANS, YAW_COMMAND_LIMIT_RADIANS),
     "roll": (-0.54, 0.54),
@@ -767,6 +775,17 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
             output_config.get("ear_max_jerk_deg_s3", 4000.0)
         ),
     )
+    period = 1.0 / float(output_config["update_fps"])
+    head_velocity_limiter = HeadAngularVelocityLimiter(
+        max_speed_degrees_per_second=float(
+            output_config["head_max_angular_speed_degrees_per_second"]
+        ),
+        nominal_step_seconds=period,
+        max_step_seconds=float(
+            output_config["head_velocity_limit_max_step_seconds"]
+        ),
+        authored_statistics=authored_head_angular_speed_statistics(library),
+    )
     face_attention = FaceAttentionController(face_tracking_config)
     eye_gaze = EyeGazeController(face_tracking_config)
     touch_interaction = TouchInteractionController(touch_interaction_config)
@@ -781,7 +800,6 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
         perception_path, float(face_tracking_config.get("perception_poll_seconds", 0.05))
     )
     ear_snapshot_reader = _AsyncJsonReader(ear_output_path, 0.2)
-    period = 1.0 / float(output_config["update_fps"])
     ear_filter = EarTrajectoryLowPass(
         float(output_config.get("ear_filter_seconds", 0.04)),
         float(output_config.get("ear_max_velocity_deg_s", 120.0)),
@@ -822,10 +840,15 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                 started,
                 touch_area=str(decision.get("touch_area", "none")),
             )
-            face_attention.commit_output_pose(interaction_joints, started)
-            player.commit_output_pose(interaction_joints, started)
-            targets = physical_targets(
+            limited_joints, head_velocity_state = head_velocity_limiter.apply(
                 interaction_joints,
+                started,
+                action_code=sample.get("code"),
+            )
+            face_attention.commit_output_pose(limited_joints, started)
+            player.commit_output_pose(limited_joints, started)
+            targets = physical_targets(
+                limited_joints,
                 float(output_config["ear_transition_seconds"]),
                 player.last_velocity,
                 player.last_acceleration,
@@ -935,6 +958,7 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                         float(sample["terminal_hold_seconds"]), 3),
                 },
                 "face_tracking": face_tracking_state,
+                "head_velocity_limit": head_velocity_state,
                 "gaze": gaze,
                 "touch_interaction": touch_interaction_state,
                 "topics": {"body": output_config["body_topic"], "ears": output_config["ear_topic"],

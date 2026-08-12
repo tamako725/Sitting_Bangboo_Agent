@@ -16,9 +16,10 @@ TOUCH_AREAS = (
 FORCE_TOUCH_AREAS = {"belly"}
 SIMULATION_BACKEND = "ros2_simulation"
 GPIO_BACKEND = "raspberry_pi_gpio"
+COMBINED_BACKEND = "raspberry_pi_gpio_and_ros2_simulation"
 DEFAULT_GPIO_AREAS = {
-    5: "head_back_left", 6: "head_left", 12: "cheek_right",
-    13: "cheek_left", 16: "head_back_right",
+    5: "head_back_left", 6: "cheek_left", 12: "cheek_right",
+    13: "cheek_left", 16: "head_back_right", 27: "cheek_right",
 }
 
 
@@ -188,6 +189,36 @@ def gpio_areas_from_config(config: dict) -> dict[int, str]:
     return areas
 
 
+def combine_touch_states(gpio_state: dict, simulation_state: dict | None) -> dict:
+    """Prefer a real GPIO touch, otherwise accept a fresh web-simulation touch."""
+    gpio_touch = gpio_state.get("touch_state") or {}
+    simulation_touch = (
+        simulation_state.get("touch_state") if simulation_state is not None else {}
+    ) or {}
+    selected = (
+        gpio_state
+        if gpio_touch.get("touch_detected") or not simulation_touch.get("touch_detected")
+        else simulation_state
+    )
+    result = {
+        key: dict(value) if isinstance(value, dict) else value
+        for key, value in selected.items()
+    }
+    result.setdefault("meta", {}).update({
+        "source": (
+            "raspberry_pi_gpio"
+            if selected is gpio_state
+            else "web_simulation"
+        ),
+        "input_mode": "gpio_and_web_simulation",
+        "gpio_touch_detected": bool(gpio_touch.get("touch_detected")),
+        "simulation_touch_detected": bool(
+            simulation_touch.get("touch_detected")
+        ),
+    })
+    return result
+
+
 class RaspberryPiGpioInput:
     def __init__(self, config: dict):
         try:
@@ -241,6 +272,36 @@ def physical_worker(config: dict, output_queue, stop_event) -> None:
                 stop_event.wait(max(0.0, period - (time.monotonic() - started)))
         finally:
             source.close()
+        return
+    if backend == COMBINED_BACKEND and config["enabled"]:
+        period = 1.0 / float(config["publish_fps"])
+        ttl = float(config["input_ttl_seconds"])
+        gpio_source = RaspberryPiGpioInput(config)
+        simulation_source = Ros2SimulationInput(config)
+        try:
+            while not stop_event.is_set():
+                started = time.monotonic()
+                simulation_source.spin()
+                simulation_state = simulation_source.latest
+                age = (
+                    started - float(
+                        simulation_state.get("meta", {}).get(
+                            "monotonic_at", started
+                        )
+                    )
+                    if simulation_state is not None
+                    else None
+                )
+                if age is None or age > ttl:
+                    simulation_state = None
+                put_latest(
+                    output_queue,
+                    combine_touch_states(gpio_source.read(started), simulation_state),
+                )
+                stop_event.wait(max(0.0, period - (time.monotonic() - started)))
+        finally:
+            simulation_source.close()
+            gpio_source.close()
         return
     if backend != SIMULATION_BACKEND or not config["enabled"]:
         raise RuntimeError(f"unsupported D-line configuration: enabled={config['enabled']} backend={backend}")

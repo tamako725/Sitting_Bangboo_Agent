@@ -116,13 +116,19 @@ def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
             result["remote_audio_input"]["enabled"] = False
     if no_api:
         result["api"]["enabled"] = False
-    if physical_simulation:
+    if physical_simulation and physical_gpio:
+        result["physical_input"].update({
+            "enabled": True,
+            "backend": "raspberry_pi_gpio_and_ros2_simulation",
+            "publish_fps": 50.0,
+        })
+    elif physical_simulation:
         result["physical_input"].update({
             "enabled": True,
             "backend": "ros2_simulation",
             "publish_fps": 20.0,
         })
-    if physical_gpio:
+    elif physical_gpio:
         result["physical_input"].update({
             "enabled": True,
             "backend": "raspberry_pi_gpio",

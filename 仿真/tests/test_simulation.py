@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from functools import partial
 import importlib.util
+import io
 import json
 import math
+from email.message import Message
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.request import urlopen
 
 
@@ -30,6 +33,42 @@ def write_lottie(path: Path, **overrides) -> Path:
 
 
 class SimulationTests(unittest.TestCase):
+    def test_gaze_command_is_clamped_and_exposed_to_expression_page(self):
+        self.assertEqual(
+            simulation.gaze_from_command("gaze 60 -30 -70 28"),
+            {
+                "left_x": 48.0,
+                "left_y": -22.0,
+                "right_x": -48.0,
+                "right_y": 22.0,
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False)
+            )
+            state.update_gaze("gaze 8 -4 8 -4")
+            received_at = state.channels["gaze"]["monotonic_at"]
+            fresh = state.snapshot(now=received_at + 0.1)
+            self.assertEqual(fresh["expression"]["gaze"]["left_x"], 8.0)
+            stale = state.snapshot(
+                now=received_at + simulation.GAZE_FRESH_SECONDS + 0.001
+            )
+            self.assertEqual(stale["expression"]["gaze"]["left_x"], 0.0)
+
+    class FakeHttpResponse(io.BytesIO):
+        def __init__(self, payload: bytes, headers: dict[str, str]):
+            super().__init__(payload)
+            self.headers = Message()
+            for name, value in headers.items():
+                self.headers[name] = value
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.close()
+
     def test_host_audio_can_target_a_named_alsa_device(self):
         player = simulation.HostAudioPlayer(
             True, "plughw:CARD=MAX98357A,DEV=0")
@@ -145,7 +184,7 @@ class SimulationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 simulation.resolve_asset(root, "/etc/hosts", ".png")
 
-    def test_state_accepts_all_four_output_channels(self):
+    def test_state_accepts_all_output_channels(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             face = root / "face.png"; face.write_bytes(b"png")
@@ -154,6 +193,7 @@ class SimulationTests(unittest.TestCase):
             state.update_body("0.1 0.2 0.3")
             state.update_ears("1 2 3 4 0.08")
             state.update_display(f"image {face}")
+            state.update_gaze("gaze 0 0 0 0")
             state.update_speaker(f"play {audio}")
             snapshot = state.snapshot()
             self.assertTrue(all(item["received"] for item in snapshot["channels"].values()))
@@ -421,6 +461,33 @@ class SimulationTests(unittest.TestCase):
             self.assertFalse(expired["touch"]["detected"])
             self.assertEqual(expired["touch"]["area"], "none")
 
+    def test_touch_input_changes_from_stroke_to_hold_after_800ms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False)
+            )
+            state.update_touch_input(
+                {"active": True, "area": "cheek_left"}, now=10.0
+            )
+            state.update_touch_input(
+                {"active": True, "area": "cheek_left"}, now=10.79
+            )
+            stroke = state.physical_input_payload(now=10.79)
+            self.assertEqual(stroke["touch"]["type"], "stroke")
+            self.assertLess(stroke["touch"]["duration_ms"], 800)
+
+            state.update_touch_input(
+                {"active": True, "area": "cheek_left"}, now=10.81
+            )
+            held = state.physical_input_payload(now=10.81)
+            self.assertEqual(held["touch"]["type"], "hold")
+            self.assertGreaterEqual(held["touch"]["duration_ms"], 800)
+
+            state.update_touch_input({"active": False}, now=10.82)
+            released = state.physical_input_payload(now=10.82)
+            self.assertEqual(released["touch"]["type"], "none")
+            self.assertEqual(released["touch"]["duration_ms"], 0)
+
     def test_touch_input_rejects_unknown_area(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
@@ -453,6 +520,67 @@ class SimulationTests(unittest.TestCase):
             self.assertFalse(stale)
             self.assertEqual(context.wait_vision(None, timeout=0.01)[:2],
                              (b"jpeg-frame", "123.456"))
+
+    def test_vision_poller_prefers_and_parses_upstream_mjpeg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            context = simulation.WebContext(
+                state, "http://127.0.0.1:8878", "http://192.168.50.1:8878")
+            body = (
+                b"--orin-frame\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                b"Content-Length: 6\r\n"
+                b"X-Bangboo-Captured-At: 123.5\r\n"
+                b"X-Bangboo-Frame-Sequence: 9\r\n\r\n"
+                b"jpeg-9\r\n"
+                b"--orin-frame--\r\n"
+            )
+            response = self.FakeHttpResponse(
+                body,
+                {"Content-Type": "multipart/x-mixed-replace; boundary=orin-frame"},
+            )
+            poller = simulation.AgentVisionPoller(context, context.vision_api)
+            with patch.object(simulation, "urlopen", return_value=response):
+                with self.assertRaisesRegex(ConnectionError, "finished"):
+                    poller._consume_stream()
+            self.assertEqual(context.vision_snapshot()[0], b"jpeg-9")
+            status = context.vision_status()
+            self.assertEqual(status["source"], "mjpeg_stream")
+            self.assertEqual(status["sequence"], "9")
+            self.assertEqual(status["upstream"], "http://192.168.50.1:8878")
+            self.assertTrue(status["fresh"])
+
+    def test_vision_poller_falls_back_to_single_jpeg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            context = simulation.WebContext(
+                state, "http://127.0.0.1:8878", "http://192.168.50.1:8878")
+            response = self.FakeHttpResponse(
+                b"fallback-jpeg",
+                {
+                    "Content-Type": "image/jpeg",
+                    "X-Bangboo-Captured-At": "124.5",
+                    "X-Bangboo-Frame-Sequence": "10",
+                },
+            )
+            poller = simulation.AgentVisionPoller(context, context.vision_api)
+            with patch.object(simulation, "urlopen", return_value=response):
+                poller._fetch_frame()
+            self.assertEqual(context.vision_snapshot()[0], b"fallback-jpeg")
+            self.assertEqual(context.vision_status()["source"], "jpeg_frame")
+
+    def test_vision_api_cli_is_independent_from_agent_api(self):
+        parser = simulation.build_parser()
+        args = parser.parse_args([
+            "--web-root", "/tmp/web",
+            "--action-root", "/tmp/actions",
+            "--agent-api", "http://127.0.0.1:8878",
+            "--vision-api", "http://192.168.50.1:8878",
+        ])
+        self.assertEqual(args.agent_api, "http://127.0.0.1:8878")
+        self.assertEqual(args.vision_api, "http://192.168.50.1:8878")
 
     def test_runtime_source_does_not_reference_old_project(self):
         sources = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "src").glob("*.py"))

@@ -36,7 +36,14 @@ TOPICS = {
     "body": "/body_control/target",
     "ears": "/ear_servo/target",
     "display": "/esp32/display_command",
+    "gaze": "/esp32/gaze_command",
     "speaker": "/esp32/speaker_command",
+}
+GAZE_LIMITS = {
+    "left_x": (-48.0, 48.0),
+    "left_y": (-22.0, 22.0),
+    "right_x": (-48.0, 48.0),
+    "right_y": (-22.0, 22.0),
 }
 EAR_STATUS_TOPIC = "/ear_servo/status"
 TOUCH_INPUT_TOPIC = "/bangboo/simulation/physical_input"
@@ -46,7 +53,9 @@ TOUCH_AREAS = (
 )
 FORCE_TOUCH_AREAS = {"belly"}
 TOUCH_HEARTBEAT_TTL_SECONDS = 0.45
+TOUCH_HOLD_SECONDS = 0.8
 ROS_CHANNEL_FRESH_SECONDS = 1.5
+GAZE_FRESH_SECONDS = 0.25
 ROS_WATCHDOG_STALE_SECONDS = 3.0
 ROS_WATCHDOG_RESTART_COOLDOWN_SECONDS = 5.0
 ROS_WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
@@ -84,6 +93,21 @@ def body_to_model(payload: str) -> tuple[dict, dict]:
         "yaw_link": clamp(-yaw, JOINT_LIMITS["yaw_link"]),
     }
     return physical, model
+
+
+def gaze_from_command(payload: str) -> dict[str, float]:
+    tokens = payload.replace(",", " ").split()
+    if len(tokens) != 5 or tokens[0].lower() != "gaze":
+        raise ValueError(
+            "expected 'gaze <left_x> <left_y> <right_x> <right_y>'"
+        )
+    values = [float(value) for value in tokens[1:]]
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("gaze contains a non-finite number")
+    return {
+        name: clamp(value, GAZE_LIMITS[name])
+        for name, value in zip(GAZE_LIMITS, values)
+    }
 
 
 def ears_to_model(payload: str) -> tuple[dict, dict, float | None]:
@@ -351,6 +375,8 @@ class SimulationState:
         self.expression_metadata: dict | None = None
         self.expression_asset_version = 0
         self.expression_frame_sequence = 0
+        self.expression_gaze = {name: 0.0 for name in GAZE_LIMITS}
+        self.expression_gaze_sequence = 0
         # A browser can observe state version N immediately before the Agent
         # switches to version N+1. Retain recent immutable version mappings so
         # the delayed HTTP request still receives the asset it asked for.
@@ -416,12 +442,18 @@ class SimulationState:
         self._expire_touch_locked(now)
         duration_ms = (int(max(0.0, now - self.touch_started_at) * 1000)
                        if self.touch_active and self.touch_started_at is not None else 0)
+        touch_type = (
+            "hold"
+            if self.touch_active
+            and duration_ms >= int(round(TOUCH_HOLD_SECONDS * 1000))
+            else "stroke" if self.touch_active else "none"
+        )
         heartbeat_age = (None if self.touch_heartbeat_at is None
                          else round(max(0.0, now - self.touch_heartbeat_at), 3))
         return {
             "active": self.touch_active,
             "area": self.touch_area,
-            "type": "stroke" if self.touch_active else "none",
+            "type": touch_type,
             "duration_ms": duration_ms,
             "force": self.touch_force if self.touch_active else 0.0,
             "force_supported": self.touch_active and self.touch_area in FORCE_TOUCH_AREAS,
@@ -628,6 +660,17 @@ class SimulationState:
             with self.lock:
                 self._channel("speaker", payload, f"{type(error).__name__}: {error}")
 
+    def update_gaze(self, payload: str) -> None:
+        try:
+            gaze = gaze_from_command(payload)
+            with self.lock:
+                self.expression_gaze = gaze
+                self.expression_gaze_sequence += 1
+                self._channel("gaze", payload)
+        except Exception as error:
+            with self.lock:
+                self._channel("gaze", payload, f"{type(error).__name__}: {error}")
+
     def update_agent(self, perception: dict | None, decision: dict | None,
                      output: dict | None, error: str | None,
                      now: float | None = None) -> None:
@@ -708,9 +751,14 @@ class SimulationState:
                 item["topic"] = TOPICS[name]
                 item["age_seconds"] = (None if value["monotonic_at"] is None
                                        else round(max(0.0, now - value["monotonic_at"]), 3))
+                fresh_seconds = (
+                    GAZE_FRESH_SECONDS
+                    if name == "gaze"
+                    else ROS_CHANNEL_FRESH_SECONDS
+                )
                 item["fresh"] = (
                     item["age_seconds"] is not None
-                    and item["age_seconds"] < ROS_CHANNEL_FRESH_SECONDS
+                    and item["age_seconds"] < fresh_seconds
                 )
                 channels[name] = item
             targets = [self.joints[name] for name in JOINT_NAMES]
@@ -720,6 +768,11 @@ class SimulationState:
                 if fallback is not None:
                     targets = fallback
                     target_source = "agent_api_fallback"
+            effective_gaze = (
+                self.expression_gaze
+                if channels["gaze"]["received"] and channels["gaze"]["fresh"]
+                else {name: 0.0 for name in GAZE_LIMITS}
+            )
             ear_feedback = dict(self.ear_feedback)
             ear_feedback["positions_degree"] = dict(
                 self.ear_feedback["positions_degree"])
@@ -754,6 +807,10 @@ class SimulationState:
                     "asset_version": self.expression_asset_version,
                     "frame_sequence": self.expression_frame_sequence,
                     "frame": self.expression_frame,
+                    "gaze": {
+                        **effective_gaze,
+                        "sequence": self.expression_gaze_sequence,
+                    },
                     **(self.expression_metadata or {}),
                     "url": (f"/api/expression?v={self.expression_asset_version}"
                             if self.expression_path else None),
@@ -786,6 +843,7 @@ def create_ros_node(state: SimulationState):
             self.create_subscription(
                 String, EAR_STATUS_TOPIC, lambda msg: state.update_ear_status(msg.data), 10)
             self.create_subscription(String, TOPICS["display"], lambda msg: state.update_display(msg.data), 10)
+            self.create_subscription(String, TOPICS["gaze"], lambda msg: state.update_gaze(msg.data), 10)
             self.create_subscription(String, TOPICS["speaker"], lambda msg: state.update_speaker(msg.data), 10)
             self.touch_publisher = self.create_publisher(String, TOUCH_INPUT_TOPIC, 10)
             self.create_timer(0.05, self._publish_touch_input)
@@ -933,34 +991,113 @@ class AgentApiPoller:
 
 
 class AgentVisionPoller:
-    """Fetch each Agent frame once and fan it out to all browser clients."""
+    """Prefer one upstream MJPEG connection and fall back to JPEG polling."""
 
     def __init__(self, context, base_url: str):
         self.context = context
-        self.url = f"{base_url.rstrip('/')}/api/v1/vision-frame"
+        base_url = base_url.rstrip("/")
+        self.stream_url = f"{base_url}/api/v1/vision-stream"
+        self.frame_url = f"{base_url}/api/v1/vision-frame"
+
+    @staticmethod
+    def _read_headers(response) -> dict[str, str]:
+        headers = {}
+        while True:
+            line = response.readline(8192)
+            if not line:
+                raise ConnectionError("MJPEG stream ended while reading part headers")
+            if line in {b"\r\n", b"\n"}:
+                return headers
+            name, separator, value = line.decode("latin-1").partition(":")
+            if not separator:
+                raise ValueError("invalid MJPEG part header")
+            headers[name.strip().lower()] = value.strip()
+
+    def _consume_stream(self) -> None:
+        request = Request(
+            self.stream_url,
+            headers={"Accept": "multipart/x-mixed-replace"},
+        )
+        with urlopen(request, timeout=3.0) as response:
+            if response.headers.get_content_type() != "multipart/x-mixed-replace":
+                raise ValueError("vision-stream did not return multipart MJPEG")
+            raw_boundary = response.headers.get_param("boundary")
+            if not raw_boundary:
+                raise ValueError("vision-stream response has no multipart boundary")
+            boundary = b"--" + raw_boundary.encode("ascii", errors="strict")
+            while not self.context.stopping:
+                line = response.readline(8192)
+                if not line:
+                    raise ConnectionError("vision-stream closed")
+                marker = line.strip()
+                if marker == boundary + b"--":
+                    raise ConnectionError("vision-stream finished")
+                if marker != boundary:
+                    continue
+                headers = self._read_headers(response)
+                if headers.get("content-type", "image/jpeg").split(";", 1)[0].strip() != "image/jpeg":
+                    raise ValueError("MJPEG part is not image/jpeg")
+                try:
+                    length = int(headers["content-length"])
+                except (KeyError, ValueError) as error:
+                    raise ValueError("MJPEG part needs a valid Content-Length") from error
+                if length <= 0 or length > 2_500_000:
+                    raise ValueError("vision frame exceeds 2.5 MB")
+                frame = response.read(length)
+                if len(frame) != length:
+                    raise ConnectionError("vision-stream closed during a JPEG frame")
+                captured_at = headers.get("x-bangboo-captured-at") or f"{time.time():.6f}"
+                sequence = headers.get("x-bangboo-frame-sequence")
+                stale = headers.get("x-bangboo-frame-stale", "false").lower() == "true"
+                self.context.update_vision(
+                    frame,
+                    captured_at,
+                    "Orin MJPEG stream is stale" if stale else None,
+                    sequence=sequence,
+                    stale=stale,
+                    source="mjpeg_stream",
+                )
+
+    def _fetch_frame(self) -> None:
+        request = Request(self.frame_url, headers={"Accept": "image/jpeg"})
+        with urlopen(request, timeout=2.0) as response:
+            frame = response.read(2_500_001)
+            if len(frame) > 2_500_000:
+                raise ValueError("vision frame exceeds 2.5 MB")
+            captured_at = response.headers.get("X-Bangboo-Captured-At")
+            sequence = response.headers.get("X-Bangboo-Frame-Sequence")
+            stale = response.headers.get("X-Bangboo-Frame-Stale") == "true"
+        self.context.update_vision(
+            frame,
+            captured_at or f"{time.time():.6f}",
+            "Orin JPEG frame is stale" if stale else None,
+            sequence=sequence,
+            stale=stale,
+            source="jpeg_frame",
+        )
 
     def run(self) -> None:
-        last_frame_id = None
+        stream_retry_at = 0.0
+        stream_retry_delay = 0.5
         while not self.context.stopping:
+            stream_error = None
+            if time.monotonic() >= stream_retry_at:
+                try:
+                    self._consume_stream()
+                    if self.context.stopping:
+                        return
+                    raise ConnectionError("vision-stream ended")
+                except Exception as error:
+                    stream_error = f"{type(error).__name__}: {error}"
+                    stream_retry_at = time.monotonic() + stream_retry_delay
+                    stream_retry_delay = min(4.0, stream_retry_delay * 2.0)
             try:
-                request = Request(self.url, headers={"Accept": "image/jpeg"})
-                with urlopen(request, timeout=2.0) as response:
-                    frame = response.read(2_500_001)
-                    if len(frame) > 2_500_000:
-                        raise ValueError("vision frame exceeds 2.5 MB")
-                    captured_at = response.headers.get("X-Bangboo-Captured-At")
-                    sequence = response.headers.get("X-Bangboo-Frame-Sequence")
-                    stale = response.headers.get("X-Bangboo-Frame-Stale") == "true"
-                captured_at = captured_at or f"{time.time():.6f}"
-                frame_id = sequence or captured_at
-                if frame_id != last_frame_id:
-                    self.context.update_vision(
-                        frame, captured_at, "Agent video is stale" if stale else None,
-                        sequence=sequence, stale=stale,
-                    )
-                    last_frame_id = frame_id
+                self._fetch_frame()
             except Exception as error:
-                self.context.update_vision(None, None, f"{type(error).__name__}: {error}")
+                detail = f"{type(error).__name__}: {error}"
+                if stream_error:
+                    detail = f"MJPEG {stream_error}; JPEG fallback {detail}"
+                self.context.update_vision(None, None, detail)
             for _ in range(3):
                 if self.context.stopping:
                     return
@@ -968,9 +1105,11 @@ class AgentVisionPoller:
 
 
 class WebContext:
-    def __init__(self, state: SimulationState, agent_api: str):
+    def __init__(self, state: SimulationState, agent_api: str,
+                 vision_api: str | None = None):
         self.state = state
         self.agent_api = agent_api.rstrip("/")
+        self.vision_api = (vision_api or agent_api).rstrip("/")
         self.stopping = False
         self.vision_condition = threading.Condition()
         self.vision_frame: bytes | None = None
@@ -979,11 +1118,13 @@ class WebContext:
         self.vision_sequence: str | None = None
         self.vision_received_monotonic: float | None = None
         self.vision_upstream_stale = False
+        self.vision_source: str | None = None
         self.vision_stale_seconds = 2.0
 
     def update_vision(
         self, frame: bytes | None, captured_at: str | None, error: str | None,
         *, sequence: str | None = None, stale: bool = False,
+        source: str | None = None,
     ) -> None:
         with self.vision_condition:
             if frame is not None:
@@ -992,6 +1133,7 @@ class WebContext:
                 self.vision_sequence = sequence
                 self.vision_received_monotonic = time.monotonic()
                 self.vision_upstream_stale = bool(stale)
+                self.vision_source = source
             self.vision_error = error
             self.vision_condition.notify_all()
 
@@ -1009,6 +1151,26 @@ class WebContext:
                 age is not None and age > self.vision_stale_seconds
             )
             return self.vision_sequence, age, stale
+
+    def vision_status(self) -> dict:
+        with self.vision_condition:
+            age = (
+                max(0.0, time.monotonic() - self.vision_received_monotonic)
+                if self.vision_received_monotonic is not None else None
+            )
+            stale = self.vision_upstream_stale or (
+                age is not None and age > self.vision_stale_seconds
+            )
+            return {
+                "upstream": self.vision_api,
+                "source": self.vision_source,
+                "available": self.vision_frame is not None,
+                "fresh": self.vision_frame is not None and not stale,
+                "stale": stale,
+                "age_seconds": round(age, 3) if age is not None else None,
+                "sequence": self.vision_sequence,
+                "error": self.vision_error,
+            }
 
     def wait_vision(self, after: str | None, timeout: float = 1.0):
         with self.vision_condition:
@@ -1075,6 +1237,7 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(frame)))
         self.send_header("Cache-Control", "no-store, max-age=0")
         sequence, age, stale = self.context.vision_metadata()
+        source = self.context.vision_status()["source"]
         if captured_at:
             self.send_header("X-Bangboo-Captured-At", captured_at)
         if sequence:
@@ -1082,6 +1245,8 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         if age is not None:
             self.send_header("X-Bangboo-Frame-Age", f"{age:.3f}")
         self.send_header("X-Bangboo-Frame-Stale", "true" if stale else "false")
+        if source:
+            self.send_header("X-Bangboo-Vision-Source", source)
         self.end_headers(); self.wfile.write(frame)
 
     def _vision_stream(self) -> None:
@@ -1099,6 +1264,7 @@ class SimulationHandler(SimpleHTTPRequestHandler):
                 continue
             stamp = (captured_at or "").encode("ascii", errors="replace")
             sequence, age, stale = self.context.vision_metadata()
+            source = self.context.vision_status()["source"] or ""
             sequence_header = (
                 b"X-Bangboo-Frame-Sequence: "
                 + (sequence or "").encode("ascii", errors="replace") + b"\r\n"
@@ -1108,11 +1274,12 @@ class SimulationHandler(SimpleHTTPRequestHandler):
                 + (f"{age:.3f}" if age is not None else "").encode("ascii") + b"\r\n"
             )
             stale_header = b"X-Bangboo-Frame-Stale: " + (b"true" if stale else b"false") + b"\r\n"
+            source_header = b"X-Bangboo-Vision-Source: " + source.encode("ascii") + b"\r\n"
             headers = (boundary.join((b"--", b"\r\n")) +
                        b"Content-Type: image/jpeg\r\n" +
                        f"Content-Length: {len(frame)}\r\n".encode("ascii") +
                        b"X-Bangboo-Captured-At: " + stamp + b"\r\n" +
-                       sequence_header + age_header + stale_header + b"\r\n")
+                       sequence_header + age_header + stale_header + source_header + b"\r\n")
             try:
                 self.wfile.write(headers); self.wfile.write(frame); self.wfile.write(b"\r\n")
                 self.wfile.flush()
@@ -1124,7 +1291,9 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/api/state":
-            self._json(HTTPStatus.OK, self.context.state.snapshot()); return
+            state = self.context.state.snapshot()
+            state["vision_proxy"] = self.context.vision_status()
+            self._json(HTTPStatus.OK, state); return
         if path == "/api/ear-history":
             query = parse_qs(parsed.query)
             try:
@@ -1209,6 +1378,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--web-root", required=True)
     parser.add_argument("--action-root", required=True)
     parser.add_argument("--agent-api", default="http://127.0.0.1:8878")
+    parser.add_argument(
+        "--vision-api",
+        help=("upstream visual inference API; prefers /api/v1/vision-stream "
+              "and falls back to /api/v1/vision-frame; defaults to --agent-api"),
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8890)
     parser.add_argument("--no-browser", action="store_true")
@@ -1238,7 +1412,8 @@ def main(argv: list[str] | None = None) -> int:
 
     audio = HostAudioPlayer(not args.no_host_audio, args.audio_device)
     state = SimulationState(action_root, audio)
-    context = WebContext(state, args.agent_api)
+    vision_api = args.vision_api or args.agent_api
+    context = WebContext(state, args.agent_api, vision_api)
     rclpy.init(args=None)
     ros_receiver = RosReceiverManager(state, SingleThreadedExecutor)
     ros_receiver.start()
@@ -1251,7 +1426,7 @@ def main(argv: list[str] | None = None) -> int:
     poller = AgentApiPoller(state, args.agent_api, lambda: context.stopping)
     poller_thread = threading.Thread(target=poller.run, name="agent-api-poller", daemon=True)
     poller_thread.start()
-    vision_poller = AgentVisionPoller(context, args.agent_api)
+    vision_poller = AgentVisionPoller(context, vision_api)
     vision_thread = threading.Thread(target=vision_poller.run, name="agent-vision-poller", daemon=True)
     vision_thread.start()
     handler = partial(SimulationHandler, directory=str(web_root))
@@ -1266,6 +1441,7 @@ def main(argv: list[str] | None = None) -> int:
     url = f"http://{args.host}:{args.port}"
     browser_url = f"{url}/expression.html"
     print(f"[simulation] web={url}", flush=True)
+    print(f"[simulation] vision upstream={vision_api} (MJPEG -> JPEG fallback)", flush=True)
     print("[simulation] receiving " + ", ".join((*TOPICS.values(), EAR_STATUS_TOPIC)), flush=True)
     print(f"[simulation] publishing touch input {TOUCH_INPUT_TOPIC}", flush=True)
     if not args.no_browser:

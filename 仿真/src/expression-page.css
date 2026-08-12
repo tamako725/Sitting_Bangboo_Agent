@@ -42,37 +42,20 @@ body {
   max-width: none;
   aspect-ratio: 2.13807 / 1;
   flex: none;
-  /* Keep the existing horizontal calibration and lift every expression by 10% of the viewport. */
-  transform: translate(calc(-20vw - 80px), -10vh) scaleX(0.81);
+  transform: translateX(calc(-20vw - 80px)) scaleX(0.81);
   transform-origin: center center;
   overflow: hidden;
   background: #000;
   isolation: isolate;
 }
 
-#expression-front-buffer,
 #expression-image,
 #expression-lottie {
   position: absolute;
   inset: 0;
+  display: none;
   width: 100%;
   height: 100%;
-}
-
-#expression-front-buffer {
-  z-index: 3;
-  display: block;
-}
-
-#expression-image,
-#expression-lottie {
-  z-index: 1;
-  display: none;
-  /* These are render sources. Only the validated persistent front buffer is
-   * allowed to reach the physical panel. Opacity keeps their layout available
-   * to lottie-web without exposing a transient cleared Canvas. */
-  opacity: 0;
-  pointer-events: none;
 }
 
 #expression-image {
@@ -85,28 +68,18 @@ body {
 }
 
 #expression-lottie {
-  display: block;
   overflow: hidden;
   isolation: isolate;
 }
 
-#expression-lottie .expression-asset-layer {
-  position: absolute;
-  inset: 0;
-  visibility: hidden;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-}
-
-#expression-lottie .expression-asset-layer.visible {
-  visibility: visible;
-}
-
-#expression-lottie .expression-asset-layer > canvas,
-#expression-lottie img.expression-asset-layer {
+#expression-lottie canvas {
   width: 100% !important;
   height: 100% !important;
-  display: block;
-  object-fit: contain;
+}
+
+.expression-lottie-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }

@@ -22,8 +22,8 @@ dtoverlay=max98357a,sdmode-pin=17
 ```
 
 不要同时启用 `hifiberry-dac` 或其他 `simple-audio-card` overlay，也不要让应用
-直接控制 GPIO17。GPIO17 原来的 `head_right` 触觉输入已从 Agent GPIO 映射中删除；
-该传感器迁移到其他 GPIO 前暂时不可用。
+直接控制 GPIO17。原来使用 GPIO17 的头部右侧触觉传感器已经迁移到BCM GPIO27，
+并映射为网页右侧脸 `cheek_right`；真机启动时由Agent的GPIO后端读取。
 
 修改并重启后运行：
 

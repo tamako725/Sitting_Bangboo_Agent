@@ -7,13 +7,12 @@ function createScreenGeometry() {
   const halfWidth = WIDTH / 2;
   const halfHeight = HEIGHT / 2;
   const geometry = new THREE.BufferGeometry();
-  // The robot display faces along +X: image width belongs on Y and image
-  // height belongs on Z. PlaneGeometry is an X/Y plane and caused a 90° turn.
+  // The new assembly faces +Y: image width belongs on X and height on Z.
   geometry.setAttribute('position', new THREE.Float32BufferAttribute([
-    0.0035, -halfWidth, -halfHeight,
-    0.0035, halfWidth, -halfHeight,
-    0.0035, halfWidth, halfHeight,
-    0.0035, -halfWidth, halfHeight,
+    halfWidth, 0.0035, -halfHeight,
+    -halfWidth, 0.0035, -halfHeight,
+    -halfWidth, 0.0035, halfHeight,
+    halfWidth, 0.0035, halfHeight,
   ], 3));
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute([
     0, 0, 1, 0, 1, 1, 0, 1,
@@ -35,13 +34,13 @@ export class FaceDisplay {
     this.currentKey = null;
     this.clear();
 
-    const link = robot.getLink?.('yaw_link')?.threeObject ?? robot.links?.yaw_link;
-    if (!link) throw new Error('模型中缺少 yaw_link');
+    const link = robot.getLink?.('neck_yaw_3')?.threeObject ?? robot.links?.neck_yaw_3;
+    if (!link) throw new Error('模型中缺少 neck_yaw_3');
     const mount = new THREE.Group();
-    mount.position.set(0.085, 0, 0.05 - WIDTH / 2 + 0.06);
-    mount.rotation.y = THREE.MathUtils.degToRad(-25);
+    mount.position.set(0, 0.112, 0.005);
+    mount.rotation.x = THREE.MathUtils.degToRad(20);
     const frame = new THREE.Mesh(
-      new THREE.BoxGeometry(0.006, WIDTH + 0.012, HEIGHT + 0.012),
+      new THREE.BoxGeometry(WIDTH + 0.012, 0.006, HEIGHT + 0.012),
       new THREE.MeshBasicMaterial({ color: 0x020304 }),
     );
     const screen = new THREE.Mesh(

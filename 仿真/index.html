@@ -36,17 +36,18 @@
       <aside class="dashboard">
         <section id="panel-b" class="card vision-card collapsible-card" data-panel="b">
           <div class="card-heading">
-            <div><span class="line-tag">B 线</span><h2>实际视频识别</h2></div>
+            <div><span class="line-tag">B 线</span><h2>Orin 视觉推理</h2></div>
             <div class="card-tools">
-              <span id="vision-status" class="mini-status waiting">等待标注帧</span>
+              <span id="vision-status" class="mini-status waiting">等待 Orin 视频</span>
               <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-b-body" title="缩小 B 线窗口">−</button>
             </div>
           </div>
           <div id="panel-b-body" class="card-body">
             <div class="vision-frame">
               <img id="vision-image" alt="Agent B 线实时识别效果图" />
-              <div id="vision-placeholder">启动 Agent 后显示同一摄像头的识别效果图</div>
+              <div id="vision-placeholder">正在连接 Orin 视觉推理流…</div>
             </div>
+            <p id="vision-transport" class="vision-transport">上源：192.168.50.1:8878 · MJPEG 优先</p>
             <div class="metrics compact-grid">
               <div><span>人员</span><strong id="vision-person">—</strong></div>
               <div><span>主用户</span><strong id="vision-primary">—</strong></div>

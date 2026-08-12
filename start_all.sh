@@ -7,6 +7,21 @@ if [[ "$MODE" != "safe" && "$MODE" != "hardware" ]]; then
   exit 2
 fi
 
+# The complete launcher is the only owner of the Agent process. Retire the
+# legacy user service before checking the project lock so its Restart=always
+# policy cannot race this launch or leave a disabled-input Agent behind.
+if systemctl --user is-enabled --quiet bangboo-agent.service 2>/dev/null; then
+  echo "正在禁用旧 bangboo-agent.service；Agent 由 start_all.sh 统一管理。"
+  systemctl --user disable --now bangboo-agent.service
+elif systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+  echo "正在停止旧 bangboo-agent.service；Agent 由 start_all.sh 统一管理。"
+  systemctl --user stop bangboo-agent.service
+fi
+if systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+  echo "bangboo-agent.service 未能停止，拒绝启动重复 Agent。" >&2
+  exit 1
+fi
+
 # Load the shared remote-audio token automatically for the Agent API. An
 # already-exported value wins, which keeps temporary/operator overrides
 # possible without editing the persisted environment file.
@@ -82,6 +97,9 @@ for source_binary in \
 done
 set -u
 mkdir -p "$ROOT/runtime/logs" "$ROOT/runtime/pids"
+
+ROS_DAEMON_START_TIMEOUT_SECONDS=10
+ROS_NODE_LIST_TIMEOUT_SECONDS=5
 
 EXPRESSION_URL="http://127.0.0.1:8890/expression.html"
 
@@ -261,6 +279,13 @@ if systemctl is-active --quiet bangboo-audio.service 2>/dev/null; then
   START_AUDIO_NODE=false
 fi
 if [[ "$MODE" == "hardware" ]]; then
+  echo "正在启动 ROS 2 discovery daemon。"
+  if ! timeout "$ROS_DAEMON_START_TIMEOUT_SECONDS" ros2 daemon start \
+      >"$ROOT/runtime/logs/ros-daemon.log" 2>&1; then
+    echo "ROS 2 daemon 启动超时或失败；拒绝启动真机。" >&2
+    cat "$ROOT/runtime/logs/ros-daemon.log" >&2 || true
+    exit 1
+  fi
   ros2 launch bangboo_body sitting_bangboo_hardware.launch.py \
     audio_device:="$AUDIO_DEVICE" start_audio_node:="$START_AUDIO_NODE" \
     start_camera_node:=false start_esp32_node:=false \
@@ -269,7 +294,7 @@ if [[ "$MODE" == "hardware" ]]; then
 fi
 AGENT_ARGS=(--physical-simulation --no-camera)
 if [[ "$MODE" == "hardware" ]]; then
-  AGENT_ARGS=(--enable-hardware --physical-simulation)
+  AGENT_ARGS=(--enable-hardware --physical-gpio --physical-simulation)
 fi
 "$ROOT/Agent/start.sh" "${AGENT_ARGS[@]}" >"$ROOT/runtime/logs/agent.log" 2>&1 &
 echo $! > "$ROOT/runtime/pids/agent.pid"
@@ -277,7 +302,9 @@ SIMULATION_AUDIO_ARGS=(--audio-device "$AUDIO_DEVICE")
 if [[ "$MODE" == "hardware" || "$AUDIO_SERVICE_ACTIVE" == true ]]; then
   SIMULATION_AUDIO_ARGS=(--no-host-audio)
 fi
+VISION_API="${BANGBOO_VISION_API:-http://192.168.50.1:8878}"
 "$ROOT/仿真/start.sh" --host 0.0.0.0 --no-browser "${SIMULATION_AUDIO_ARGS[@]}" \
+  --vision-api "$VISION_API" \
   >"$ROOT/runtime/logs/simulation.log" 2>&1 &
 echo $! > "$ROOT/runtime/pids/simulation.pid"
 start_expression_browser
@@ -299,7 +326,8 @@ for attempt in {1..400}; do
       echo "耳朵控制器在启动回中期间进入故障状态。" >&2
       break
     fi
-    CURRENT_NODES="$(timeout 1 ros2 node list 2>/dev/null || true)"
+    CURRENT_NODES="$(timeout "$ROS_NODE_LIST_TIMEOUT_SECONDS" ros2 node list \
+      2>"$ROOT/runtime/logs/ros-node-list-error.log" || true)"
     if grep -qx /dm_motors_node <<<"$CURRENT_NODES" && \
        grep -qx /ear_servo_control_node <<<"$CURRENT_NODES" && \
        grep -qx /body_control_node <<<"$CURRENT_NODES" && \
@@ -321,6 +349,10 @@ if [[ "$STARTUP_READY" != true ]]; then
   if [[ "$MODE" == "hardware" && -f "$ROOT/runtime/logs/ros.log" ]]; then
     grep -E 'startup neutral|ear neutral|startup_home|servo control stopped|mode=ERROR|fault is latched' \
       "$ROOT/runtime/logs/ros.log" | tail -n 30 >&2 || true
+    if [[ -s "$ROOT/runtime/logs/ros-node-list-error.log" ]]; then
+      echo "最后一次 ROS 节点查询错误：" >&2
+      tail -n 20 "$ROOT/runtime/logs/ros-node-list-error.log" >&2
+    fi
   fi
   exit 1
 fi
@@ -333,11 +365,12 @@ echo "纯表情页: $EXPRESSION_URL"
 echo "日志目录: $ROOT/runtime/logs"
 echo "Pi到Orin视频: H.264 + MPEG-TS + UDP -> 192.168.50.1:5000（640x480@20, pkt_size=1316）"
 echo "Orin视觉回传: POST /api/v1/perception/vision（Agent仅监听127.0.0.1:8878，供SSH隧道访问）"
+echo "仿真视频上源: $VISION_API/api/v1/vision-stream（断流时回退vision-frame）"
 echo "本地camera_node和esp32_serial_node: 已关闭"
 if [[ -n "${BANGBOO_AUDIO_TOKEN:-}" ]]; then
-  echo "远程语音接收: 127.0.0.1:8878（Token 已加载）"
+  echo "远程语音接收: 192.168.50.2:8879（Token 已加载）"
 else
-  echo "远程语音接收: 127.0.0.1:8878（Token 未配置）"
+  echo "远程语音接收: 192.168.50.2:8879（Token 未配置）"
 fi
 if [[ "$AUDIO_SERVICE_ACTIVE" == true ]]; then
   echo "动作音频输出: $AUDIO_DEVICE（由 bangboo-audio.service 独占）"
@@ -345,5 +378,10 @@ elif [[ "$MODE" == "hardware" ]]; then
   echo "动作音频输出: $AUDIO_DEVICE（由 raspi_audio_node 独占）"
 else
   echo "动作音频输出: $AUDIO_DEVICE（网页仿真播放器）"
+fi
+if [[ "$MODE" == "hardware" ]]; then
+  echo "触觉输入: 树莓派 BCM GPIO（头部右侧为 GPIO27）"
+else
+  echo "触觉输入: 网页仿真"
 fi
 wait

@@ -1,0 +1,13 @@
+[Unit]
+Description=Bangboo Pi camera H.264 MPEG-TS UDP stream to Orin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/bangboo-video-stream
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

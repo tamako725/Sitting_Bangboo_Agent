@@ -6,10 +6,17 @@ import math
 
 import numpy as np
 
+from .face_geometry import (
+    face_target_point,
+    screen_aim_error_degrees,
+    screen_top_and_normal,
+    solve_screen_aim,
+)
 from .motion import JOINT_LIMITS, JOINT_NAMES
 
 
 PITCH_INDEX = JOINT_NAMES.index("pitch_link")
+ROLL_INDEX = JOINT_NAMES.index("roll_link")
 YAW_INDEX = JOINT_NAMES.index("yaw_link")
 ALL_ACTION_CODES = tuple(
     f"M{m}U{u}I{i}E{e}"
@@ -34,6 +41,20 @@ ENVIRONMENT_GAZE_ACTION_CODES = frozenset(
         "M2U1I0E1",
     }
 )
+# Observation performances normally redirect their authored head target to the
+# detected face for the complete motion. Gentle search and both shy actions are
+# deliberately excluded so their authored look-away beats remain visible.
+OBSERVATION_CONTINUOUS_FACE_CODES = frozenset(
+    {
+        "M1U0I0E0",
+        "M1U0I0E1",
+        "M1U0I1E1",
+        "M1U1I0E0",
+        "M1U1I0E1",
+        "M2U1I0E1",
+    }
+)
+MOTION_PHASES = frozenset({"once", "entry", "loop", "exit"})
 
 
 @dataclass(frozen=True)
@@ -134,7 +155,6 @@ class EyeGazeController:
             mode in {
                 "search-turn-to-face",
                 "search-face-lock",
-                "search-release",
             }
             and float(state.get("weight", 0.0)) > 0.0
         )
@@ -312,8 +332,8 @@ def _off() -> FaceTrackingPolicy:
 # Every logical action is deliberately present. "off" is a semantic decision,
 # not a fallback for a forgotten action.
 ACTION_POLICIES: dict[str, FaceTrackingPolicy] = {
-    # M1: older generic actions retain a low-weight tail. Search/invitation and
-    # newly authored scans use clip-specific face/head windows below.
+    # M1 policy modes also preserve the pre-expansion pupil schedule. The six
+    # continuous observation head overrides are applied separately in apply().
     "M1U0I0E0": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
     "M1U0I0E1": FaceTrackingPolicy("discovery_lock", 1.0, 0.25),
     "M1U0I1E0": FaceTrackingPolicy("gentle_search", 1.0, -10.0),
@@ -321,15 +341,16 @@ ACTION_POLICIES: dict[str, FaceTrackingPolicy] = {
     "M1U1I0E0": FaceTrackingPolicy("cautious_lock", 1.0, 0.25),
     "M1U1I0E1": FaceTrackingPolicy("nervous_release", 1.0, 0.25),
     "M1U1I1E0": FaceTrackingPolicy("shy_peek", 1.0, 0.25),
-    "M1U1I1E1": FaceTrackingPolicy("tail", M1_TAIL_STRENGTH, 0.25),
+    "M1U1I1E1": FaceTrackingPolicy("shy_initiation", 1.0, 0.25),
     # M2: direct responses. Low-intensity actions use short windows; shy
     # actions preserve authored look-away beats instead of staring continuously.
+    # Source confirmation is an observation action and follows the face.
     "M2U0I0E0": FaceTrackingPolicy("window", 0.65, -10.0),
     "M2U0I0E1": FaceTrackingPolicy("window", 0.70, -10.0),
     "M2U0I1E0": FaceTrackingPolicy("window", 1.0, -10.0),
     "M2U0I1E1": FaceTrackingPolicy("response_loop", 0.90, 0.0),
     "M2U1I0E0": FaceTrackingPolicy("angry_response", 0.90, 0.0),
-    "M2U1I0E1": _off(),
+    "M2U1I0E1": FaceTrackingPolicy("observation_face", 1.0, 0.25),
     "M2U1I1E0": FaceTrackingPolicy("cautious_response", 0.75, -10.0),
     "M2U1I1E1": FaceTrackingPolicy("shy_window", 0.50, -10.0),
     # M3: physical contact owns the performance. Only two positive/shy loop
@@ -346,14 +367,15 @@ ACTION_POLICIES: dict[str, FaceTrackingPolicy] = {
         "touch_shy", 0.30, 0.0, SAFE_TOUCH_TRACKING_AREAS
     ),
     "M3U1I1E1": _off(),
-    # M4: sleep/idle/unease stay authored. Half-awake acquires the user only
-    # near the end; companion/peek actions use restrained, intermittent gaze.
+    # M4: ordinary idle stays calmly attentive; uneasy idle checks the user
+    # intermittently. Sleep and bored rest remain fully authored. Half-awake,
+    # companion and peek actions keep their more specific semantic windows.
     "M4U0I0E0": _off(),
-    "M4U0I0E1": _off(),
+    "M4U0I0E1": FaceTrackingPolicy("idle_face", 1.0, 0.0),
     "M4U0I1E0": FaceTrackingPolicy("half_awake", 0.45, 10.0),
     "M4U0I1E1": FaceTrackingPolicy("quiet_companion", 0.65, 0.0),
     "M4U1I0E0": _off(),
-    "M4U1I0E1": _off(),
+    "M4U1I0E1": FaceTrackingPolicy("uneasy_idle", 0.45, 0.0),
     "M4U1I1E0": FaceTrackingPolicy("peek", 0.55, -10.0),
     "M4U1I1E1": FaceTrackingPolicy("hesitant_companion", 0.45, 0.0),
 }
@@ -367,7 +389,11 @@ GUARDED_PEEK_AWAY_YAW_DEGREES = 5.25
 NEW_M1_WINDOW_MODES = frozenset(
     {"discovery_lock", "cautious_lock", "nervous_release", "shy_peek"}
 )
-ABSOLUTE_FACE_TARGET_MODES = NEW_M1_WINDOW_MODES | {"angry_response"}
+ABSOLUTE_FACE_TARGET_MODES = NEW_M1_WINDOW_MODES | {
+    "angry_response",
+    "idle_face",
+    "shy_initiation",
+}
 NEW_M1_HEAD_WINDOWS = {
     "M1U0I0E1": (
         AttentionWindow("once", 62.0, 68.0, 72.0, 78.0, 0.35),
@@ -567,6 +593,13 @@ def _m1_tail_weight(sample: dict) -> float:
     return 0.0
 
 
+def _shy_initiation_weight(sample: dict) -> float:
+    """Keep the authored shy-away performance, then lock the final invitation."""
+    if sample.get("phase") != "once":
+        return 0.0
+    return _ramp(float(sample.get("frame") or 0.0), 219.0, 240.0)
+
+
 def _m1_invitation_weight(sample: dict) -> float:
     if sample.get("phase") != "once":
         return 0.0
@@ -609,8 +642,12 @@ def _base_policy_weight(policy: FaceTrackingPolicy, sample: dict) -> float:
 
     if policy.mode in NEW_M1_WINDOW_MODES:
         return _new_m1_head_weight(sample)
+    if policy.mode == "shy_initiation":
+        return _shy_initiation_weight(sample)
     if policy.mode == "angry_response":
         return 1.0
+    if policy.mode in {"idle_face", "uneasy_idle"}:
+        return 1.0 if phase in MOTION_PHASES else 0.0
     if code == "M1U0I1E1":
         return max(
             _m1_invitation_weight(sample),
@@ -717,6 +754,31 @@ def _policy_weight(
     return nominal
 
 
+def _observation_gaze_weight(
+    policy: FaceTrackingPolicy,
+    sample: dict,
+    source_yaw: float,
+) -> float:
+    """Return the pre-expansion pupil schedule for an observation action."""
+    code = str(sample.get("code") or "")
+    phase = str(sample.get("phase") or "")
+    frame = float(sample.get("frame") or 0.0)
+    if code not in ENVIRONMENT_GAZE_ACTION_CODES or phase not in MOTION_PHASES:
+        return 0.0
+    if policy.mode in NEW_M1_WINDOW_MODES:
+        return _new_m1_gaze_weight(sample)
+    if code == "M1U0I1E0":
+        turn_start = max(0.0, 33.0 - FACE_LOCK_WINDOW_MARGIN_FRAMES)
+        if phase == "once" and turn_start <= frame <= 141.0:
+            return 1.0
+        return M1_TAIL_STRENGTH * _m1_tail_weight(sample)
+    if code == "M1U1I1E1":
+        return M1_TAIL_STRENGTH * _m1_tail_weight(sample)
+    if code == "M2U1I0E1":
+        return 0.0
+    return policy.strength * _policy_weight(policy, sample, source_yaw)
+
+
 class FaceAttentionController:
     """Retarget selected authored head-motion windows to a base-frame face anchor."""
 
@@ -764,17 +826,53 @@ class FaceAttentionController:
         self.max_blended_yaw = math.radians(
             max(0.0, float(values.get("max_blended_yaw_degrees", 0.0)))
         )
+        self.camera_coordinate_frame = str(
+            values.get("camera_coordinate_frame", "head_mounted_screen")
+        )
+        if self.camera_coordinate_frame not in {
+            "fixed_robot_base",
+            "head_mounted_screen",
+        }:
+            raise ValueError(
+                "face_tracking.camera_coordinate_frame must be "
+                "'fixed_robot_base' or 'head_mounted_screen'"
+            )
+        self.target_distance_meters = max(
+            0.05, float(values.get("target_distance_meters", 0.65))
+        )
+        neutral_screen_top, _ = screen_top_and_normal(0.0, 0.0, 0.0)
+        fixed_origin = np.asarray(
+            values.get(
+                "fixed_camera_origin_robot_base_m",
+                neutral_screen_top,
+            ),
+            dtype=np.float64,
+        )
+        if fixed_origin.shape != (3,) or not np.isfinite(fixed_origin).all():
+            raise ValueError(
+                "face_tracking.fixed_camera_origin_robot_base_m must contain "
+                "three finite values"
+            )
+        self.fixed_camera_origin = fixed_origin
         self._rng = np.random.default_rng(random_seed)
         self._last_sequence: int | None = None
         self._track_id: str | None = None
-        self._commanded_pose_history: deque[tuple[float, float, float]] = deque()
+        self._commanded_pose_history: deque[
+            tuple[float, float, float, float]
+        ] = deque()
         self._spatial_anchor_valid = False
         self._spatial_anchor_pitch = 0.0
         self._spatial_anchor_yaw = 0.0
         self._capture_head_pitch = 0.0
+        self._capture_head_roll = 0.0
         self._capture_head_yaw = 0.0
         self._camera_ray_pitch = 0.0
         self._camera_ray_yaw = 0.0
+        self._target_point_robot_base: np.ndarray | None = None
+        self._target_solution_error_degrees: float | None = None
+        self._target_solution_reachable = False
+        self._target_pitch_saturated = False
+        self._target_yaw_saturated = False
         self._filtered_pitch = 0.0
         self._filtered_yaw = 0.0
         self._last_filter_at: float | None = None
@@ -808,6 +906,7 @@ class FaceAttentionController:
         sample = (
             timestamp,
             float(pose[PITCH_INDEX]),
+            float(pose[ROLL_INDEX]),
             float(pose[YAW_INDEX]),
         )
         if self._commanded_pose_history and timestamp < self._commanded_pose_history[-1][0]:
@@ -824,15 +923,17 @@ class FaceAttentionController:
         ):
             self._commanded_pose_history.popleft()
 
-    def _commanded_pose_at(self, captured_at: float) -> tuple[float, float]:
+    def _commanded_pose_at(
+        self, captured_at: float
+    ) -> tuple[float, float, float]:
         if not self._commanded_pose_history:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
         if captured_at <= self._commanded_pose_history[0][0]:
-            _, pitch, yaw = self._commanded_pose_history[0]
-            return pitch, yaw
+            _, pitch, roll, yaw = self._commanded_pose_history[0]
+            return pitch, roll, yaw
         if captured_at >= self._commanded_pose_history[-1][0]:
-            _, pitch, yaw = self._commanded_pose_history[-1]
-            return pitch, yaw
+            _, pitch, roll, yaw = self._commanded_pose_history[-1]
+            return pitch, roll, yaw
 
         previous = self._commanded_pose_history[0]
         for following in tuple(self._commanded_pose_history)[1:]:
@@ -842,11 +943,12 @@ class FaceAttentionController:
                     0.0 if duration <= 0.0 else (captured_at - previous[0]) / duration
                 )
                 pitch = previous[1] + fraction * (following[1] - previous[1])
-                yaw = previous[2] + fraction * (following[2] - previous[2])
-                return float(pitch), float(yaw)
+                roll = previous[2] + fraction * (following[2] - previous[2])
+                yaw = previous[3] + fraction * (following[3] - previous[3])
+                return float(pitch), float(roll), float(yaw)
             previous = following
-        _, pitch, yaw = self._commanded_pose_history[-1]
-        return pitch, yaw
+        _, pitch, roll, yaw = self._commanded_pose_history[-1]
+        return pitch, roll, yaw
 
     def _clear_spatial_anchor(self, now: float) -> None:
         self._track_id = None
@@ -854,9 +956,15 @@ class FaceAttentionController:
         self._spatial_anchor_pitch = 0.0
         self._spatial_anchor_yaw = 0.0
         self._capture_head_pitch = 0.0
+        self._capture_head_roll = 0.0
         self._capture_head_yaw = 0.0
         self._camera_ray_pitch = 0.0
         self._camera_ray_yaw = 0.0
+        self._target_point_robot_base = None
+        self._target_solution_error_degrees = None
+        self._target_solution_reachable = False
+        self._target_pitch_saturated = False
+        self._target_yaw_saturated = False
         self._filtered_pitch = 0.0
         self._filtered_yaw = 0.0
         self._last_filter_at = None
@@ -919,23 +1027,69 @@ class FaceAttentionController:
             if math.isfinite(candidate):
                 camera_captured = candidate
                 break
-        capture_head_pitch, capture_head_yaw = self._commanded_pose_at(
+        capture_head_pitch, capture_head_roll, capture_head_yaw = self._commanded_pose_at(
             camera_captured
         )
-        anchor_pitch = float(
-            np.clip(
-                capture_head_pitch + camera_ray_pitch,
-                -self.max_pitch,
-                self.max_pitch,
-            )
+        target_point = face_target_point(
+            azimuth=camera_ray_yaw,
+            elevation=camera_ray_pitch,
+            distance=self.target_distance_meters,
+            coordinate_frame=self.camera_coordinate_frame,
+            fixed_origin=self.fixed_camera_origin,
+            capture_pose=(
+                capture_head_pitch,
+                capture_head_roll,
+                capture_head_yaw,
+            ),
         )
-        anchor_yaw = float(
-            np.clip(
-                capture_head_yaw + camera_ray_yaw,
-                -self.max_yaw,
-                self.max_yaw,
+        if self.camera_coordinate_frame == "fixed_robot_base":
+            solution = solve_screen_aim(
+                target_point,
+                roll=capture_head_roll,
+                initial_pitch=capture_head_pitch + camera_ray_pitch,
+                initial_yaw=capture_head_yaw + camera_ray_yaw,
+                pitch_limits=(-self.max_pitch, self.max_pitch),
+                yaw_limits=(-self.max_yaw, self.max_yaw),
             )
-        )
+            anchor_pitch = solution.pitch
+            anchor_yaw = solution.yaw
+            self._target_solution_error_degrees = solution.error_degrees
+            self._target_solution_reachable = solution.reachable
+            self._target_pitch_saturated = solution.pitch_saturated
+            self._target_yaw_saturated = solution.yaw_saturated
+        else:
+            # A camera mounted with the face screen sees angular error relative
+            # to the commanded capture pose, so its screen extrinsic cancels in
+            # the closed loop. Preserve that proven low-latency angular path.
+            anchor_pitch = float(
+                np.clip(
+                    capture_head_pitch + camera_ray_pitch,
+                    -self.max_pitch,
+                    self.max_pitch,
+                )
+            )
+            anchor_yaw = float(
+                np.clip(
+                    capture_head_yaw + camera_ray_yaw,
+                    -self.max_yaw,
+                    self.max_yaw,
+                )
+            )
+            self._target_solution_error_degrees = screen_aim_error_degrees(
+                anchor_pitch,
+                capture_head_roll,
+                anchor_yaw,
+                target_point,
+            )
+            self._target_solution_reachable = bool(
+                self._target_solution_error_degrees <= 0.05
+            )
+            self._target_pitch_saturated = bool(
+                abs(anchor_pitch) >= self.max_pitch - 1e-7
+            )
+            self._target_yaw_saturated = bool(
+                abs(anchor_yaw) >= self.max_yaw - 1e-7
+            )
 
         first_anchor = not self._spatial_anchor_valid
         track_changed = self._track_id != track_id
@@ -960,9 +1114,11 @@ class FaceAttentionController:
             self._filtered_pitch += alpha * (anchor_pitch - self._filtered_pitch)
             self._filtered_yaw += alpha * (anchor_yaw - self._filtered_yaw)
         self._capture_head_pitch = capture_head_pitch
+        self._capture_head_roll = capture_head_roll
         self._capture_head_yaw = capture_head_yaw
         self._camera_ray_pitch = camera_ray_pitch
         self._camera_ray_yaw = camera_ray_yaw
+        self._target_point_robot_base = target_point
         self._spatial_anchor_pitch = self._filtered_pitch
         self._spatial_anchor_yaw = self._filtered_yaw
         self._spatial_anchor_valid = True
@@ -1070,6 +1226,12 @@ class FaceAttentionController:
                 "away": (2.0, 4.5),
                 "drift_back": (0.4, 0.8),
             },
+            "uneasy_idle": {
+                "face": (0.8, 1.8),
+                "drift_away": (0.3, 0.6),
+                "away": (0.8, 2.2),
+                "drift_back": (0.3, 0.6),
+            },
             "touch_companion": {
                 "face": (1.5, 3.0),
                 "drift_away": (0.4, 0.8),
@@ -1095,6 +1257,8 @@ class FaceAttentionController:
         elif phase == "drift_away":
             if policy_mode == "quiet_companion":
                 yaw_range, pitch_range = (8.0, 15.0), (-6.0, 6.0)
+            elif policy_mode == "uneasy_idle":
+                yaw_range, pitch_range = (6.0, 12.0), (-3.0, 3.0)
             elif policy_mode == "touch_companion":
                 yaw_range, pitch_range = (6.0, 11.0), (-4.0, 4.0)
             else:
@@ -1141,13 +1305,6 @@ class FaceAttentionController:
             target[YAW_INDEX] = self._followed_yaw
             return target, "m1-tail", M1_TAIL_STRENGTH * tail_weight
         frame = float(sample.get("frame") or 0.0)
-        if frame > 141.0:
-            if tail_weight <= 0.0:
-                return source.copy(), "off", 0.0
-            target = source.copy()
-            target[PITCH_INDEX] += self._followed_pitch
-            target[YAW_INDEX] = self._followed_yaw
-            return target, "m1-tail", M1_TAIL_STRENGTH * tail_weight
         target = source.copy()
         source_pitch = float(source[PITCH_INDEX])
         source_yaw = float(source[YAW_INDEX])
@@ -1159,7 +1316,6 @@ class FaceAttentionController:
             else -face_yaw
         )
         turn_start = max(0.0, 33.0 - FACE_LOCK_WINDOW_MARGIN_FRAMES)
-        release_end = 141.0 + FACE_LOCK_WINDOW_MARGIN_FRAMES
         if frame < turn_start:
             weight = _ramp(frame, 0.0, max(0.0, turn_start - 9.0))
             target[YAW_INDEX] = (1.0 - weight) * source_yaw + weight * away_yaw
@@ -1168,17 +1324,14 @@ class FaceAttentionController:
         elif frame <= 51.0:
             weight = _ramp(frame, turn_start, 51.0)
             target[YAW_INDEX] = (1.0 - weight) * away_yaw + weight * face_yaw
-            target[PITCH_INDEX] = source_pitch + weight * face_pitch
+            target[PITCH_INDEX] = (
+                (1.0 - weight) * source_pitch + weight * face_pitch
+            )
             mode = "search-turn-to-face"
-        elif frame <= 112.0:
-            target[YAW_INDEX] = face_yaw
-            target[PITCH_INDEX] = source_pitch + face_pitch
-            mode = "search-face-lock"
         else:
-            release = _ramp(frame, 112.0, release_end)
-            target[YAW_INDEX] = (1.0 - release) * face_yaw + release * source_yaw
-            target[PITCH_INDEX] = source_pitch + (1.0 - release) * face_pitch
-            mode = "search-release"
+            target[YAW_INDEX] = face_yaw
+            target[PITCH_INDEX] = face_pitch
+            mode = "search-face-lock"
         return target, mode, 1.0
 
     def apply(
@@ -1198,6 +1351,7 @@ class FaceAttentionController:
             if policy.mode in {
                 "quiet_companion",
                 "hesitant_companion",
+                "uneasy_idle",
                 "touch_companion",
                 "touch_shy",
             }:
@@ -1221,10 +1375,14 @@ class FaceAttentionController:
                 weight=0.0,
                 target_gain=0.0,
                 touch_allowed=touch_allowed,
+                output_pose=result,
             )
 
         target_gain, target_status = self._target_gain(float(now))
         followed_pitch, followed_yaw = self._update_angle_follower(float(now))
+        observation_gaze_weight = _observation_gaze_weight(
+            policy, sample, float(source[YAW_INDEX])
+        )
 
         if policy.mode == "gentle_search":
             custom, mode, tracking_strength = self._gentle_search_pose(
@@ -1242,13 +1400,26 @@ class FaceAttentionController:
             effective_weight = weight * blend_gain
             result = source + effective_weight * (custom - source)
         else:
-            policy_weight = (
-                _policy_weight(policy, sample, float(source[YAW_INDEX]))
-                if touch_allowed
-                else 0.0
+            continuous_observation = code in OBSERVATION_CONTINUOUS_FACE_CODES
+            if continuous_observation:
+                policy_weight = (
+                    1.0
+                    if str(sample.get("phase") or "") in MOTION_PHASES
+                    else 0.0
+                )
+                tracking_strength = 1.0
+            else:
+                policy_weight = (
+                    _policy_weight(policy, sample, float(source[YAW_INDEX]))
+                    if touch_allowed
+                    else 0.0
+                )
+                tracking_strength = policy.strength
+            absolute_face_target = (
+                continuous_observation
+                or policy.mode in ABSOLUTE_FACE_TARGET_MODES
             )
-            absolute_face_target = policy.mode in ABSOLUTE_FACE_TARGET_MODES
-            desired_weight = policy.strength * policy_weight * target_gain
+            desired_weight = tracking_strength * policy_weight * target_gain
             weight = self._smoothed_weight(desired_weight, float(now))
             blend_gain = float(
                 np.clip(sample.get("motion_blend_weight", 1.0), 0.0, 1.0)
@@ -1256,13 +1427,16 @@ class FaceAttentionController:
             effective_weight = weight * blend_gain
             offset = np.zeros(2, dtype=np.float64)
             mode = (
-                policy.mode
+                "observation-face"
+                if continuous_observation and desired_weight > 0.0
+                else policy.mode
                 if absolute_face_target and desired_weight > 0.0
                 else "track" if desired_weight > 0.0 else "off"
             )
             if policy.mode in {
                 "quiet_companion",
                 "hesitant_companion",
+                "uneasy_idle",
                 "touch_companion",
                 "touch_shy",
             } and policy_weight > 0.0:
@@ -1340,8 +1514,10 @@ class FaceAttentionController:
         )
         if not active and mode not in {"search-away", "search-turn-to-face"}:
             mode = "off"
-        if policy.mode in NEW_M1_WINDOW_MODES:
-            gaze_weight = _new_m1_gaze_weight(sample) * target_gain
+        if code in ENVIRONMENT_GAZE_ACTION_CODES:
+            gaze_weight = observation_gaze_weight * target_gain
+            if policy.mode not in NEW_M1_WINDOW_MODES:
+                gaze_weight *= blend_gain
             gaze_active = gaze_weight > 1e-4
         else:
             gaze_weight = effective_weight
@@ -1349,7 +1525,6 @@ class FaceAttentionController:
                 mode in {
                     "search-turn-to-face",
                     "search-face-lock",
-                    "search-release",
                 }
                 and effective_weight > 0.0
             )
@@ -1366,6 +1541,7 @@ class FaceAttentionController:
             gaze_weight=gaze_weight,
             blended_yaw_limited=blended_yaw_limited,
             blended_yaw_before_limit=blended_yaw_before_limit,
+            output_pose=result,
         )
 
     def _state(
@@ -1383,11 +1559,12 @@ class FaceAttentionController:
         gaze_weight: float | None = None,
         blended_yaw_limited: bool = False,
         blended_yaw_before_limit: float = 0.0,
+        output_pose: np.ndarray | None = None,
     ) -> dict:
         resolved_gaze_active = active if gaze_active is None else gaze_active
         resolved_gaze_weight = weight if gaze_weight is None else gaze_weight
         if self._spatial_anchor_valid and self._commanded_pose_history:
-            _, commanded_pitch, commanded_yaw = self._commanded_pose_history[-1]
+            _, commanded_pitch, _, commanded_yaw = self._commanded_pose_history[-1]
             gaze_target_pitch = self._followed_pitch - commanded_pitch
             gaze_target_yaw = self._followed_yaw - commanded_yaw
         elif self._spatial_anchor_valid:
@@ -1396,6 +1573,14 @@ class FaceAttentionController:
         else:
             gaze_target_pitch = 0.0
             gaze_target_yaw = 0.0
+        screen_aim_error: float | None = None
+        if self._target_point_robot_base is not None and output_pose is not None:
+            screen_aim_error = screen_aim_error_degrees(
+                float(output_pose[PITCH_INDEX]),
+                float(output_pose[ROLL_INDEX]),
+                float(output_pose[YAW_INDEX]),
+                self._target_point_robot_base,
+            )
         return {
             "enabled": self.enabled,
             "active": bool(active),
@@ -1415,8 +1600,31 @@ class FaceAttentionController:
                 math.degrees(blended_yaw_before_limit), 4
             ),
             "target_track_id": self._track_id,
-            "anchor_coordinate_frame": "robot_base_commanded_angles",
+            "camera_coordinate_frame": self.camera_coordinate_frame,
+            "anchor_coordinate_frame": (
+                "robot_base_screen_aim"
+                if self.camera_coordinate_frame == "fixed_robot_base"
+                else "robot_base_commanded_angles"
+            ),
             "spatial_anchor_valid": self._spatial_anchor_valid,
+            "target_point_robot_base_m": (
+                [round(float(value), 6) for value in self._target_point_robot_base]
+                if self._target_point_robot_base is not None
+                else None
+            ),
+            "target_solution_error_degrees": (
+                round(float(self._target_solution_error_degrees), 4)
+                if self._target_solution_error_degrees is not None
+                else None
+            ),
+            "target_solution_reachable": self._target_solution_reachable,
+            "target_pitch_saturated": self._target_pitch_saturated,
+            "target_yaw_saturated": self._target_yaw_saturated,
+            "screen_aim_error_degrees": (
+                round(float(screen_aim_error), 4)
+                if screen_aim_error is not None
+                else None
+            ),
             "spatial_anchor_pitch_degrees": round(
                 math.degrees(self._spatial_anchor_pitch), 4
             ),
@@ -1425,6 +1633,9 @@ class FaceAttentionController:
             ),
             "capture_head_pitch_degrees": round(
                 math.degrees(self._capture_head_pitch), 4
+            ),
+            "capture_head_roll_degrees": round(
+                math.degrees(self._capture_head_roll), 4
             ),
             "capture_head_yaw_degrees": round(
                 math.degrees(self._capture_head_yaw), 4
