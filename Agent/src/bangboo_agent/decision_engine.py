@@ -452,15 +452,38 @@ M4_NON_SLEEP_RELATIVE_WEIGHTS = {
     "M4U1I1E1": 0.01,  # 犹豫陪伴
 }
 _M4_NON_SLEEP_TOTAL = sum(M4_NON_SLEEP_RELATIVE_WEIGHTS.values())
+# U1动作使用旧版最终概率的一半；腾出的份额按原相对权重补给U0动作。
+# 睡眠仍固定占40%，不参与这次U0/U1再分配。
+M4_U1_PROBABILITY_SCALE = 0.50
+_M4_U1_RELATIVE_TOTAL = sum(
+    weight
+    for code, weight in M4_NON_SLEEP_RELATIVE_WEIGHTS.items()
+    if code.startswith("M4U1")
+)
+_M4_U0_RELATIVE_TOTAL = _M4_NON_SLEEP_TOTAL - _M4_U1_RELATIVE_TOTAL
+_M4_NON_SLEEP_PROBABILITY = 1.0 - M4_SLEEP_WEIGHT
+_M4_U1_PROBABILITY = (
+    _M4_NON_SLEEP_PROBABILITY
+    * _M4_U1_RELATIVE_TOTAL / _M4_NON_SLEEP_TOTAL
+    * M4_U1_PROBABILITY_SCALE
+)
+_M4_U0_PROBABILITY = _M4_NON_SLEEP_PROBABILITY - _M4_U1_PROBABILITY
 M4_IDLE_CYCLE_WEIGHTS = {
     SLEEP_ACTION_CODE: M4_SLEEP_WEIGHT,
     **{
-        code: weight / _M4_NON_SLEEP_TOTAL * (1.0 - M4_SLEEP_WEIGHT)
+        code: (
+            weight / _M4_U1_RELATIVE_TOTAL * _M4_U1_PROBABILITY
+            if code.startswith("M4U1")
+            else weight / _M4_U0_RELATIVE_TOTAL * _M4_U0_PROBABILITY
+        )
         for code, weight in M4_NON_SLEEP_RELATIVE_WEIGHTS.items()
     },
 }
 M4_SLEEP_SUPPRESS_SECONDS = 40.0
 M4_SLEEP_GATE_IDLE_PROBABILITY = 0.50
+# 进入M4后最晚60秒正式睡着；正常实时更新时会提前一个完整的8秒
+# 半梦半醒动作启动强制入睡门控，因此第52~60秒是可见的入睡过渡。
+M4_SLEEP_DEADLINE_SECONDS = 60.0
 
 # 32种动作母型的中文名称(来自产品文档)
 ACTION_NAMES = {
@@ -1482,6 +1505,7 @@ class M4IdleCycler:
     """
     M4期间按权重在八个子状态间轮换。进入M4后的前40秒排除睡眠；之后睡眠
     候选占40%。抽中睡眠候选时先完整播放半梦半醒，再以50/50进入待机或睡觉。
+    如果随机流程尚未睡着，第52秒强制开始半梦半醒，第60秒硬截止正式睡着。
     真正进入睡觉后保持锁存，直到语音、触摸或紧急输入让M离开M4。
     """
 
@@ -1495,6 +1519,9 @@ class M4IdleCycler:
         self.sleep_gate_requested_at = None
         self.sleep_bridge_started_at = None
         self.sleep_latched = False
+        self.sleep_gate_forced = False
+        self.force_action_switch = False
+        self.sleep_deadline_reached = False
 
     def reset(self):
         self.m4_entered_at = None
@@ -1506,6 +1533,9 @@ class M4IdleCycler:
         self.sleep_gate_requested_at = None
         self.sleep_bridge_started_at = None
         self.sleep_latched = False
+        self.sleep_gate_forced = False
+        self.force_action_switch = False
+        self.sleep_deadline_reached = False
 
     def _sleep_suppressed(self, now):
         return (
@@ -1518,13 +1548,14 @@ class M4IdleCycler:
         self.cycle_started_at = now
         self.loops_target = random.randint(M4_IDLE_CYCLE_MIN_LOOPS, M4_IDLE_CYCLE_MAX_LOOPS)
 
-    def _start_sleep_gate(self, now):
+    def _start_sleep_gate(self, now, force_sleep=False):
         self.current_override_code = WAKE_BRIDGE_ACTION_CODE
         self.cycle_started_at = now
         self.loops_target = None
         self.sleep_gate_pending = True
         self.sleep_gate_requested_at = now
         self.sleep_bridge_started_at = None
+        self.sleep_gate_forced = force_sleep
 
     def _reroll(self, now):
         exclude = {"M4U0I0E0"} if self._sleep_suppressed(now) else set()
@@ -1547,14 +1578,19 @@ class M4IdleCycler:
         self.sleep_gate_pending = False
         self.sleep_gate_requested_at = None
         self.sleep_bridge_started_at = None
-        if random.random() < M4_SLEEP_GATE_IDLE_PROBABILITY:
+        if (
+            not self.sleep_gate_forced
+            and random.random() < M4_SLEEP_GATE_IDLE_PROBABILITY
+        ):
             self._start_regular_cycle(IDLE_ACTION_CODE, now)
             return IDLE_ACTION_CODE
 
+        self.sleep_gate_forced = False
         self.current_override_code = SLEEP_ACTION_CODE
         self.cycle_started_at = now
         self.loops_target = None
         self.sleep_latched = True
+        self.force_action_switch = True
         return SLEEP_ACTION_CODE
 
     def update(self, m, natural_code, now, active_code=None, active_started_at=None):
@@ -1563,6 +1599,9 @@ class M4IdleCycler:
         natural_code: EUI位算出来的原始动作编码，M4期间会被这里的随机结果整体覆盖
         返回: 最终应该使用的动作编码
         """
+        self.force_action_switch = False
+        self.sleep_deadline_reached = False
+
         if m != "M4":
             self.reset()
             return natural_code
@@ -1572,6 +1611,26 @@ class M4IdleCycler:
 
         if self.sleep_latched:
             return SLEEP_ACTION_CODE
+
+        m4_elapsed = now - self.m4_entered_at
+        if m4_elapsed >= M4_SLEEP_DEADLINE_SECONDS:
+            self.sleep_gate_pending = False
+            self.sleep_gate_forced = False
+            self.current_override_code = SLEEP_ACTION_CODE
+            self.cycle_started_at = now
+            self.loops_target = None
+            self.sleep_latched = True
+            self.force_action_switch = True
+            self.sleep_deadline_reached = True
+            return SLEEP_ACTION_CODE
+
+        bridge_start = M4_SLEEP_DEADLINE_SECONDS - _duration_of(WAKE_BRIDGE_ACTION_CODE)
+        if m4_elapsed >= bridge_start:
+            if self.sleep_gate_pending:
+                self.sleep_gate_forced = True
+            else:
+                self._start_sleep_gate(now, force_sleep=True)
+                self.force_action_switch = True
 
         if self.sleep_gate_pending:
             return self._update_sleep_gate(now, active_code, active_started_at)
@@ -1851,13 +1910,19 @@ class RuleBasedDecisionEngine:
             active_code=self.action_selector.current_action_code,
             active_started_at=self.action_selector.action_started_at,
         )
-
-        final_code = self.semantic_transition_guard.update(
-            current_code=self.action_selector.current_action_code,
-            desired_code=final_code,
-            current_started_at=self.action_selector.action_started_at,
-            now=now,
+        force_action_switch = (
+            force_action_switch or self.m4_idle_cycler.force_action_switch
         )
+
+        if self.m4_idle_cycler.sleep_deadline_reached:
+            self.semantic_transition_guard.reset()
+        else:
+            final_code = self.semantic_transition_guard.update(
+                current_code=self.action_selector.current_action_code,
+                desired_code=final_code,
+                current_started_at=self.action_selector.action_started_at,
+                now=now,
+            )
 
         final_code, hold_force_switch = self.hold_touch_sequencer.update(
             touch_state=touch_state,

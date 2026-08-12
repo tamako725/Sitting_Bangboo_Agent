@@ -10,6 +10,7 @@ from bangboo_agent.decision_engine import (
     IDLE_ACTION_CODE,
     M4_IDLE_CYCLE_WEIGHTS,
     M4_NON_SLEEP_RELATIVE_WEIGHTS,
+    M4_SLEEP_DEADLINE_SECONDS,
     M4_SLEEP_SUPPRESS_SECONDS,
     M4IdleCycler,
     RuleBasedDecisionEngine,
@@ -45,32 +46,59 @@ def _snapshot(*, vision=None, audio=None, physical=None, sequence=1):
     }
 
 
-def test_m4_sleep_weight_is_40_percent_and_other_weights_keep_their_ratios():
+def test_m4_u1_probabilities_are_halved_while_sleep_stays_at_40_percent():
     assert math.isclose(sum(M4_IDLE_CYCLE_WEIGHTS.values()), 1.0)
     assert M4_IDLE_CYCLE_WEIGHTS[SLEEP_ACTION_CODE] == 0.40
-    assert math.isclose(
-        sum(M4_IDLE_CYCLE_WEIGHTS[code] for code in M4_NON_SLEEP_RELATIVE_WEIGHTS),
-        0.60,
-    )
-    baseline = M4_NON_SLEEP_RELATIVE_WEIGHTS[IDLE_ACTION_CODE]
-    normalized = M4_IDLE_CYCLE_WEIGHTS[IDLE_ACTION_CODE]
+    non_sleep_total = sum(M4_NON_SLEEP_RELATIVE_WEIGHTS.values())
     for code, weight in M4_NON_SLEEP_RELATIVE_WEIGHTS.items():
+        if not code.startswith("M4U1"):
+            continue
+        previous_probability = weight / non_sleep_total * 0.60
         assert math.isclose(
-            M4_IDLE_CYCLE_WEIGHTS[code] / normalized,
-            weight / baseline,
+            M4_IDLE_CYCLE_WEIGHTS[code],
+            previous_probability * 0.50,
         )
 
 
 def test_hesitant_companion_probability_before_and_after_sleep_window():
     hesitant_code = "M4U1I1E1"
-    non_sleep_total = sum(M4_NON_SLEEP_RELATIVE_WEIGHTS.values())
-    before_40_seconds = (
-        M4_NON_SLEEP_RELATIVE_WEIGHTS[hesitant_code] / non_sleep_total
+    non_sleep_probability = sum(
+        M4_IDLE_CYCLE_WEIGHTS[code]
+        for code in M4_NON_SLEEP_RELATIVE_WEIGHTS
     )
+    before_40_seconds = M4_IDLE_CYCLE_WEIGHTS[hesitant_code] / non_sleep_probability
     after_40_seconds = M4_IDLE_CYCLE_WEIGHTS[hesitant_code]
 
-    assert math.isclose(before_40_seconds, 1 / 92)
-    assert math.isclose(after_40_seconds, 3 / 460)
+    assert math.isclose(before_40_seconds, 1 / 184)
+    assert math.isclose(after_40_seconds, 3 / 920)
+
+
+def test_removed_u1_probability_is_distributed_proportionally_to_u0_actions():
+    u0_codes = [
+        code for code in M4_NON_SLEEP_RELATIVE_WEIGHTS
+        if code.startswith("M4U0")
+    ]
+    u1_codes = [
+        code for code in M4_NON_SLEEP_RELATIVE_WEIGHTS
+        if code.startswith("M4U1")
+    ]
+    old_total = sum(M4_NON_SLEEP_RELATIVE_WEIGHTS.values())
+    old_u1_probability = sum(
+        M4_NON_SLEEP_RELATIVE_WEIGHTS[code] / old_total * 0.60
+        for code in u1_codes
+    )
+
+    assert math.isclose(
+        sum(M4_IDLE_CYCLE_WEIGHTS[code] for code in u0_codes),
+        0.60 - old_u1_probability * 0.50,
+    )
+    baseline = u0_codes[0]
+    for code in u0_codes[1:]:
+        assert math.isclose(
+            M4_IDLE_CYCLE_WEIGHTS[code] / M4_IDLE_CYCLE_WEIGHTS[baseline],
+            M4_NON_SLEEP_RELATIVE_WEIGHTS[code]
+            / M4_NON_SLEEP_RELATIVE_WEIGHTS[baseline],
+        )
 
 
 def test_sleep_is_excluded_before_40_seconds_and_allowed_at_40(monkeypatch):
@@ -86,6 +114,45 @@ def test_sleep_is_excluded_before_40_seconds_and_allowed_at_40(monkeypatch):
     cycler._reroll(M4_SLEEP_SUPPRESS_SECONDS - 0.001)
     cycler._reroll(M4_SLEEP_SUPPRESS_SECONDS)
     assert seen_exclusions == [{SLEEP_ACTION_CODE}, set()]
+
+
+def test_m4_is_formally_asleep_by_60_seconds(monkeypatch):
+    awake_code = "M4U1I1E1"
+    monkeypatch.setattr(
+        decision_engine,
+        "_weighted_random_choice_excluding",
+        lambda _weights, _excluded: awake_code,
+    )
+    engine = RuleBasedDecisionEngine()
+
+    entered_m4 = engine.update({}, {}, now=0.0)
+    before_bridge = engine.update({}, {}, now=M4_SLEEP_DEADLINE_SECONDS - 8.001)
+    bridge = engine.update({}, {}, now=M4_SLEEP_DEADLINE_SECONDS - 8.0)
+    before_sleep = engine.update({}, {}, now=M4_SLEEP_DEADLINE_SECONDS - 0.001)
+    asleep = engine.update({}, {}, now=M4_SLEEP_DEADLINE_SECONDS)
+
+    assert entered_m4["M"] == "M4"
+    assert before_bridge["action_code"] == awake_code
+    assert bridge["action_code"] == WAKE_BRIDGE_ACTION_CODE
+    assert before_sleep["action_code"] == WAKE_BRIDGE_ACTION_CODE
+    assert asleep["action_code"] == SLEEP_ACTION_CODE
+
+
+def test_m4_sleep_deadline_survives_a_missed_bridge_start_update(monkeypatch):
+    awake_code = "M4U1I1E1"
+    monkeypatch.setattr(
+        decision_engine,
+        "_weighted_random_choice_excluding",
+        lambda _weights, _excluded: awake_code,
+    )
+    engine = RuleBasedDecisionEngine()
+
+    engine.update({}, {}, now=0.0)
+    active = engine.update({}, {}, now=3.0)
+    asleep = engine.update({}, {}, now=M4_SLEEP_DEADLINE_SECONDS)
+
+    assert active["action_code"] == awake_code
+    assert asleep["action_code"] == SLEEP_ACTION_CODE
 
 
 def test_sleep_candidate_runs_full_half_awake_then_chooses_and_latches_sleep(monkeypatch):
