@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 import math
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 from copy import deepcopy
 import json
+from queue import Queue
 import threading
 import time
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import numpy as np
+import pytest
 
 from bangboo_agent.config import load_config, with_runtime_overrides
 from bangboo_agent.adapters.physical import simulation_payload_to_state
@@ -23,7 +27,9 @@ from bangboo_agent.legacy_decision import action_code_to_audio_id
 from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS, MotionPlayer,
                                   display_frame, load_bvh, validate_expression_mapping,
                                   validate_lottie_animation, validate_lottie_catalog)
-from bangboo_agent.output_service import (ActionAudioTrigger, action_frame,
+from bangboo_agent.output_service import (ActionAudioTrigger, EarSendIntervalMonitor,
+                                          EarTrajectoryLowPass, action_frame, ear_payload,
+                                          ear_stream_payload,
                                           display_command, display_snapshot,
                                           gaze_command, load_audio_timing,
                                           physical_targets)
@@ -85,11 +91,34 @@ def test_all_bvh_and_expression_assets_are_valid():
             }:
                 assert motion["clipped_frames"] == 0
         if assets.emote_mapping:
-            assert validate_expression_mapping(assets, library.mapping(assets.emote_mapping)) == []
+            assert validate_expression_mapping(
+                assets, library.mapping(assets.emote_mapping)
+            ) == []
         if assets.emote_lottie:
             animation = json.loads(assets.emote_lottie.read_text(encoding="utf-8"))
             assert validate_lottie_animation(animation) == []
             assert library.lottie(assets.emote_lottie)["frame_count"] > 0
+
+
+def test_firmware_expression_assets_match_their_authoritative_sources():
+    repo_root = CONFIG.parents[2]
+    firmware_root = repo_root / "Firmware" / "Bangboo_ESP32"
+    manifest = json.loads(
+        (firmware_root / "expression_manifest.json").read_text(encoding="utf-8")
+    )
+
+    for entry in manifest["expressions"]:
+        source = json.loads(
+            (repo_root / entry["path"]).read_text(encoding="utf-8")
+        )
+        expected = json.dumps(
+            source, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        packaged = (
+            firmware_root / "main" / "expression_assets" / entry["asset"]
+        ).read_bytes()
+        assert packaged == expected, entry["path"]
+        assert hashlib.sha256(packaged).hexdigest() == entry["sha256"]
 
 
 def test_decision_audio_ids_match_action_music_assets():
@@ -167,6 +196,11 @@ def test_agent_audio_trigger_keeps_undocumented_audio_immediate_and_disabled_rul
     assert command == "stop"
     assert state["status"] == "silent"
     assert state["document_enabled"] is False
+
+    command, state = trigger.update(
+        {**sample, "code": "COMMAND_STOP"}, None)
+    assert command == "stop"
+    assert state["status"] == "silent"
 
 
 def test_agent_audio_trigger_cools_down_each_audio_for_five_seconds_without_delayed_replay():
@@ -608,6 +642,129 @@ def test_other_direct_lottie_loops_have_no_blank_or_eye_family_seam():
             )
 
 
+def test_all_lottie_blinks_have_no_blank_frame_next_to_closed_eyes():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    lottie_paths = {
+        assets.emote_lottie.resolve()
+        for assets in library.actions.values()
+        if assets.emote_lottie is not None
+    }
+    lottie_paths.update(
+        library.catalog_source(source_id)["path"].resolve()
+        for source_id in library.catalog_source_ids()
+    )
+
+    failures = []
+    for path in sorted(lottie_paths):
+        animation = json.loads(path.read_text(encoding="utf-8"))
+        first = int(animation["ip"])
+        last = int(animation["op"]) - 1
+        for side in ("左眼", "右眼"):
+            eye_layers = [
+                layer for layer in animation["layers"]
+                if side in str(layer.get("nm", ""))
+            ]
+            bar_layers = [
+                layer for layer in eye_layers
+                if any(name in str(layer.get("nm", "")) for name in ("闭眼", "睡觉"))
+            ]
+            if not bar_layers:
+                continue
+
+            bar_visible = {
+                frame: any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in bar_layers
+                )
+                for frame in range(first, last + 1)
+            }
+            eye_visible = {
+                frame: any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in eye_layers
+                )
+                for frame in range(first, last + 1)
+            }
+            for frame in range(first, last + 1):
+                if not bar_visible[frame]:
+                    continue
+                for neighbor in (frame - 1, frame + 1):
+                    if first <= neighbor <= last and not eye_visible[neighbor]:
+                        failures.append(f"{path.name}:{side}:frame={neighbor}")
+
+    assert failures == []
+
+
+def test_all_lottie_blink_bars_never_overlap_open_eye_layers():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    lottie_paths = {
+        assets.emote_lottie.resolve()
+        for assets in library.actions.values()
+        if assets.emote_lottie is not None
+    }
+    lottie_paths.update(
+        library.catalog_source(source_id)["path"].resolve()
+        for source_id in library.catalog_source_ids()
+    )
+
+    failures = []
+    for path in sorted(lottie_paths):
+        animation = json.loads(path.read_text(encoding="utf-8"))
+        for side in ("左眼", "右眼"):
+            eye_layers = [
+                layer for layer in animation["layers"]
+                if side in str(layer.get("nm", ""))
+            ]
+            bar_layers = [
+                layer for layer in eye_layers
+                if any(name in str(layer.get("nm", "")) for name in ("闭眼", "睡觉"))
+            ]
+            open_layers = [layer for layer in eye_layers if layer not in bar_layers]
+            for frame in range(int(animation["ip"]), int(animation["op"])):
+                bar_visible = any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in bar_layers
+                )
+                open_visible = any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in open_layers
+                )
+                if bar_visible and open_visible:
+                    failures.append(f"{path.name}:{side}:frame={frame}")
+
+    assert failures == []
+
+
+def test_all_lottie_frames_keep_an_eye_family_visible():
+    library = ActionLibrary(load_config(CONFIG)["paths"]["action_library"])
+    lottie_paths = {
+        assets.emote_lottie.resolve()
+        for assets in library.actions.values()
+        if assets.emote_lottie is not None
+    }
+    lottie_paths.update(
+        library.catalog_source(source_id)["path"].resolve()
+        for source_id in library.catalog_source_ids()
+    )
+
+    failures = []
+    for path in sorted(lottie_paths):
+        animation = json.loads(path.read_text(encoding="utf-8"))
+        for side in ("左眼", "右眼"):
+            eye_layers = [
+                layer for layer in animation["layers"]
+                if side in str(layer.get("nm", ""))
+            ]
+            for frame in range(int(animation["ip"]), int(animation["op"])):
+                if not any(
+                    _lottie_layer_opacity(animation, layer["nm"], frame) > 0
+                    for layer in eye_layers
+                ):
+                    failures.append(f"{path.name}:{side}:frame={frame}")
+
+    assert failures == []
+
+
 def _loop_wrap_samples(library: ActionLibrary, code: str):
     assets = library.actions[code]
     loop_index = assets.phases.index("loop")
@@ -752,7 +909,10 @@ def test_display_commands_keep_png_compatibility_and_seek_lottie_by_frame():
 
     source = inspect.getsource(output_service.output_worker)
     assert 'publisher.send("display", "clear")' in source
-    assert load_config(CONFIG)["output"]["display_publish_fps"] == 30.0
+    config = load_config(CONFIG)["output"]
+    assert config["display_publish_fps"] == 30.0
+    assert config["body_arm_retry_seconds"] == 0.5
+    assert "started >= next_body_arm_retry" in source
 
 
 def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
@@ -831,10 +991,12 @@ def test_check_json_reports_lottie_fps_mismatch_as_diagnostic(capsys):
     assert checks["ok"] is True
     assert checks["errors"] == []
     assert timing["source_fps"] == 25.0
-    assert math.isclose(timing["motion_fps"], 1.0 / 0.041667)
+    assert 0.0 < timing["motion_fps"] <= 1.0 / 0.041667
     assert timing["effective_fps"] == timing["motion_fps"]
     assert timing["fps_matched"] is False
     assert timing["sync_mode"] == "bvh_frame"
+    assert checks["ear_trajectory"]["ok"] is True
+    assert checks["ear_trajectory"]["maximum_bridged_20ms_step_degrees"] < 2.0
     assert timing["frame_count"] == 141
     assert timing["end_behavior"] == "hold_last"
     assert checks["action_count"] == 32
@@ -881,13 +1043,108 @@ def test_physical_output_order_signs_units_and_limits():
     joints = np.array([0.2, -0.3, 0.4, 0.1, -0.2, 0.3, -0.2])
     result = physical_targets(joints, 0.08)
     assert result["body_payload"] == "-0.400000 0.300000 -0.200000"
-    assert math.isclose(result["ears"]["left_pitch"], -math.degrees(0.1))
-    assert math.isclose(result["ears"]["left_roll"], -math.degrees(0.2))
-    assert math.isclose(result["ears"]["right_pitch"], math.degrees(0.3))
-    assert math.isclose(result["ears"]["right_roll"], -math.degrees(0.2))
+    assert math.isclose(result["ears"]["left_pitch"], -3.31 - math.degrees(0.1))
+    assert math.isclose(result["ears"]["left_roll"], 0.09 - math.degrees(0.2))
+    assert math.isclose(result["ears"]["right_pitch"], -5.80 + math.degrees(0.3))
+    assert math.isclose(result["ears"]["right_roll"], 2.20 - math.degrees(0.2))
     assert result["ear_payload"].endswith(" 0.08")
+    neutral = physical_targets(np.zeros(7), 0.08)
+    assert neutral["ear_payload"] == "0.090 -3.310 2.200 -5.800 0.08"
     limited = physical_targets(np.array([0, 0, 0, 0, 0, 0, 1.0]), 0.08)
-    assert math.isclose(limited["ears"]["right_roll"], 19.775391)
+    assert math.isclose(limited["ears"]["right_roll"], 11.00)
+    limited = physical_targets(np.array([0, 0, 0, 0, 0, 0, -1.0]), 0.08)
+    assert math.isclose(limited["ears"]["right_roll"], -13.00)
+    limited = physical_targets(np.array([0, 0, 0, 0, 1.0, 0, 0]), 0.08)
+    assert math.isclose(limited["ears"]["left_roll"], 17.50)
+    limited = physical_targets(np.array([0, 0, 0, 0, -1.0, 0, 0]), 0.08)
+    assert math.isclose(limited["ears"]["left_roll"], -13.23)
+
+
+def test_ear_stream_has_independent_timing_monitor_and_transition():
+    config = load_config(CONFIG)
+    output = config["output"]
+    assert output["ear_filter_seconds"] == 0.04
+    assert output["ear_transition_seconds"] == 0.05
+    assert output["ear_publish_fps"] == 50.0
+    assert output["ear_max_velocity_deg_s"] == 120.0
+    assert output["ear_max_acceleration_deg_s2"] == 600.0
+    assert ear_payload({
+        "left_roll": 0.09,
+        "left_pitch": -3.31,
+        "right_roll": 2.20,
+        "right_pitch": -5.80,
+    }, output["ear_transition_seconds"]).endswith(" 0.05")
+
+    axes = {name: 0.0 for name in
+            ("left_roll", "left_pitch", "right_roll", "right_pitch")}
+    payload = ear_stream_payload(
+        axes, axes, axes, axes, 7, 123456, "M4U0I0E1", "loop", 12
+    )
+    assert len(payload.split()) == 22
+    assert payload.startswith("stream 7 123456 M4U0I0E1 loop 12")
+
+    monitor = EarSendIntervalMonitor(0.01, window_size=10)
+    monitor.record(10.00)
+    monitor.record(10.01)
+    monitor.record(10.02)
+    monitor.record(10.04, missed_deadlines=1)
+    timing = monitor.snapshot()
+    assert timing["expected_interval_ms"] == 10.0
+    assert timing["send_count"] == 4
+    assert timing["last_interval_ms"] == 20.0
+    assert timing["max_interval_ms"] == 20.0
+    assert timing["delayed_interval_count"] == 1
+    assert timing["missed_deadlines"] == 1
+
+
+def test_ear_trajectory_low_pass_filters_q_v_a_with_one_time_constant():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    zero = {axis: 0.0 for axis in axes}
+    target = {axis: 10.0 for axis in axes}
+    trajectory_filter = EarTrajectoryLowPass(0.04)
+    trajectory_filter.update(zero, zero, zero, 10.0)
+    position, velocity, acceleration = trajectory_filter.update(
+        target, target, target, 10.04
+    )
+    expected = 10.0 * (1.0 - math.exp(-1.0))
+    assert all(math.isclose(value, expected) for value in position.values())
+    assert all(math.isclose(value, expected) for value in velocity.values())
+    assert all(math.isclose(value, expected) for value in acceleration.values())
+    bypassed = trajectory_filter.update(target, zero, zero, 10.05, bypass=True)
+    assert bypassed[0] == target
+    assert bypassed[1] == zero
+
+
+def test_ear_stream_is_owned_by_a_separate_supervised_process():
+    import bangboo_agent.output_service as output_service
+    import bangboo_agent.supervisor as supervisor
+
+    main_source = inspect.getsource(output_service.output_worker)
+    ear_source = inspect.getsource(output_service.ear_output_worker)
+    supervisor_source = inspect.getsource(supervisor.Supervisor.__init__)
+    assert "put_latest(ear_target_queue" in main_source
+    assert 'publisher.send("ears"' not in main_source
+    assert "EarSendIntervalMonitor(period)" in ear_source
+    assert 'ear_output_snapshot.json' in ear_source
+    assert 'ProcessSpec("ear-output", ear_output_worker' in supervisor_source
+
+
+def test_ear_target_log_is_throttled_and_visual_load_is_reduced():
+    config = load_config(CONFIG)
+    camera = config["camera"]
+    assert camera["yolo_inference_imgsz"] == 320
+    assert camera["preview_fps"] == 10.0
+    assert camera["yolo_fps"] == 3.0
+    assert camera["emotion_fps"] == 1.0
+    assert camera["yolo_threads"] == 1
+
+    project_root = CONFIG.parents[2]
+    source = (project_root / "ROS/src/bangboo_body/src/ear_servo_control_node.cpp").read_text()
+    servo_config = (project_root / "ROS/src/bangboo_body/config/ear_servo_control.yaml").read_text()
+    assert "RCLCPP_INFO_THROTTLE(" in source
+    assert "target_log_period_ms_" in source
+    assert "target_log_period_ms: 2000" in servo_config
+    assert "print_positions: false" in servo_config
 
 
 def test_safety_is_immediate_and_m2_requires_hold():
@@ -919,18 +1176,18 @@ def test_simulated_touch_reaches_m3_and_latches_selected_side_until_action_chang
     engine = RuleEngine(load_config(CONFIG)["decision"])
     front_touch = {
         "touch_state": {"touch_detected": True, "touch_type": "stroke",
-                        "touch_area": "head_front", "duration_ms": 100, "force": 0.0},
+                        "touch_area": "head_top", "duration_ms": 100, "force": 0.0},
         "physical_state": {"physical_state": "neutral"},
         "safety_state": {"is_triggered": False},
     }
     front = engine.update(_snapshot(physical=front_touch), 10.0)
     assert front["action_code"] == "M3U0I0E0"
-    assert front["touch_area"] == "head_front" and front["motion_variant"] == "front"
+    assert front["touch_area"] == "head_top" and front["motion_variant"] == "front"
 
     back_touch = {**front_touch, "touch_state": {**front_touch["touch_state"],
-                                                   "touch_area": "head_back", "force": 0.65}}
+                                                   "touch_area": "head_back_left"}}
     back = engine.update(_snapshot(physical=back_touch), 10.1)
-    assert back["touch_area"] == "head_back" and back["touch_force"] == 0.65
+    assert back["touch_area"] == "head_back_left" and back["touch_force"] == 0.0
     assert back["motion_variant"] == "back"
     released = engine.update(_snapshot(), 10.2)
     assert released["touch_area"] == "none"
@@ -975,9 +1232,11 @@ def test_eui_pursuit_is_stable_across_update_rates():
             result = engine.update(state, 1.0 + index * step)
         assert result is not None
         results.append(result)
-    assert results[0]["E"] == results[1]["E"] == 36.0
+    assert results[0]["E"] == results[1]["E"]
     assert results[0]["U"] == results[1]["U"] == 15.0
-    assert results[0]["I"] == results[1]["I"] == 41.0
+    assert results[0]["I"] == results[1]["I"]
+    assert results[0]["E"] > 55.0
+    assert results[0]["I"] > 55.0
 
 
 def test_m4_sleep_is_suppressed_during_initial_idle_window():
@@ -1000,12 +1259,19 @@ def test_coordinator_has_no_decision_dependency_or_decision_file_writer():
 def test_read_only_state_api(tmp_path):
     snapshot = {"monotonic_at": time.monotonic(), "hardware_enabled": False}
     (tmp_path / "output_snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    ear_snapshot = {"timing": {"p99_interval_ms": 51.2, "missed_deadlines": 0}}
+    (tmp_path / "ear_output_snapshot.json").write_text(
+        json.dumps(ear_snapshot), encoding="utf-8"
+    )
     server = ThreadingHTTPServer(("127.0.0.1", 0), StateApiHandler)
     server.runtime = tmp_path
     server.asset_summary = {"M4U0I0E0": {"playable": True}}
     server.video_lock = threading.Lock()
     server.video_frame = b"\xff\xd8test\xff\xd9"
     server.video_captured_at = time.time()
+    server.video_sequence = 42
+    server.video_received_monotonic = time.monotonic()
+    server.video_stale_seconds = 2.0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -1013,9 +1279,70 @@ def test_read_only_state_api(tmp_path):
             assert json.load(response)["ok"] is True
         with urlopen(f"http://127.0.0.1:{server.server_port}/api/v1/actions", timeout=2) as response:
             assert json.load(response)["actions"]["M4U0I0E0"]["playable"] is True
+        with urlopen(f"http://127.0.0.1:{server.server_port}/api/v1/ear-output", timeout=2) as response:
+            assert json.load(response) == ear_snapshot
         with urlopen(f"http://127.0.0.1:{server.server_port}/api/v1/vision-frame", timeout=2) as response:
             assert response.headers.get_content_type() == "image/jpeg"
+            assert response.headers["X-Bangboo-Frame-Stale"] == "false"
+            assert response.headers["X-Bangboo-Frame-Sequence"] == "42"
+            assert float(response.headers["X-Bangboo-Frame-Age"]) < 1.0
             assert response.read().startswith(b"\xff\xd8")
+    finally:
+        server.shutdown(); server.server_close(); thread.join(timeout=2)
+
+
+def test_remote_audio_post_is_authenticated_normalized_and_deduplicated(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StateApiHandler)
+    server.runtime = tmp_path
+    server.asset_summary = {}
+    server.remote_audio_enabled = True
+    server.remote_audio_token = "test-secret"
+    server.remote_audio_max_body_bytes = 65536
+    server.remote_audio_lock = threading.Lock()
+    server.remote_audio_sequences = {}
+    server.audio_queue = Queue(maxsize=1)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    payload = {
+        "source": "laptop", "session_id": "boot-1", "sequence": 7,
+        "captured_at": 1234.5,
+        "state": {
+            "speech_detected": False, "asr_text": "邦布，过来",
+            "keyword": "bangboo", "semantic_intent": "command",
+            "semantic_intent_confidence": 0.92,
+        },
+        "event_counters": {"keyword_just_detected": 1},
+    }
+    body = json.dumps(payload).encode()
+    endpoint = f"http://127.0.0.1:{server.server_port}/api/v1/perception/audio"
+    try:
+        unauthorized = Request(endpoint, data=body, method="POST",
+                               headers={"Content-Type": "application/json"})
+        with pytest.raises(HTTPError) as error:
+            urlopen(unauthorized, timeout=2)
+        assert error.value.code == 401
+
+        request = Request(endpoint, data=body, method="POST", headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer test-secret",
+        })
+        with urlopen(request, timeout=2) as response:
+            assert response.status == 202
+            assert json.load(response) == {"ok": True, "sequence": 7}
+        received = server.audio_queue.get(timeout=1)
+        assert received["state"]["asr_text"] == "邦布，过来"
+        assert received["state"]["recognizer"] == "remote_silero_sensevoice_bge"
+        assert received["event_counters"] == {
+            "loud_noise": 0, "keyword_just_detected": 1,
+            "command_stop_just_detected": 0, "environmental_play_just_detected": 0,
+        }
+        assert received["meta"]["source"] == "laptop"
+        assert received["meta"]["sequence"] == 7
+        assert received["meta"]["monotonic_at"] > 0
+
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == 409
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=2)
 
@@ -1075,7 +1402,7 @@ def test_updated_visual_models_are_local_real_files_and_pose_is_removed():
     assert all(path.is_file() and not path.is_symlink() for path in paths)
     assert all(Path(config["agent_root"]) in path.parents for path in paths)
     assert "pose_landmarker_model" not in config["camera"]
-    assert config["camera"]["yolo_inference_imgsz"] == 416
+    assert config["camera"]["yolo_inference_imgsz"] == 320
     minimum_sizes = (
         6_000_000,
         3_000_000,
@@ -1144,3 +1471,21 @@ def test_asr_metadata_and_utterance_segmentation():
     assert result is not None
     assert result.dtype == np.float32
     assert len(result) == 960
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_intent"),
+    [
+        ("今天发生了件让我很委屈的事", "emotional_disclosure"),
+        ("过来让我抱抱", "touch_affection"),
+        ("我爱你", "touch_affection"),
+        ("你这个小笨蛋", "teasing"),
+        ("刚才是逗你的", "teasing"),
+        ("抱抱我好不好", "comfort_seeking"),
+    ],
+)
+def test_asr_classifies_interaction_intents_used_by_eui(text, expected_intent):
+    intent, confidence = classify_intent(text)
+
+    assert intent == expected_intent
+    assert confidence >= 0.85

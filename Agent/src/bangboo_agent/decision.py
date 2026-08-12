@@ -14,10 +14,11 @@ _EVENT_KEYS = (
     "environmental_play_just_detected",
 )
 _TOUCH_AREAS = {
-    "head_front", "cheek_left", "cheek_right", "head_top", "head_back",
+    "cheek_left", "cheek_right", "head_left", "head_right", "head_top",
+    "head_back_left", "head_back_right",
     "belly", "butt_left", "butt_right", "hand_left", "hand_right",
 }
-_BACK_TOUCH_AREAS = {"head_back", "butt_left", "butt_right"}
+_BACK_TOUCH_AREAS = {"head_back_left", "head_back_right", "butt_left", "butt_right"}
 _LEGACY_GESTURE_TO_HAND_GESTURE = {
     "wave": "open_palm",
     "reach": "open_palm",

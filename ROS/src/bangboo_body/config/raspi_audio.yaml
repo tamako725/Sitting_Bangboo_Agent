@@ -1,0 +1,28 @@
+raspi_audio_node:
+  ros__parameters:
+    # Use the stable ALSA card ID, never a boot-order-dependent card number.
+    device: "hw:CARD=MAX98357A,DEV=0"
+    speaker_command_topic: "/esp32/speaker_command"
+    status_topic: "/bangboo/audio_status"
+    test_audio_path: ""
+
+    sample_rate: 16000
+    channels: 2
+    period_frames: 320
+    buffer_frames: 3200
+    avail_min_frames: 320
+    start_threshold_frames: 640
+
+    poll_timeout_ms: 20
+    stall_timeout_ms: 500
+    decoder_queue_blocks: 10
+    # Keep one exclusive PCM open and continuously clock silent frames while idle.
+    # This avoids repeatedly stopping the RP1 I2S DMA channel between prompts.
+    keepalive_silence: true
+    rt_priority: 18
+
+    # Installed by deploy/install_audio_service.sh. It only unbinds the platform
+    # driver discovered through the MAX98357A card's own sysfs device link.
+    enable_driver_rebind: true
+    rebind_helper: "/usr/local/libexec/bangboo-audio-rebind"
+    metrics_state_path: "/run/bangboo-audio/service-start-count"

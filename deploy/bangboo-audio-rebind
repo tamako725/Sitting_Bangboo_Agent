@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CARD_ID="${BANGBOO_AUDIO_CARD_ID:-MAX98357A}"
+CARD_PATH=""
+
+for candidate in /sys/class/sound/card*; do
+  [[ -r "$candidate/id" ]] || continue
+  if [[ "$(<"$candidate/id")" == "$CARD_ID" ]]; then
+    CARD_PATH="$candidate"
+    break
+  fi
+done
+
+if [[ -z "$CARD_PATH" ]]; then
+  echo "ALSA card id $CARD_ID was not found" >&2
+  exit 1
+fi
+
+DEVICE_PATH="$(readlink -f "$CARD_PATH/device")"
+DRIVER_PATH="$(readlink -f "$CARD_PATH/device/driver")"
+if [[ "$DEVICE_PATH" != /sys/devices/platform/* ]]; then
+  echo "refusing non-platform sound device: $DEVICE_PATH" >&2
+  exit 1
+fi
+if [[ "$DRIVER_PATH" != /sys/bus/platform/drivers/* ]]; then
+  echo "refusing non-platform driver: $DRIVER_PATH" >&2
+  exit 1
+fi
+
+DEVICE_NAME="$(basename -- "$DEVICE_PATH")"
+if [[ -z "$DEVICE_NAME" || ! -e "$DRIVER_PATH/$DEVICE_NAME" ]]; then
+  echo "card device is not bound to its discovered driver: $DEVICE_NAME" >&2
+  exit 1
+fi
+
+if [[ "${BANGBOO_AUDIO_REBIND_DRY_RUN:-0}" == 1 ]]; then
+  printf 'card=%s device=%s driver=%s\n' "$CARD_ID" "$DEVICE_NAME" "$DRIVER_PATH"
+  exit 0
+fi
+
+echo "$DEVICE_NAME" > "$DRIVER_PATH/unbind"
+sleep 0.2
+echo "$DEVICE_NAME" > "$DRIVER_PATH/bind"

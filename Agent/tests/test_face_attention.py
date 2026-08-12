@@ -1279,4 +1279,4 @@ def test_physical_output_wires_live_perception_through_face_attention():
     assert "face_attention.apply" in source
     assert "head_velocity_limiter.apply" in source
     assert "face_attention.commit_output_pose(limited_joints, started)" in source
-    assert "player.commit_output_pose(limited_joints)" in source
+    assert "player.commit_output_pose(limited_joints, started)" in source

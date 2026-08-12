@@ -17,6 +17,7 @@ import {
   JOINT_LIMITS,
   JOINT_NAMES,
   parseBvh,
+  URDF_JOINT_NAMES,
 } from '../src/bvh.js';
 import {
   diagnoseLottieFrameRate,
@@ -32,6 +33,23 @@ const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const library = await readActionLibrary();
 const lottieCatalog = await readLottieCatalog();
 const audioTiming = JSON.parse(await readFile(AUDIO_TIMING_PATH, 'utf8'));
+
+const expectedUrdfJointNames = {
+  pitch_link: 'neck_pitch_1',
+  roll_link: 'neck_row_2',
+  yaw_link: 'neck_yaw_3',
+  leftear_pitch_link: 'ear_left_pitch_7',
+  leftear_roll_link: 'ear_left_row_6',
+  rightear_pitch_link: 'ear_right_pitch4',
+  rightear_roll_link: 'ear_right_row_5',
+};
+assert.deepEqual(Object.keys(URDF_JOINT_NAMES), JOINT_NAMES, '每个 canonical 关节必须有 URDF 映射');
+assert.deepEqual(URDF_JOINT_NAMES, expectedUrdfJointNames, 'URDF 关节映射与新模型不一致');
+assert.equal(
+  new Set(Object.values(URDF_JOINT_NAMES)).size,
+  JOINT_NAMES.length,
+  'URDF 原生关节名必须一一对应',
+);
 
 const earRollFixture = parseBvh(`
 HIERARCHY
@@ -472,19 +490,29 @@ try {
 const modelFiles = [
   'small_head_ear.urdf',
   'meshes/base_link.STL',
-  'meshes/pitch_link.STL',
-  'meshes/roll_link.STL',
-  'meshes/yaw_link.STL',
-  'meshes/leftear_pitch_link.STL',
-  'meshes/leftear_roll_link.STL',
-  'meshes/rightear_pitch_link.STL',
-  'meshes/rightear_roll_link.STL',
+  'meshes/neck_pitch_1.STL',
+  'meshes/neck_row_2.STL',
+  'meshes/neck_yaw_3.STL',
+  'meshes/ear_left_pitch_7.STL',
+  'meshes/ear_left_row_6.STL',
+  'meshes/ear_right_pitch4.STL',
+  'meshes/ear_right_row_5.STL',
 ];
 
 for (const relativePath of modelFiles) {
   const info = await lstat(resolve(webRoot, 'public/model', relativePath));
   assert.ok(info.isFile(), `缺少模型文件：${relativePath}`);
   assert.ok(!info.isSymbolicLink(), `模型文件不能是外部符号链接：${relativePath}`);
+}
+
+const urdf = await readFile(resolve(webRoot, 'public/model/small_head_ear.urdf'), 'utf8');
+assert.ok(!urdf.includes('package://'), '浏览器URDF不能包含无法解析的package:// URI');
+for (const jointName of Object.values(expectedUrdfJointNames)) {
+  assert.match(urdf, new RegExp(`<joint\\s+name="${jointName}"`), `URDF缺少原生关节：${jointName}`);
+}
+for (const relativePath of modelFiles.slice(1)) {
+  const meshName = relativePath.replace('meshes/', '');
+  assert.ok(urdf.includes(`filename="meshes/${meshName}"`), `URDF未引用新网格：${meshName}`);
 }
 
 console.log(

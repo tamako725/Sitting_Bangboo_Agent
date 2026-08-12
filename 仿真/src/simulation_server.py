@@ -11,8 +11,9 @@ from pathlib import Path
 import signal
 import subprocess
 import threading
+from collections import deque
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 import webbrowser
 
@@ -21,48 +22,37 @@ JOINT_NAMES = (
     "pitch_link", "roll_link", "yaw_link", "leftear_pitch_link",
     "leftear_roll_link", "rightear_pitch_link", "rightear_roll_link",
 )
+EAR_AXES = ("left_roll", "left_pitch", "right_roll", "right_pitch")
 JOINT_LIMITS = {
-    "pitch_link": (-0.5235987756, 0.7853981634),
-    "roll_link": (-0.5235987756, 0.5235987756),
-    "yaw_link": (-0.7853981634, 0.7853981634),
-    "leftear_pitch_link": (-0.6108652382, 0.8726646260),
-    "leftear_roll_link": (-0.3490658504, 1.3089969390),
-    "rightear_pitch_link": (-0.8726646260, 0.6108652382),
-    "rightear_roll_link": (-1.3089969390, 0.3490658504),
+    "pitch_link": (-0.41887902047863906, 0.41887902047863906),
+    "roll_link": (-0.15707963267948966, 0.15707963267948966),
+    "yaw_link": (-0.7853981633974483, 0.7853981633974483),
+    "leftear_pitch_link": (-0.5235987755982988, 0.5235987755982988),
+    "leftear_roll_link": (-0.3490658503988659, 0.2617993877991494),
+    "rightear_pitch_link": (-0.5235987755982988, 0.5235987755982988),
+    "rightear_roll_link": (-0.3490658503988659, 0.2617993877991494),
 }
 TOPICS = {
     "body": "/body_control/target",
     "ears": "/ear_servo/target",
     "display": "/esp32/display_command",
-    "gaze": "/esp32/gaze_command",
     "speaker": "/esp32/speaker_command",
 }
-GAZE_LIMITS = {
-    "left_x": (-48.0, 48.0),
-    "left_y": (-22.0, 22.0),
-    "right_x": (-48.0, 48.0),
-    "right_y": (-22.0, 22.0),
-}
+EAR_STATUS_TOPIC = "/ear_servo/status"
 TOUCH_INPUT_TOPIC = "/bangboo/simulation/physical_input"
 TOUCH_AREAS = (
-    "head_front", "cheek_left", "cheek_right", "head_top", "head_back",
+    "cheek_left", "cheek_right", "head_top", "head_back_left", "head_back_right",
     "belly", "butt_left", "butt_right", "hand_left", "hand_right",
 )
-FORCE_TOUCH_AREAS = {"head_top", "head_back", "belly"}
+FORCE_TOUCH_AREAS = {"belly"}
 TOUCH_HEARTBEAT_TTL_SECONDS = 0.45
 ROS_CHANNEL_FRESH_SECONDS = 1.5
-GAZE_FRESH_SECONDS = 0.25
 ROS_WATCHDOG_STALE_SECONDS = 3.0
 ROS_WATCHDOG_RESTART_COOLDOWN_SECONDS = 5.0
 ROS_WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
 AGENT_API_FRESH_SECONDS = 1.5
 MAX_LOTTIE_BYTES = 2_000_000
 SHARED_LOTTIE_DIRECTORY = "邦布面部表情Lottie动画"
-DEFAULT_BROWSER_PATH = "/expression.html"
-
-
-def default_browser_url(host: str, port: int) -> str:
-    return f"http://{host}:{port}{DEFAULT_BROWSER_PATH}"
 
 
 def clamp(value: float, limits: tuple[float, float]) -> float:
@@ -112,16 +102,93 @@ def ears_to_model(payload: str) -> tuple[dict, dict, float | None]:
     return physical, model, transition
 
 
-def gaze_from_command(payload: str) -> dict[str, float]:
+def parse_ear_target(payload: str) -> tuple[dict, dict, float | None, dict]:
     tokens = payload.replace(",", " ").split()
-    if len(tokens) != 5 or tokens[0].lower() != "gaze":
-        raise ValueError("expected 'gaze <left_x> <left_y> <right_x> <right_y>'")
-    values = [float(value) for value in tokens[1:]]
-    if not all(math.isfinite(value) for value in values):
-        raise ValueError("gaze contains a non-finite number")
+    if not tokens or tokens[0] != "stream":
+        physical, model, transition = ears_to_model(payload)
+        return physical, model, transition, {
+            "source_sequence": None,
+            "source_timestamp_ns": None,
+            "action": None,
+            "phase": None,
+            "frame": None,
+            "velocities_degree_s": {axis: 0.0 for axis in EAR_AXES},
+            "accelerations_degree_s2": {axis: 0.0 for axis in EAR_AXES},
+            "raw_angles_degree": dict(physical),
+        }
+    if len(tokens) not in {14, 18, 22}:
+        raise ValueError(
+            "stream target must contain q/v and optional four accelerations and raw positions"
+        )
+    source_sequence = int(tokens[1])
+    source_timestamp_ns = int(tokens[2])
+    action, phase, frame = tokens[3], tokens[4], int(tokens[5])
+    positions = [float(value) for value in tokens[6:10]]
+    velocities = [float(value) for value in tokens[10:14]]
+    accelerations = ([float(value) for value in tokens[14:18]]
+                     if len(tokens) >= 18 else [0.0] * 4)
+    raw_positions = ([float(value) for value in tokens[18:22]]
+                     if len(tokens) == 22 else list(positions))
+    if not all(math.isfinite(value) for value in
+               (*positions, *velocities, *accelerations, *raw_positions)):
+        raise ValueError("stream target contains a non-finite number")
+    physical, model, _ = ears_to_model(" ".join(map(str, positions)))
+    return physical, model, None, {
+        "source_sequence": source_sequence,
+        "source_timestamp_ns": source_timestamp_ns,
+        "action": action,
+        "phase": phase,
+        "frame": frame,
+        "velocities_degree_s": dict(zip(EAR_AXES, velocities)),
+        "accelerations_degree_s2": dict(zip(EAR_AXES, accelerations)),
+        "raw_angles_degree": dict(zip(EAR_AXES, raw_positions)),
+    }
+
+
+def parse_ear_status(payload: str) -> dict:
+    """Parse the ear controller's key=value status without depending on log text."""
+    values = {}
+    for token in payload.split():
+        key, separator, value = token.partition("=")
+        if separator and key:
+            values[key] = value
+
+    def finite(name: str) -> float | None:
+        raw = values.get(name)
+        if raw is None:
+            return None
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError(f"{name} is not finite")
+        return value
+
+    positions = {axis: finite(f"{axis}_position") for axis in EAR_AXES}
+    servo_targets = {axis: finite(f"{axis}_target") for axis in EAR_AXES}
+    if not any(value is not None for value in positions.values()):
+        raise ValueError("status contains no servo positions")
     return {
-        name: clamp(value, GAZE_LIMITS[name])
-        for name, value in zip(GAZE_LIMITS, values)
+        "mode": values.get("mode"),
+        "armed": values.get("armed") == "true",
+        "fault_latched": values.get("fault_latched") == "true",
+        "startup_home_complete": values.get("startup_home_complete") == "true",
+        "positions_degree": positions,
+        "servo_targets_degree": servo_targets,
+        "currents_raw": {axis: finite(f"{axis}_current") for axis in EAR_AXES},
+        "target_velocities_degree_s": {
+            axis: finite(f"{axis}_target_velocity") for axis in EAR_AXES
+        },
+        "target_accelerations_degree_s2": {
+            axis: finite(f"{axis}_target_acceleration") for axis in EAR_AXES
+        },
+        "steady_timestamp_ns": int(values["steady_timestamp_ns"])
+        if values.get("steady_timestamp_ns") else None,
+        "source_timestamp_ns": int(values["source_timestamp_ns"])
+        if values.get("source_timestamp_ns") else None,
+        "stream_sequence": int(values["stream_sequence"])
+        if values.get("stream_sequence") else None,
+        "action": values.get("action"),
+        "phase": values.get("phase"),
+        "frame": int(values["frame"]) if values.get("frame") else None,
     }
 
 
@@ -180,30 +247,62 @@ def load_lottie_metadata(path: Path) -> dict:
 
 
 class HostAudioPlayer:
-    def __init__(self, enabled: bool):
+    def __init__(self, enabled: bool, device: str | None = None):
         self.enabled = enabled
+        self.device = device
         self.process: subprocess.Popen | None = None
         self.lock = threading.Lock()
+        self.condition = threading.Condition(self.lock)
+        self.pending: deque[Path] = deque()
         self.error: str | None = None
+        self.worker = threading.Thread(
+            target=self._playback_loop, name="host-audio-player", daemon=True)
+        self.worker.start()
 
     def play(self, path: Path) -> None:
-        with self.lock:
-            self._stop_locked()
+        with self.condition:
             if not self.enabled:
                 return
-            try:
-                self.process = subprocess.Popen(
-                    ["gst-play-1.0", "--no-interactive", "--quiet", str(path)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                self.error = None
-            except OSError as error:
-                self.error = f"{type(error).__name__}: {error}"
+            # A speaker command is latest-wins. Never accumulate stale prompts.
+            self.pending.clear()
+            self._stop_locked()
+            self.pending.append(path)
+            self.condition.notify()
 
     def stop(self) -> None:
-        with self.lock:
+        with self.condition:
+            self.pending.clear()
             self._stop_locked()
+
+    def _command(self, path: Path) -> list[str]:
+        command = ["gst-play-1.0", "--no-interactive", "--quiet"]
+        if self.device:
+            command.extend(["--audiosink", f"alsasink device={self.device}"])
+        command.append(str(path))
+        return command
+
+    def _playback_loop(self) -> None:
+        while True:
+            with self.condition:
+                while not self.pending:
+                    self.condition.wait()
+                path = self.pending.popleft()
+                try:
+                    self.process = subprocess.Popen(
+                        self._command(path), stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    process = self.process
+                    self.error = None
+                except OSError as error:
+                    self.error = f"{type(error).__name__}: {error}"
+                    self.process = None
+                    continue
+            process.wait()
+            with self.condition:
+                if self.process is process:
+                    self.process = None
 
     def _stop_locked(self) -> None:
         if self.process is None:
@@ -231,6 +330,15 @@ class SimulationState:
         self.ears_physical = {name: 0.0 for name in
                               ("left_roll", "left_pitch", "right_roll", "right_pitch")}
         self.ear_transition_seconds = None
+        self.ear_target_history = deque(maxlen=12000)
+        self.ear_status_history = deque(maxlen=12000)
+        self.ear_target_history_sequence = 0
+        self.ear_status_history_sequence = 0
+        self.ear_feedback = {
+            "received": False, "count": 0, "monotonic_at": None,
+            "received_at": None, "payload": None, "error": None,
+            "positions_degree": {}, "servo_targets_degree": {}, "currents_raw": {},
+        }
         self.channels = {name: {"received": False, "count": 0, "monotonic_at": None,
                                 "payload": None, "error": None} for name in TOPICS}
         self.expression_path: Path | None = None
@@ -239,8 +347,6 @@ class SimulationState:
         self.expression_metadata: dict | None = None
         self.expression_asset_version = 0
         self.expression_frame_sequence = 0
-        self.expression_gaze = {name: 0.0 for name in GAZE_LIMITS}
-        self.expression_gaze_sequence = 0
         self.audio_path: Path | None = None
         self.audio_version = 0
         self.agent_perception: dict | None = None
@@ -346,13 +452,98 @@ class SimulationState:
 
     def update_ears(self, payload: str) -> None:
         try:
-            physical, model, transition = ears_to_model(payload)
+            physical, model, transition, metadata = parse_ear_target(payload)
+            steady_timestamp_ns = time.monotonic_ns()
             with self.lock:
                 self.ears_physical = physical; self.joints.update(model)
                 self.ear_transition_seconds = transition; self._channel("ears", payload)
+                self.ear_target_history_sequence += 1
+                self.ear_target_history.append({
+                    "sequence": self.ear_target_history_sequence,
+                    "steady_timestamp_ns": steady_timestamp_ns,
+                    "source_timestamp_ns": metadata["source_timestamp_ns"],
+                    "source_sequence": metadata["source_sequence"],
+                    "angles_degree": dict(physical),
+                    "velocities_degree_s": metadata["velocities_degree_s"],
+                    "accelerations_degree_s2": metadata["accelerations_degree_s2"],
+                    "raw_angles_degree": metadata["raw_angles_degree"],
+                    "action": metadata["action"],
+                    "phase": metadata["phase"],
+                    "frame": metadata["frame"],
+                })
         except Exception as error:
             with self.lock:
                 self._channel("ears", payload, f"{type(error).__name__}: {error}")
+
+    def update_ear_status(self, payload: str) -> None:
+        try:
+            status = parse_ear_status(payload)
+            received_ns = time.monotonic_ns()
+            with self.lock:
+                self.ear_feedback.update(status)
+                self.ear_feedback.update({
+                    "received": True,
+                    "count": self.ear_feedback["count"] + 1,
+                    "monotonic_at": time.monotonic(),
+                    "received_at": time.time(),
+                    "payload": payload,
+                    "error": None,
+                })
+                self.ear_status_history_sequence += 1
+                self.ear_status_history.append({
+                    "sequence": self.ear_status_history_sequence,
+                    "steady_timestamp_ns": status.get("steady_timestamp_ns") or received_ns,
+                    "source_timestamp_ns": status.get("source_timestamp_ns"),
+                    "stream_sequence": status.get("stream_sequence"),
+                    "angles_degree": dict(status["positions_degree"]),
+                    "target_angles_degree": dict(status["servo_targets_degree"]),
+                    "target_velocities_degree_s": dict(
+                        status["target_velocities_degree_s"]
+                    ),
+                    "target_accelerations_degree_s2": dict(
+                        status["target_accelerations_degree_s2"]
+                    ),
+                    "action": status.get("action"),
+                    "phase": status.get("phase"),
+                    "frame": status.get("frame"),
+                })
+        except Exception as error:
+            with self.lock:
+                self.ear_feedback.update({
+                    "count": self.ear_feedback["count"] + 1,
+                    "monotonic_at": time.monotonic(),
+                    "received_at": time.time(),
+                    "payload": payload,
+                    "error": f"{type(error).__name__}: {error}",
+                })
+
+    def ear_history(self, since_target: int = 0, since_status: int = 0) -> dict:
+        with self.lock:
+            targets = [
+                dict(item) for item in self.ear_target_history
+                if item["sequence"] > since_target
+            ]
+            statuses = [
+                dict(item) for item in self.ear_status_history
+                if item["sequence"] > since_status
+            ]
+            oldest_target = (
+                self.ear_target_history[0]["sequence"]
+                if self.ear_target_history else self.ear_target_history_sequence + 1
+            )
+            oldest_status = (
+                self.ear_status_history[0]["sequence"]
+                if self.ear_status_history else self.ear_status_history_sequence + 1
+            )
+            return {
+                "schema_version": 1,
+                "targets": targets,
+                "statuses": statuses,
+                "latest_target_sequence": self.ear_target_history_sequence,
+                "latest_status_sequence": self.ear_status_history_sequence,
+                "target_history_truncated": since_target > 0 and since_target < oldest_target - 1,
+                "status_history_truncated": since_status > 0 and since_status < oldest_status - 1,
+            }
 
     def update_display(self, payload: str) -> None:
         try:
@@ -400,17 +591,6 @@ class SimulationState:
         except Exception as error:
             with self.lock:
                 self._channel("display", payload, f"{type(error).__name__}: {error}")
-
-    def update_gaze(self, payload: str) -> None:
-        try:
-            gaze = gaze_from_command(payload)
-            with self.lock:
-                self.expression_gaze = gaze
-                self.expression_gaze_sequence += 1
-                self._channel("gaze", payload)
-        except Exception as error:
-            with self.lock:
-                self._channel("gaze", payload, f"{type(error).__name__}: {error}")
 
     def update_speaker(self, payload: str) -> None:
         try:
@@ -483,7 +663,6 @@ class SimulationState:
             or self.agent_api_updated_at is None
             or now - self.agent_api_updated_at > AGENT_API_FRESH_SECONDS
             or not self.agent_output
-            or not self.agent_output.get("hardware_enabled")
         ):
             return None
         raw = (self.agent_output.get("targets") or {}).get("raw_joints_rad")
@@ -510,13 +689,9 @@ class SimulationState:
                 item["topic"] = TOPICS[name]
                 item["age_seconds"] = (None if value["monotonic_at"] is None
                                        else round(max(0.0, now - value["monotonic_at"]), 3))
-                fresh_seconds = (
-                    GAZE_FRESH_SECONDS if name == "gaze"
-                    else ROS_CHANNEL_FRESH_SECONDS
-                )
                 item["fresh"] = (
                     item["age_seconds"] is not None
-                    and item["age_seconds"] < fresh_seconds
+                    and item["age_seconds"] < ROS_CHANNEL_FRESH_SECONDS
                 )
                 channels[name] = item
             targets = [self.joints[name] for name in JOINT_NAMES]
@@ -526,10 +701,20 @@ class SimulationState:
                 if fallback is not None:
                     targets = fallback
                     target_source = "agent_api_fallback"
-            effective_gaze = (
-                self.expression_gaze
-                if channels["gaze"]["received"] and channels["gaze"]["fresh"]
-                else {name: 0.0 for name in GAZE_LIMITS}
+            ear_feedback = dict(self.ear_feedback)
+            ear_feedback["positions_degree"] = dict(
+                self.ear_feedback["positions_degree"])
+            ear_feedback["servo_targets_degree"] = dict(
+                self.ear_feedback["servo_targets_degree"])
+            ear_feedback["currents_raw"] = dict(self.ear_feedback["currents_raw"])
+            ear_feedback["topic"] = EAR_STATUS_TOPIC
+            ear_feedback["age_seconds"] = (
+                None if self.ear_feedback["monotonic_at"] is None
+                else round(max(0.0, now - self.ear_feedback["monotonic_at"]), 3)
+            )
+            ear_feedback["fresh"] = (
+                ear_feedback["age_seconds"] is not None
+                and ear_feedback["age_seconds"] < ROS_CHANNEL_FRESH_SECONDS
             )
             return {
                 "schema_version": 1, "updated_at": time.time(),
@@ -539,6 +724,7 @@ class SimulationState:
                 "physical_inputs": {"body_rad": dict(self.body_physical),
                                     "ears_degree": dict(self.ears_physical),
                                     "ear_transition_seconds": self.ear_transition_seconds},
+                "ear_feedback": ear_feedback,
                 "touch_input": touch_input,
                 "channels": channels,
                 "expression": {
@@ -549,10 +735,6 @@ class SimulationState:
                     "asset_version": self.expression_asset_version,
                     "frame_sequence": self.expression_frame_sequence,
                     "frame": self.expression_frame,
-                    "gaze": {
-                        **effective_gaze,
-                        "sequence": self.expression_gaze_sequence,
-                    },
                     **(self.expression_metadata or {}),
                     "url": (f"/api/expression?v={self.expression_asset_version}"
                             if self.expression_path else None),
@@ -582,8 +764,9 @@ def create_ros_node(state: SimulationState):
             super().__init__("bangboo_web_simulation_receiver")
             self.create_subscription(String, TOPICS["body"], lambda msg: state.update_body(msg.data), 10)
             self.create_subscription(String, TOPICS["ears"], lambda msg: state.update_ears(msg.data), 10)
+            self.create_subscription(
+                String, EAR_STATUS_TOPIC, lambda msg: state.update_ear_status(msg.data), 10)
             self.create_subscription(String, TOPICS["display"], lambda msg: state.update_display(msg.data), 10)
-            self.create_subscription(String, TOPICS["gaze"], lambda msg: state.update_gaze(msg.data), 10)
             self.create_subscription(String, TOPICS["speaker"], lambda msg: state.update_speaker(msg.data), 10)
             self.touch_publisher = self.create_publisher(String, TOUCH_INPUT_TOPIC, 10)
             self.create_timer(0.05, self._publish_touch_input)
@@ -713,7 +896,7 @@ class AgentApiPoller:
     @staticmethod
     def _get(url: str) -> dict:
         request = Request(url, headers={"Accept": "application/json"})
-        with urlopen(request, timeout=0.35) as response:
+        with urlopen(request, timeout=1.0) as response:
             return json.load(response)
 
     def run(self) -> None:
@@ -738,22 +921,28 @@ class AgentVisionPoller:
         self.url = f"{base_url.rstrip('/')}/api/v1/vision-frame"
 
     def run(self) -> None:
-        last_captured_at = None
+        last_frame_id = None
         while not self.context.stopping:
             try:
                 request = Request(self.url, headers={"Accept": "image/jpeg"})
-                with urlopen(request, timeout=0.55) as response:
+                with urlopen(request, timeout=2.0) as response:
                     frame = response.read(2_500_001)
                     if len(frame) > 2_500_000:
                         raise ValueError("vision frame exceeds 2.5 MB")
                     captured_at = response.headers.get("X-Bangboo-Captured-At")
+                    sequence = response.headers.get("X-Bangboo-Frame-Sequence")
+                    stale = response.headers.get("X-Bangboo-Frame-Stale") == "true"
                 captured_at = captured_at or f"{time.time():.6f}"
-                if captured_at != last_captured_at:
-                    self.context.update_vision(frame, captured_at, None)
-                    last_captured_at = captured_at
+                frame_id = sequence or captured_at
+                if frame_id != last_frame_id:
+                    self.context.update_vision(
+                        frame, captured_at, "Agent video is stale" if stale else None,
+                        sequence=sequence, stale=stale,
+                    )
+                    last_frame_id = frame_id
             except Exception as error:
                 self.context.update_vision(None, None, f"{type(error).__name__}: {error}")
-            for _ in range(5):
+            for _ in range(3):
                 if self.context.stopping:
                     return
                 time.sleep(0.02)
@@ -764,26 +953,57 @@ class WebContext:
         self.state = state
         self.agent_api = agent_api.rstrip("/")
         self.stopping = False
-        self.vision_lock = threading.Lock()
+        self.vision_condition = threading.Condition()
         self.vision_frame: bytes | None = None
         self.vision_captured_at: str | None = None
         self.vision_error: str | None = "waiting for Agent video"
+        self.vision_sequence: str | None = None
+        self.vision_received_monotonic: float | None = None
+        self.vision_upstream_stale = False
+        self.vision_stale_seconds = 2.0
 
-    def update_vision(self, frame: bytes | None, captured_at: str | None,
-                      error: str | None) -> None:
-        with self.vision_lock:
+    def update_vision(
+        self, frame: bytes | None, captured_at: str | None, error: str | None,
+        *, sequence: str | None = None, stale: bool = False,
+    ) -> None:
+        with self.vision_condition:
             if frame is not None:
                 self.vision_frame = frame
                 self.vision_captured_at = captured_at
+                self.vision_sequence = sequence
+                self.vision_received_monotonic = time.monotonic()
+                self.vision_upstream_stale = bool(stale)
             self.vision_error = error
+            self.vision_condition.notify_all()
 
     def vision_snapshot(self) -> tuple[bytes | None, str | None, str | None]:
-        with self.vision_lock:
+        with self.vision_condition:
+            return self.vision_frame, self.vision_captured_at, self.vision_error
+
+    def vision_metadata(self) -> tuple[str | None, float | None, bool]:
+        with self.vision_condition:
+            age = (
+                max(0.0, time.monotonic() - self.vision_received_monotonic)
+                if self.vision_received_monotonic is not None else None
+            )
+            stale = self.vision_upstream_stale or (
+                age is not None and age > self.vision_stale_seconds
+            )
+            return self.vision_sequence, age, stale
+
+    def wait_vision(self, after: str | None, timeout: float = 1.0):
+        with self.vision_condition:
+            self.vision_condition.wait_for(
+                lambda: self.stopping or (self.vision_frame is not None and
+                                           self.vision_captured_at != after),
+                timeout=timeout,
+            )
             return self.vision_frame, self.vision_captured_at, self.vision_error
 
     def stop(self) -> None:
-        with self.vision_lock:
+        with self.vision_condition:
             self.stopping = True
+            self.vision_condition.notify_all()
 
 
 class SimulationHandler(SimpleHTTPRequestHandler):
@@ -791,7 +1011,7 @@ class SimulationHandler(SimpleHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/state", "/api/vision-frame"}:
+        if path not in {"/api/state", "/api/ear-history", "/api/vision-stream"}:
             super().log_message(format, *args)
 
     @property
@@ -835,14 +1055,68 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(frame)))
         self.send_header("Cache-Control", "no-store, max-age=0")
+        sequence, age, stale = self.context.vision_metadata()
         if captured_at:
             self.send_header("X-Bangboo-Captured-At", captured_at)
+        if sequence:
+            self.send_header("X-Bangboo-Frame-Sequence", sequence)
+        if age is not None:
+            self.send_header("X-Bangboo-Frame-Age", f"{age:.3f}")
+        self.send_header("X-Bangboo-Frame-Stale", "true" if stale else "false")
         self.end_headers(); self.wfile.write(frame)
 
+    def _vision_stream(self) -> None:
+        boundary = b"bangboo-frame"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type",
+                         "multipart/x-mixed-replace; boundary=bangboo-frame")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        previous = None
+        while not self.context.stopping:
+            frame, captured_at, _ = self.context.wait_vision(previous, timeout=1.0)
+            if frame is None or captured_at == previous:
+                continue
+            stamp = (captured_at or "").encode("ascii", errors="replace")
+            sequence, age, stale = self.context.vision_metadata()
+            sequence_header = (
+                b"X-Bangboo-Frame-Sequence: "
+                + (sequence or "").encode("ascii", errors="replace") + b"\r\n"
+            )
+            age_header = (
+                b"X-Bangboo-Frame-Age: "
+                + (f"{age:.3f}" if age is not None else "").encode("ascii") + b"\r\n"
+            )
+            stale_header = b"X-Bangboo-Frame-Stale: " + (b"true" if stale else b"false") + b"\r\n"
+            headers = (boundary.join((b"--", b"\r\n")) +
+                       b"Content-Type: image/jpeg\r\n" +
+                       f"Content-Length: {len(frame)}\r\n".encode("ascii") +
+                       b"X-Bangboo-Captured-At: " + stamp + b"\r\n" +
+                       sequence_header + age_header + stale_header + b"\r\n")
+            try:
+                self.wfile.write(headers); self.wfile.write(frame); self.wfile.write(b"\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            previous = captured_at
+
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path == "/api/state":
             self._json(HTTPStatus.OK, self.context.state.snapshot()); return
+        if path == "/api/ear-history":
+            query = parse_qs(parsed.query)
+            try:
+                since_target = max(0, int(query.get("since_target_sequence", ["0"])[0]))
+                since_status = max(0, int(query.get("since_status_sequence", ["0"])[0]))
+            except ValueError:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_since_sequence"}); return
+            self._json(
+                HTTPStatus.OK,
+                self.context.state.ear_history(since_target, since_status),
+            ); return
         if path == "/healthz":
             state = self.context.state.snapshot()
             fresh = state["channels"]["body"]["fresh"] and state["channels"]["ears"]["fresh"]
@@ -864,6 +1138,8 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             self._asset(asset, "audio/mpeg"); return
         if path == "/api/vision-frame":
             self._vision_frame(); return
+        if path == "/api/vision-stream":
+            self._vision_stream(); return
         super().do_GET()
 
     def do_POST(self) -> None:
@@ -892,6 +1168,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8890)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-host-audio", action="store_true")
+    parser.add_argument(
+        "--audio-device",
+        help=("ALSA playback device used by host audio, for example "
+              "plughw:CARD=MAX98357A,DEV=0"),
+    )
     return parser
 
 
@@ -910,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
 
-    audio = HostAudioPlayer(not args.no_host_audio)
+    audio = HostAudioPlayer(not args.no_host_audio, args.audio_device)
     state = SimulationState(action_root, audio)
     context = WebContext(state, args.agent_api)
     rclpy.init(args=None)
@@ -930,6 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
     vision_thread.start()
     handler = partial(SimulationHandler, directory=str(web_root))
     httpd = ThreadingHTTPServer((args.host, args.port), handler); httpd.timeout = 0.25
+    httpd.daemon_threads = True
     httpd.context = context
 
     def request_stop(*_args) -> None:
@@ -937,9 +1219,9 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGINT, request_stop); signal.signal(signal.SIGTERM, request_stop)
     url = f"http://{args.host}:{args.port}"
-    browser_url = default_browser_url(args.host, args.port)
-    print(f"[simulation] web={url} expression={browser_url}", flush=True)
-    print("[simulation] receiving " + ", ".join(TOPICS.values()), flush=True)
+    browser_url = f"{url}/expression.html"
+    print(f"[simulation] web={url}", flush=True)
+    print("[simulation] receiving " + ", ".join((*TOPICS.values(), EAR_STATUS_TOPIC)), flush=True)
     print(f"[simulation] publishing touch input {TOUCH_INPUT_TOPIC}", flush=True)
     if not args.no_browser:
         threading.Timer(0.4, lambda: webbrowser.open(browser_url)).start()

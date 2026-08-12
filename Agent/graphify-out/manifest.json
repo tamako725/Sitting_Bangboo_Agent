@@ -1,0 +1,387 @@
+{
+  "models/SenseVoiceSmall/configuration.json": {
+    "mtime": 1784785908.447197,
+    "ast_hash": "c3d702bfa4e7e8aec7feb31136c23c7c",
+    "semantic_hash": "c3d702bfa4e7e8aec7feb31136c23c7c"
+  },
+  "models/bge-small-zh-v1.5/1_Pooling/config.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "cd825a9b63f9a9cb81ac769ec265380c",
+    "semantic_hash": "cd825a9b63f9a9cb81ac769ec265380c"
+  },
+  "models/bge-small-zh-v1.5/config.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "ad8f51cc60396b937712600f5ddf5feb",
+    "semantic_hash": "ad8f51cc60396b937712600f5ddf5feb"
+  },
+  "models/bge-small-zh-v1.5/config_sentence_transformers.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "9766554187691086ebed51502269cfe9",
+    "semantic_hash": "9766554187691086ebed51502269cfe9"
+  },
+  "models/bge-small-zh-v1.5/configuration.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "2d21eca8c0a53d57986ab2921d1e6a17",
+    "semantic_hash": "2d21eca8c0a53d57986ab2921d1e6a17"
+  },
+  "models/bge-small-zh-v1.5/modules.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "327af49c9bc8f4409a299fec9e3434c0",
+    "semantic_hash": "327af49c9bc8f4409a299fec9e3434c0"
+  },
+  "models/bge-small-zh-v1.5/sentence_bert_config.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "65ff64a1376431225c1b2fcc0a0d4eb9",
+    "semantic_hash": "65ff64a1376431225c1b2fcc0a0d4eb9"
+  },
+  "models/bge-small-zh-v1.5/special_tokens_map.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "29ba428df177361130afa82cf0883098",
+    "semantic_hash": "29ba428df177361130afa82cf0883098"
+  },
+  "models/bge-small-zh-v1.5/tokenizer.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "fa950fa52bf9f3f37ea7ff1e9d492a1d",
+    "semantic_hash": "fa950fa52bf9f3f37ea7ff1e9d492a1d"
+  },
+  "models/bge-small-zh-v1.5/tokenizer_config.json": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "a2247e1de15568298d818954687b49ca",
+    "semantic_hash": "a2247e1de15568298d818954687b49ca"
+  },
+  "pyproject.toml": {
+    "mtime": 1786023569.3132339,
+    "ast_hash": "05e006e6bdd3b075490a36b3c624d0cd",
+    "semantic_hash": "05e006e6bdd3b075490a36b3c624d0cd"
+  },
+  "run_agent.py": {
+    "mtime": 1784785908.5138083,
+    "ast_hash": "85ca14405ba8b5aa30fd8f095ef681c6",
+    "semantic_hash": "85ca14405ba8b5aa30fd8f095ef681c6"
+  },
+  "src/bangboo_agent/__init__.py": {
+    "mtime": 1784785908.5148284,
+    "ast_hash": "414dc30d0371543c6d34fde06ea619e6",
+    "semantic_hash": "414dc30d0371543c6d34fde06ea619e6"
+  },
+  "src/bangboo_agent/__main__.py": {
+    "mtime": 1784785908.5148518,
+    "ast_hash": "9ce8560cd3313f7759b9d4243866e76d",
+    "semantic_hash": "9ce8560cd3313f7759b9d4243866e76d"
+  },
+  "src/bangboo_agent/_vendor/__init__.py": {
+    "mtime": 1784785908.5148969,
+    "ast_hash": "7a1fc31d81f50233bc9c3a961d5899cd",
+    "semantic_hash": "7a1fc31d81f50233bc9c3a961d5899cd"
+  },
+  "src/bangboo_agent/_vendor/kaldi.py": {
+    "mtime": 1784785908.5148969,
+    "ast_hash": "1f55168f56f23ad32f005720b06f7baa",
+    "semantic_hash": "1f55168f56f23ad32f005720b06f7baa"
+  },
+  "src/bangboo_agent/adapters/__init__.py": {
+    "mtime": 1784785908.5148969,
+    "ast_hash": "7e886e6f417ed3de2b2de647a14b1c41",
+    "semantic_hash": "7e886e6f417ed3de2b2de647a14b1c41"
+  },
+  "src/bangboo_agent/adapters/audio.py": {
+    "mtime": 1786023569.3132339,
+    "ast_hash": "b5233184c9bd282c1126e82adb75f847",
+    "semantic_hash": "b5233184c9bd282c1126e82adb75f847"
+  },
+  "src/bangboo_agent/adapters/camera.py": {
+    "mtime": 1786023569.3132339,
+    "ast_hash": "fe5e865b841fef6a010f18645b7baf0b",
+    "semantic_hash": "fe5e865b841fef6a010f18645b7baf0b"
+  },
+  "src/bangboo_agent/adapters/physical.py": {
+    "mtime": 1786023569.3132339,
+    "ast_hash": "a1b8fb9d0c0be74b10ae7d6fb7b07bdd",
+    "semantic_hash": "a1b8fb9d0c0be74b10ae7d6fb7b07bdd"
+  },
+  "src/bangboo_agent/adapters/yolo_process_worker.py": {
+    "mtime": 1786023569.3132339,
+    "ast_hash": "d88be6d863c4ac951cdf8430a6ed3d82",
+    "semantic_hash": "d88be6d863c4ac951cdf8430a6ed3d82"
+  },
+  "src/bangboo_agent/api.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "d9eb8726e90fde7ff26c7d516f5acb37",
+    "semantic_hash": "d9eb8726e90fde7ff26c7d516f5acb37"
+  },
+  "src/bangboo_agent/asr.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "2093e2d4fbd153ba451c799bc2e26878",
+    "semantic_hash": "2093e2d4fbd153ba451c799bc2e26878"
+  },
+  "src/bangboo_agent/cli.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "5f424805283e47d2df187d48a28be2f6",
+    "semantic_hash": "5f424805283e47d2df187d48a28be2f6"
+  },
+  "src/bangboo_agent/config.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "9a903560cd3f2848b894e1ae66ef483d",
+    "semantic_hash": "9a903560cd3f2848b894e1ae66ef483d"
+  },
+  "src/bangboo_agent/coordinator.py": {
+    "mtime": 1784785908.5150306,
+    "ast_hash": "ca027ada46587ee672bb9ff6d0063b50",
+    "semantic_hash": "ca027ada46587ee672bb9ff6d0063b50"
+  },
+  "src/bangboo_agent/decision.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "c4f082b61f81419e683c7973ac75e8f5",
+    "semantic_hash": "c4f082b61f81419e683c7973ac75e8f5"
+  },
+  "src/bangboo_agent/decision_engine.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "a35cc3308385aeb063049827b0cf4d14",
+    "semantic_hash": "a35cc3308385aeb063049827b0cf4d14"
+  },
+  "src/bangboo_agent/decision_service.py": {
+    "mtime": 1784793433.2314205,
+    "ast_hash": "92d2d9967712c8af3e57db6e76e41a7f",
+    "semantic_hash": "92d2d9967712c8af3e57db6e76e41a7f"
+  },
+  "src/bangboo_agent/face_attention.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "5d971e3eb4a1f4ee60cb595cb503d674",
+    "semantic_hash": "5d971e3eb4a1f4ee60cb595cb503d674"
+  },
+  "src/bangboo_agent/ipc.py": {
+    "mtime": 1784785908.5150306,
+    "ast_hash": "90d855772f5563c4e3788e8023000307",
+    "semantic_hash": "90d855772f5563c4e3788e8023000307"
+  },
+  "src/bangboo_agent/legacy_audio.py": {
+    "mtime": 1784793261.3998861,
+    "ast_hash": "b28b5b705639091b691c8c1adbebf9a5",
+    "semantic_hash": "b28b5b705639091b691c8c1adbebf9a5"
+  },
+  "src/bangboo_agent/legacy_decision.py": {
+    "mtime": 1785764824.4934063,
+    "ast_hash": "957156fe10c8e72b07f92d1c2dc390aa",
+    "semantic_hash": "957156fe10c8e72b07f92d1c2dc390aa"
+  },
+  "src/bangboo_agent/legacy_vision.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "8a8cec2fad5bf63fe0d66ed79ae342d3",
+    "semantic_hash": "8a8cec2fad5bf63fe0d66ed79ae342d3"
+  },
+  "src/bangboo_agent/motion.py": {
+    "mtime": 1786023569.314311,
+    "ast_hash": "9be141e623533e779262f3a550f1e0ba",
+    "semantic_hash": "9be141e623533e779262f3a550f1e0ba"
+  },
+  "src/bangboo_agent/output_service.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "4eea417f58b27b4dfa7e688ddb7ae86d",
+    "semantic_hash": "4eea417f58b27b4dfa7e688ddb7ae86d"
+  },
+  "src/bangboo_agent/profile_service.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "5c4f9332241dee53f120ac93ec5cd1b8",
+    "semantic_hash": "5c4f9332241dee53f120ac93ec5cd1b8"
+  },
+  "src/bangboo_agent/single_instance.py": {
+    "mtime": 1785229514.0068102,
+    "ast_hash": "14c6da86e44646584594b506ab7a07c5",
+    "semantic_hash": "14c6da86e44646584594b506ab7a07c5"
+  },
+  "src/bangboo_agent/state_io.py": {
+    "mtime": 1784785908.5150306,
+    "ast_hash": "f5ad62b22f5f798b8a45ec22ddd9300e",
+    "semantic_hash": "f5ad62b22f5f798b8a45ec22ddd9300e"
+  },
+  "src/bangboo_agent/supervisor.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "a26c07a76383bfce17c115b1838817bc",
+    "semantic_hash": "a26c07a76383bfce17c115b1838817bc"
+  },
+  "src/bangboo_agent/touch_interaction.py": {
+    "mtime": 1785160137.4681249,
+    "ast_hash": "8e7fa81088f4ca021faf856c85daf725",
+    "semantic_hash": "8e7fa81088f4ca021faf856c85daf725"
+  },
+  "src/bangboo_agent/user_library.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "8b7dd316fb0aadd679773476822ce0e5",
+    "semantic_hash": "8b7dd316fb0aadd679773476822ce0e5"
+  },
+  "start.sh": {
+    "mtime": 1784785908.5150306,
+    "ast_hash": "1f3a20930c91312636a9adb2b371e2bd",
+    "semantic_hash": "1f3a20930c91312636a9adb2b371e2bd"
+  },
+  "test.sh": {
+    "mtime": 1784790041.8607836,
+    "ast_hash": "6204ccde8d4b1ba9d6a5238101d6a586",
+    "semantic_hash": "6204ccde8d4b1ba9d6a5238101d6a586"
+  },
+  "tests/test_agent.py": {
+    "mtime": 1786516609.6896427,
+    "ast_hash": "e8faac581007c48ab273b95bcc779c53",
+    "semantic_hash": "e8faac581007c48ab273b95bcc779c53"
+  },
+  "tests/test_decision_engine_integration.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "ec5cf3b3611a832556f11495f5864242",
+    "semantic_hash": "ec5cf3b3611a832556f11495f5864242"
+  },
+  "tests/test_environment_motion_variation.py": {
+    "mtime": 1785829233.9952557,
+    "ast_hash": "1f73e909691ce1bf524dd1b98342b4cf",
+    "semantic_hash": "1f73e909691ce1bf524dd1b98342b4cf"
+  },
+  "tests/test_face_attention.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "a4c3b828b348297c163df37a9f801b14",
+    "semantic_hash": "a4c3b828b348297c163df37a9f801b14"
+  },
+  "tests/test_gpio_touch.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "7c766b36d14f0b49c9d52bb78f65eed1",
+    "semantic_hash": "7c766b36d14f0b49c9d52bb78f65eed1"
+  },
+  "tests/test_hold_touch_actions.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "70ea60565911e634ddef0a01888434f9",
+    "semantic_hash": "70ea60565911e634ddef0a01888434f9"
+  },
+  "tests/test_m1_timeout.py": {
+    "mtime": 1785762300.3090158,
+    "ast_hash": "fcd0c40df1aab7399e3a872c87041f80",
+    "semantic_hash": "fcd0c40df1aab7399e3a872c87041f80"
+  },
+  "tests/test_motion_interpolation.py": {
+    "mtime": 1786023569.314871,
+    "ast_hash": "49265e9408cf8626e7d6f03fb94c31f6",
+    "semantic_hash": "49265e9408cf8626e7d6f03fb94c31f6"
+  },
+  "tests/test_single_instance.py": {
+    "mtime": 1785229504.7015643,
+    "ast_hash": "1bda04b18ff704bffec60aacce7af4a6",
+    "semantic_hash": "1bda04b18ff704bffec60aacce7af4a6"
+  },
+  "tests/test_sleep_policy.py": {
+    "mtime": 1786023569.315871,
+    "ast_hash": "082460de647deae559af4a46421ac77e",
+    "semantic_hash": "082460de647deae559af4a46421ac77e"
+  },
+  "tests/test_stationary_idle_overlay.py": {
+    "mtime": 1786023569.315871,
+    "ast_hash": "8f14b4c7b96cd70028e3d2d484f6ad4f",
+    "semantic_hash": "8f14b4c7b96cd70028e3d2d484f6ad4f"
+  },
+  "tests/test_touch_interaction.py": {
+    "mtime": 1785160128.109036,
+    "ast_hash": "790c77b374f30b2b768771f6e9a2410c",
+    "semantic_hash": "790c77b374f30b2b768771f6e9a2410c"
+  },
+  "tests/test_updated_vision.py": {
+    "mtime": 1786023569.315871,
+    "ast_hash": "5c71a26e8d103e898b9ed237ba9885ca",
+    "semantic_hash": "5c71a26e8d103e898b9ed237ba9885ca"
+  },
+  "tests/test_user_profiles.py": {
+    "mtime": 1785411051.5860403,
+    "ast_hash": "cb981a69aae9321a27abf10bf6bb3203",
+    "semantic_hash": "cb981a69aae9321a27abf10bf6bb3203"
+  },
+  "tools/remote_audio_client.py": {
+    "mtime": 1786023569.3169973,
+    "ast_hash": "f7598e3d4451fd021e0748041c57b983",
+    "semantic_hash": "f7598e3d4451fd021e0748041c57b983"
+  },
+  "README.md": {
+    "mtime": 1786023569.3132339,
+    "ast_hash": "8e8ae30b6005538887d5998f7a6130ef",
+    "semantic_hash": "8e8ae30b6005538887d5998f7a6130ef"
+  },
+  "models/SenseVoiceSmall/README.md": {
+    "mtime": 1784785908.447197,
+    "ast_hash": "c575381bde9e1627751caf73f90d705e",
+    "semantic_hash": "c575381bde9e1627751caf73f90d705e"
+  },
+  "models/SenseVoiceSmall/config.yaml": {
+    "mtime": 1784785908.447197,
+    "ast_hash": "68eecda8f3e076d4fa93eea9b2cd94cb",
+    "semantic_hash": "68eecda8f3e076d4fa93eea9b2cd94cb"
+  },
+  "models/bge-small-zh-v1.5/vocab.txt": {
+    "mtime": 1784785908.458807,
+    "ast_hash": "3b5b76c4aef48ecf8cb3abaafe960f09",
+    "semantic_hash": "3b5b76c4aef48ecf8cb3abaafe960f09"
+  },
+  "tools/REMOTE_AUDIO.md": {
+    "mtime": 1786023569.315871,
+    "ast_hash": "5942ca3d153601b582798bbec268f14b",
+    "semantic_hash": "5942ca3d153601b582798bbec268f14b"
+  },
+  "tools/remote-audio-requirements.txt": {
+    "mtime": 1786023569.3169973,
+    "ast_hash": "0db92b5584259049c7ad5eeb6bb31a2f",
+    "semantic_hash": "0db92b5584259049c7ad5eeb6bb31a2f"
+  },
+  "models/bge-small-zh-v1.5/README.md": {
+    "mtime": 1784785908.4583213,
+    "ast_hash": "af9991742f5fdf86dbe6bdb1e2441c8b",
+    "semantic_hash": "af9991742f5fdf86dbe6bdb1e2441c8b"
+  },
+  "models/SenseVoiceSmall/fig/aed_figure.png": {
+    "mtime": 1784785908.4475632,
+    "ast_hash": "5131e980f9e28e6aa5ecc1a18832d895",
+    "semantic_hash": "5131e980f9e28e6aa5ecc1a18832d895"
+  },
+  "models/SenseVoiceSmall/fig/asr_results.png": {
+    "mtime": 1784785908.4485075,
+    "ast_hash": "d929b13483416500dd7d8bc643ebc53e",
+    "semantic_hash": "d929b13483416500dd7d8bc643ebc53e"
+  },
+  "models/SenseVoiceSmall/fig/inference.png": {
+    "mtime": 1784785908.451807,
+    "ast_hash": "f52717bbaf44f900f85e963181968b95",
+    "semantic_hash": "f52717bbaf44f900f85e963181968b95"
+  },
+  "models/SenseVoiceSmall/fig/sensevoice.png": {
+    "mtime": 1784785908.454807,
+    "ast_hash": "180454c3e47cba0ff94d884e5e6e1cbc",
+    "semantic_hash": "180454c3e47cba0ff94d884e5e6e1cbc"
+  },
+  "models/SenseVoiceSmall/fig/ser_figure.png": {
+    "mtime": 1784785908.454807,
+    "ast_hash": "451060d837db6950b8ccf16c79e37e91",
+    "semantic_hash": "451060d837db6950b8ccf16c79e37e91"
+  },
+  "models/SenseVoiceSmall/fig/ser_table.png": {
+    "mtime": 1784785908.455807,
+    "ast_hash": "bf6f09fc7b14ae4c232e23d6d3b12407",
+    "semantic_hash": "bf6f09fc7b14ae4c232e23d6d3b12407"
+  },
+  "models/SenseVoiceSmall/example/en.mp3": {
+    "mtime": 1784785908.447197,
+    "ast_hash": "c838cfb85b4b997dc2311b4c2dcd7c64",
+    "semantic_hash": "c838cfb85b4b997dc2311b4c2dcd7c64"
+  },
+  "models/SenseVoiceSmall/example/ja.mp3": {
+    "mtime": 1784785908.4475632,
+    "ast_hash": "3eaca35ded6a22d21af11d43bf59fe0a",
+    "semantic_hash": "3eaca35ded6a22d21af11d43bf59fe0a"
+  },
+  "models/SenseVoiceSmall/example/ko.mp3": {
+    "mtime": 1784785908.4475632,
+    "ast_hash": "3628005dd33d751cd04a48d9e06cdd3f",
+    "semantic_hash": "3628005dd33d751cd04a48d9e06cdd3f"
+  },
+  "models/SenseVoiceSmall/example/yue.mp3": {
+    "mtime": 1784785908.4475632,
+    "ast_hash": "9e621e0d74c54dcba9b83f0eecee0bf1",
+    "semantic_hash": "9e621e0d74c54dcba9b83f0eecee0bf1"
+  },
+  "models/SenseVoiceSmall/example/zh.mp3": {
+    "mtime": 1784785908.4475632,
+    "ast_hash": "a8ee4135cb9dc0bc4debb36acafa95fb",
+    "semantic_hash": "a8ee4135cb9dc0bc4debb36acafa95fb"
+  }
+}

@@ -1,0 +1,26 @@
+[Unit]
+Description=Bangboo Raspberry Pi MAX98357A Audio
+After=sound.target
+Wants=sound.target
+
+[Service]
+Type=notify
+User=@RUN_USER@
+Group=@RUN_GROUP@
+SupplementaryGroups=audio
+WorkingDirectory=@PROJECT_ROOT@
+ExecStart=@PROJECT_ROOT@/deploy/run_raspi_audio_node.sh
+Restart=on-failure
+RestartSec=500ms
+TimeoutStopSec=2
+KillMode=control-group
+WatchdogSec=5
+NotifyAccess=main
+LimitRTPRIO=30
+LimitMEMLOCK=infinity
+RuntimeDirectory=bangboo-audio
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+
+[Install]
+WantedBy=multi-user.target

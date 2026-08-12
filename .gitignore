@@ -1,1 +1,13 @@
-/Bangboo_Rule_Based_Agent/
+.local/
+**/__pycache__/
+*.py[cod]
+ROS/build/
+ROS/install/
+ROS/log/
+/build/
+/install/
+/log/
+runtime/
+Agent/.venv/
+Agent/runtime/
+Agent/private/

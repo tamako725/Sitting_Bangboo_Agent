@@ -3,16 +3,23 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections.abc import Mapping
 
 from ..ipc import put_latest
 
 
 TOUCH_AREAS = (
-    "head_front", "cheek_left", "cheek_right", "head_top", "head_back",
+    "cheek_left", "cheek_right", "head_left", "head_right", "head_top",
+    "head_back_left", "head_back_right",
     "belly", "butt_left", "butt_right", "hand_left", "hand_right",
 )
-FORCE_TOUCH_AREAS = {"head_top", "head_back", "belly"}
+FORCE_TOUCH_AREAS = {"belly"}
 SIMULATION_BACKEND = "ros2_simulation"
+GPIO_BACKEND = "raspberry_pi_gpio"
+DEFAULT_GPIO_AREAS = {
+    5: "head_back_left", 6: "head_left", 12: "cheek_right",
+    13: "cheek_left", 16: "head_back_right",
+}
 
 
 def neutral_state(status: str = "disabled", error: str | None = None) -> dict:
@@ -53,7 +60,7 @@ def simulation_payload_to_state(payload: dict, *, captured_at: float | None = No
         raise ValueError("touch.force must be between 0 and 1")
     force_supported = detected and area in FORCE_TOUCH_AREAS
     if force and not force_supported:
-        raise ValueError("touch.force is only available for head_top, head_back and belly")
+        raise ValueError("touch.force is only available for belly")
     imu = payload.get("imu", [0.0] * 6)
     if not isinstance(imu, list) or len(imu) != 6:
         raise ValueError("imu must contain six numbers")
@@ -114,6 +121,106 @@ class Ros2SimulationInput:
             self.rclpy.shutdown(context=self.node.context)
 
 
+class GpioTouchInterpreter:
+    """Debounce samples and keep the first active area selected until release."""
+
+    def __init__(self, areas: Mapping[int, str], *, debounce_seconds: float = 0.04,
+                 hold_seconds: float = 0.8):
+        if not areas:
+            raise ValueError("gpio_areas cannot be empty")
+        if debounce_seconds < 0 or hold_seconds < 0:
+            raise ValueError("GPIO debounce and hold times cannot be negative")
+        unknown = set(areas.values()) - set(TOUCH_AREAS)
+        if unknown:
+            raise ValueError(f"unknown GPIO touch areas: {sorted(unknown)}")
+        self.areas = dict(areas)
+        self.debounce_seconds = debounce_seconds
+        self.hold_seconds = hold_seconds
+        self._raw = {pin: False for pin in areas}
+        self._stable = dict(self._raw)
+        self._changed_at = {pin: 0.0 for pin in areas}
+        self._pressed_at: dict[int, float] = {}
+        self._selected_pin: int | None = None
+
+    def update(self, samples: Mapping[int, bool], now: float | None = None) -> dict:
+        now = time.monotonic() if now is None else now
+        for pin in self.areas:
+            raw = bool(samples.get(pin, False))
+            if raw != self._raw[pin]:
+                self._raw[pin] = raw
+                self._changed_at[pin] = now
+            if raw != self._stable[pin] and now - self._changed_at[pin] >= self.debounce_seconds:
+                self._stable[pin] = raw
+                if raw:
+                    self._pressed_at[pin] = now
+                else:
+                    self._pressed_at.pop(pin, None)
+
+        active = [pin for pin, pressed in self._stable.items() if pressed]
+        if self._selected_pin not in active:
+            self._selected_pin = min(active, key=lambda pin: self._pressed_at.get(pin, now)) if active else None
+
+        state = neutral_state("ok")
+        state["physical_state"]["body_posture"] = "static"
+        state["meta"].update({"source": "raspberry_pi_gpio", "monotonic_at": now})
+        pin = self._selected_pin
+        if pin is not None:
+            duration = max(0.0, now - self._pressed_at.get(pin, now))
+            state["touch_state"].update({
+                "touch_detected": True,
+                "touch_type": "hold" if duration >= self.hold_seconds else "stroke",
+                "touch_area": self.areas[pin],
+                "duration_ms": int(round(duration * 1000)),
+            })
+            state["meta"].update({"gpio_bcm": pin, "active_gpio_bcm": active})
+        return state
+
+
+def gpio_areas_from_config(config: dict) -> dict[int, str]:
+    configured = config.get("gpio_areas")
+    if configured is None:
+        return dict(DEFAULT_GPIO_AREAS)
+    if not isinstance(configured, dict):
+        raise ValueError("physical_input.gpio_areas must be a TOML table")
+    areas = {int(pin): str(area) for pin, area in configured.items()}
+    if len(areas) != len(configured) or any(pin < 0 for pin in areas):
+        raise ValueError("physical_input.gpio_areas contains an invalid BCM pin")
+    return areas
+
+
+class RaspberryPiGpioInput:
+    def __init__(self, config: dict):
+        try:
+            from gpiozero import DigitalInputDevice
+        except ImportError as error:
+            raise RuntimeError(
+                "raspberry_pi_gpio backend needs gpiozero; install python3-gpiozero"
+            ) from error
+        self.areas = gpio_areas_from_config(config)
+        active_low = bool(config.get("gpio_active_low", True))
+        pull_up = bool(config.get("gpio_pull_up", active_low))
+        if pull_up != active_low:
+            raise ValueError("gpio_pull_up must match gpio_active_low")
+        self.devices = {
+            pin: DigitalInputDevice(pin, pull_up=pull_up, bounce_time=None)
+            for pin in self.areas
+        }
+        self.interpreter = GpioTouchInterpreter(
+            self.areas,
+            debounce_seconds=float(config.get("gpio_debounce_seconds", 0.04)),
+            hold_seconds=float(config.get("gpio_hold_seconds", 0.8)),
+        )
+
+    def read(self, now: float | None = None) -> dict:
+        return self.interpreter.update(
+            {pin: device.is_active for pin, device in self.devices.items()}, now
+        )
+
+    def close(self) -> None:
+        for device in self.devices.values():
+            device.close()
+
+
 def physical_worker(config: dict, output_queue, stop_event) -> None:
     backend = config["backend"]
     if backend == "disabled":
@@ -123,6 +230,17 @@ def physical_worker(config: dict, output_queue, stop_event) -> None:
         while not stop_event.is_set():
             put_latest(output_queue, neutral_state())
             stop_event.wait(period)
+        return
+    if backend == GPIO_BACKEND and config["enabled"]:
+        period = 1.0 / float(config["publish_fps"])
+        source = RaspberryPiGpioInput(config)
+        try:
+            while not stop_event.is_set():
+                started = time.monotonic()
+                put_latest(output_queue, source.read(started))
+                stop_event.wait(max(0.0, period - (time.monotonic() - started)))
+        finally:
+            source.close()
         return
     if backend != SIMULATION_BACKEND or not config["enabled"]:
         raise RuntimeError(f"unsupported D-line configuration: enabled={config['enabled']} backend={backend}")

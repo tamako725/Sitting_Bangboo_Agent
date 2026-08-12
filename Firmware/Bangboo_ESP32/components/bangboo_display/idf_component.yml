@@ -1,0 +1,11 @@
+name: bangboo_display
+targets:
+  - esp32s3
+dependencies:
+  idf:
+    version: ">=5.1"
+  lvgl/lvgl:
+    version: "^9.3"
+  espressif/esp_lvgl_port:
+    public: true
+    version: "^2.0.0"

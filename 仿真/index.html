@@ -44,7 +44,7 @@
           </div>
           <div id="panel-b-body" class="card-body">
             <div class="vision-frame">
-              <canvas id="vision-image" role="img" aria-label="Agent B 线实时识别效果图"></canvas>
+              <img id="vision-image" alt="Agent B 线实时识别效果图" />
               <div id="vision-placeholder">启动 Agent 后显示同一摄像头的识别效果图</div>
             </div>
             <div class="metrics compact-grid">
@@ -103,11 +103,11 @@
           </div>
           <div id="panel-d-body" class="card-body">
             <div class="touch-controls" aria-label="触摸区域测试按钮">
-              <button id="touch-head-front" class="touch-button" type="button" data-touch-area="head_front">显示屏/正脸</button>
               <button id="touch-cheek-left" class="touch-button" type="button" data-touch-area="cheek_left">左侧脸</button>
               <button id="touch-cheek-right" class="touch-button" type="button" data-touch-area="cheek_right">右侧脸</button>
-              <button id="touch-head-top" class="touch-button force-capable" type="button" data-touch-area="head_top">头顶 · 力度</button>
-              <button id="touch-head-back" class="touch-button force-capable" type="button" data-touch-area="head_back">后脑勺 · 力度</button>
+              <button id="touch-head-top" class="touch-button" type="button" data-touch-area="head_top">头顶</button>
+              <button id="touch-head-back-left" class="touch-button" type="button" data-touch-area="head_back_left">左后脑勺</button>
+              <button id="touch-head-back-right" class="touch-button" type="button" data-touch-area="head_back_right">右后脑勺</button>
               <button id="touch-belly" class="touch-button force-capable" type="button" data-touch-area="belly">肚子 · 力度</button>
               <button id="touch-butt-left" class="touch-button" type="button" data-touch-area="butt_left">左屁股</button>
               <button id="touch-butt-right" class="touch-button" type="button" data-touch-area="butt_right">右屁股</button>
@@ -115,7 +115,7 @@
               <button id="touch-hand-right" class="touch-button" type="button" data-touch-area="hand_right">右手</button>
             </div>
             <label class="force-control" for="touch-force">
-              <span>力度（仅头顶、后脑勺、肚子）</span>
+              <span>力度（仅肚子）</span>
               <input id="touch-force" type="range" min="0" max="1" step="0.05" value="0.5" />
               <strong id="touch-force-value">0.50</strong>
             </label>
@@ -217,6 +217,37 @@
           </div>
           <div id="panel-output-body" class="card-body">
             <div id="channel-list" class="channel-list"></div>
+            <section class="ear-tracking-panel" aria-labelledby="ear-tracking-title">
+              <div class="ear-tracking-heading">
+                <div>
+                  <span class="ear-tracking-kicker">EAR TRACKING · DEGREE</span>
+                  <strong id="ear-tracking-title">四层耳朵轨迹对比</strong>
+                </div>
+                <span id="ear-feedback-status" class="mini-status waiting">等待舵机反馈</span>
+              </div>
+              <div class="ear-axis-tabs" role="group" aria-label="选择耳朵轴">
+                <button type="button" data-ear-axis="left_roll">左横滚</button>
+                <button type="button" data-ear-axis="left_pitch" class="active">左俯仰</button>
+                <button type="button" data-ear-axis="right_roll">右横滚</button>
+                <button type="button" data-ear-axis="right_pitch">右俯仰</button>
+              </div>
+              <div class="ear-chart-legend" aria-label="曲线图例">
+                <span class="raw"><i></i>滤波前</span>
+                <span class="command"><i></i>Agent发布</span>
+                <span class="setpoint"><i></i>控制setpoint</span>
+                <span class="actual"><i></i>舵机实际</span>
+                <small>12秒滚动窗口 · 同一角度坐标</small>
+              </div>
+              <div class="ear-chart-wrap">
+                <canvas id="ear-tracking-chart" role="img" aria-label="耳朵原始目标、发布目标、控制setpoint与实际角度折线图"></canvas>
+              </div>
+              <div class="ear-tracking-stats">
+                <div><span>Agent命令</span><strong id="ear-command-value">—</strong></div>
+                <div><span>实际位置</span><strong id="ear-actual-value">—</strong></div>
+                <div><span>跟踪误差</span><strong id="ear-error-value">—</strong></div>
+              </div>
+              <p class="ear-chart-source">原始/发布 /ear_servo/target · setpoint/实际 /ear_servo/status</p>
+            </section>
             <div class="media-row">
               <div class="expression-preview">
                 <div class="expression-surface">

@@ -6,8 +6,12 @@ runtime = "runtime"
 user_library = "private/user_library"
 
 [camera]
-enabled = true
-backend = "opencv"
+# Temporarily disable camera capture and all downstream visual recognition so
+# the ear command/feedback timing test is not competing with vision inference.
+enabled = false
+backend = "ros2_image"
+topic = "/camera/image_raw"
+frame_timeout_seconds = 3.0
 device = "auto"
 # Laptop preview uses a left/right mirror, not an upside-down 180-degree rotation.
 # Camera selection remains configurable so the temporary device can be replaced later.
@@ -17,36 +21,55 @@ mirror_horizontal = true
 # is derived at runtime from the oriented frame aspect ratio and square pixels.
 horizontal_fov_degrees = 90.0
 yolo_model = "models/legacy_vision/yolov8n.pt"
-yolo_inference_imgsz = 416
+yolo_inference_imgsz = 320
 face_landmarker_model = "models/legacy_vision/face_landmarker.task"
 gesture_recognizer_model = "models/legacy_vision/gesture_recognizer.task"
 hsemotion_model = "models/legacy_vision/enet_b2_7.onnx"
 share_annotated_frames = true
 jpeg_quality = 78
+# Decouple acquisition, preview and CPU inference. Keep enough CPU headroom for
+# the independent ear publisher and ROS 2 servo control loop.
+preview_fps = 10.0
+vision_state_fps = 10.0
+yolo_fps = 3.0
+candidate_face_fps = 5.0
+face_landmark_fps = 10.0
+gesture_fps = 5.0
+emotion_fps = 1.0
+overlay_ttl_seconds = 0.5
+performance_window_seconds = 3.0
+single_frame_error_limit = 5
+# Preserve CPU capacity for ROS control, API and camera callbacks.
+opencv_threads = 1
+yolo_threads = 1
+openblas_threads = 1
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
 
 [audio_input]
 enabled = true
-backend = "arecord"
+backend = "remote_http"
 device = "default"
 sample_rate = 16000
 chunk_ms = 20
 publish_fps = 10.0
 calibration_seconds = 1.0
 clipping_ratio_limit = 0.05
-asr_enabled = true
+asr_enabled = false
+asr_model = "models/SenseVoiceSmall"
+# Keep the MrMytheo branch's local two-stage Paraformer paths available. They
+# are used when ASR is enabled; remote_http deployments may leave ASR disabled.
 asr_online_model = "models/paraformer-online"
 asr_hotword_model = "models/seaco-paraformer-hotword"
 intent_model = "models/bge-small-zh-v1.5"
-asr_device = "cuda:0"
+asr_device = "cpu"
 asr_threads = 4
 vad_threads = 1
-asr_language = "zh"
+asr_language = "auto"
 asr_hotwords = "邦布 伊埃斯"
 asr_min_audio_seconds = 0.35
 asr_max_audio_seconds = 10.0
-asr_pre_roll_ms = 500
+asr_pre_roll_ms = 200
 asr_result_ttl_seconds = 5.0
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
@@ -57,11 +80,6 @@ friendliness_enabled = true
 store_photos = false
 max_users = 20
 match_threshold = 0.593
-# ArcFace uses its own calibrated cosine-distance gates; the legacy SFace
-# threshold above must never be reused across embedding spaces.
-arcface_nearest_threshold = 0.30
-arcface_centroid_threshold = 0.30
-arcface_match_margin = 0.08
 embeddings_per_user = 5
 enrollment_min_primary_seconds = 30.0
 min_face_area_ratio = 0.02
@@ -73,6 +91,10 @@ max_interaction_gap_seconds = 2.0
 result_ttl_seconds = 2.0
 recognition_model = "SFace"
 fallback_detector = "centerface"
+# ArcFace uses calibrated gates distinct from the legacy SFace threshold.
+arcface_nearest_threshold = 0.30
+arcface_centroid_threshold = 0.30
+arcface_match_margin = 0.08
 recognition_mode = "dual_migration"
 sface_pipeline = "sface_2021dec_v1"
 arcface_pipeline = "insightface_buffalo_l_arcface_r50_v1"
@@ -87,6 +109,19 @@ device = "auto"
 publish_fps = 2.0
 simulation_topic = "/bangboo/simulation/physical_input"
 input_ttl_seconds = 0.5
+gpio_active_low = true
+gpio_pull_up = true
+gpio_debounce_seconds = 0.04
+gpio_hold_seconds = 0.8
+
+[physical_input.gpio_areas]
+5 = "head_back_left"
+6 = "head_left"
+12 = "cheek_right"
+13 = "cheek_left"
+16 = "head_back_right"
+# BCM GPIO17 is reserved for MAX98357A SD_MODE. The head_right sensor is
+# temporarily unavailable until it is moved to another free GPIO.
 
 [coordinator]
 publish_fps = 10.0
@@ -121,13 +156,10 @@ perception_ttl_seconds = 0.75
 perception_poll_seconds = 0.05
 max_pitch_degrees = 22.0
 max_yaw_degrees = 25.0
-# The current preview camera is a laptop webcam fixed outside the robot. Its
-# rays already use the robot-base axes and must not inherit the commanded head
-# pose. Change this to "head_mounted_screen" when the camera moves onto Bangboo.
+# The current preview camera is fixed outside the robot. Change this to
+# "head_mounted_screen" when the camera is mounted on Bangboo's head.
 camera_coordinate_frame = "fixed_robot_base"
 target_distance_meters = 0.65
-# Neutral screen top-midpoint in the production URDF. The image centre ray is
-# aligned to the neutral screen normal; image angles then move around that ray.
 fixed_camera_origin_robot_base_m = [0.075370, -0.015471, 0.175835]
 # Pupil offsets use the 640x262 face-canvas coordinate system. X is positive
 # right and Y is positive down; both eyes currently move together.
@@ -138,8 +170,7 @@ gaze_face_full_weight = 0.4
 # Normal authored/face/centre changes use one continuous output filter.
 # Safety stop, disabled gaze and process shutdown still centre immediately.
 gaze_smoothing_seconds = 0.18
-# Outside their own face-lock windows, observation pupils follow the authored
-# BVH direction even when the expanded head policy is already tracking a face.
+# Environment-observation actions follow the authored BVH head direction.
 gaze_environment_x_gain = 1.4
 gaze_environment_y_gain = 0.7
 gaze_environment_max_x_pixels = 18.0
@@ -155,12 +186,17 @@ recent_touch_seconds = 5.0
 # mechanical clearance, zero positions, CAN, serial devices and emergency stop.
 enabled = false
 update_fps = 100.0
-ear_publish_fps = 10.0
+# The hardware ear loop is 50 Hz. Publish one state-continuous target per
+# control tick instead of making the controller re-plan twice per tick.
+ear_publish_fps = 50.0
 # Lottie is BVH-frame locked (about 24 FPS); 30 Hz avoids dropping integer frames.
 display_publish_fps = 30.0
 gaze_publish_fps = 30.0
-ear_filter_seconds = 0.10
-ear_transition_seconds = 0.08
+# Keep a short first-order guard after the continuous trajectory layer. It is
+# applied to q/v/a together, so the controller receives matching feed-forward.
+ear_filter_seconds = 0.04
+# Legacy/discrete pose commands use this once. Streaming points do not restart it.
+ear_transition_seconds = 0.05
 motion_blend_seconds = 0.35
 # Final pitch/roll/yaw joint-space vector limit. It is applied after BVH,
 # idle overlay, action blending, face tracking and touch offsets. The 180 deg/s
@@ -168,6 +204,18 @@ motion_blend_seconds = 0.35
 # A scheduler stall never authorizes more than max_step_seconds of catch-up.
 head_max_angular_speed_degrees_per_second = 180.0
 head_velocity_limit_max_step_seconds = 0.02
+ear_trajectory_enabled = true
+ear_trajectory_safety_margin_degrees = 2.0
+ear_bridge_min_seconds = 0.12
+ear_bridge_max_seconds = 0.80
+ear_exit_phase_search_seconds = 0.15
+ear_max_velocity_deg_s = 120.0
+ear_max_acceleration_deg_s2 = 600.0
+ear_max_jerk_deg_s3 = 4000.0
+sleep_loop_seam_seconds = 0.40
+loop_position_seam_seconds = 0.40
+# Uniformly enlarge authored head motion. Ear axes override this below.
+motion_amplitude_scale = 1.2
 # Each activation of a confirmed environment/source-observation action gets
 # one yaw profile. Consecutive instances of the same action swap sides; the
 # profile remains fixed across once or entry/loop/exit playback.
@@ -185,16 +233,42 @@ stationary_min_seconds = 0.5
 stationary_blend_seconds = 0.2
 idle_loop_seam_seconds = 0.2
 stale_decision_seconds = 2.0
+# Retry motion authorization because ROS 2 volatile messages can be lost during startup.
+body_arm_retry_seconds = 0.5
 body_topic = "/body_control/target"
+body_control_topic = "/body_control/test_command"
 ear_topic = "/ear_servo/target"
 display_topic = "/esp32/display_command"
 gaze_topic = "/esp32/gaze_command"
 speaker_topic = "/esp32/speaker_command"
 
+# Absolute head DM scales used only while M4U0I0E1 itself is playing. These do
+# not affect the idle loop mixed into stationary sections of other actions.
+[output.idle_dm_motion_amplitude_scale]
+pitch = 1.60
+roll = 1.60
+yaw = 1.60
+
+# Absolute ear-motion scales, split by physical axis direction. Values retain
+# 5-10% headroom from the configured safe range across the complete BVH library.
+[output.ear_motion_amplitude_scale]
+left_roll_negative = 1.00
+left_roll_positive = 1.20
+left_pitch_negative = 1.40
+left_pitch_positive = 1.40
+right_roll_negative = 1.20
+right_roll_positive = 1.00
+right_pitch_negative = 1.40
+right_pitch_positive = 1.40
+
 [api]
 enabled = true
-host = "127.0.0.1"
+host = "0.0.0.0"
 port = 8878
+video_stale_seconds = 2.0
+remote_audio_enabled = true
+remote_audio_token_env = "BANGBOO_AUDIO_TOKEN"
+remote_audio_max_body_bytes = 65536
 
 [supervisor]
 restart_min_seconds = 0.5

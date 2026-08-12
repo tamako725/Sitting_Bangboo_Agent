@@ -11,10 +11,10 @@ function screenGeometry() {
   const halfHeight = SCREEN_HEIGHT / 2;
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute([
-    0.0035, -halfWidth, -halfHeight,
-    0.0035, halfWidth, -halfHeight,
-    0.0035, halfWidth, halfHeight,
-    0.0035, -halfWidth, halfHeight,
+    halfWidth, 0.0035, -halfHeight,
+    -halfWidth, 0.0035, -halfHeight,
+    -halfWidth, 0.0035, halfHeight,
+    halfWidth, 0.0035, halfHeight,
   ], 3));
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute([
     0, 0, 1, 0, 1, 1, 0, 1,
@@ -44,17 +44,17 @@ export class FaceDisplay {
   }
 
   attach() {
-    const yawLink = this.robot.getLink?.('yaw_link')?.threeObject
-      ?? this.robot.links?.yaw_link;
-    if (!yawLink) throw new Error('模型缺少 yaw_link，无法安装面屏');
+    const yawLink = this.robot.getLink?.('neck_yaw_3')?.threeObject
+      ?? this.robot.links?.neck_yaw_3;
+    if (!yawLink) throw new Error('模型缺少 neck_yaw_3，无法安装面屏');
 
     const mount = new THREE.Group();
     mount.name = 'BangbooFaceDisplay';
-    mount.position.set(0.085, 0, 0.05 - SCREEN_WIDTH / 2 + 0.06);
-    mount.rotation.y = THREE.MathUtils.degToRad(-25);
+    mount.position.set(0, 0.112, 0.005);
+    mount.rotation.x = THREE.MathUtils.degToRad(20);
 
     const frame = new THREE.Mesh(
-      new THREE.BoxGeometry(0.006, SCREEN_WIDTH + 0.012, SCREEN_HEIGHT + 0.012),
+      new THREE.BoxGeometry(SCREEN_WIDTH + 0.012, 0.006, SCREEN_HEIGHT + 0.012),
       new THREE.MeshBasicMaterial({ color: 0x030303 }),
     );
     const screen = new THREE.Mesh(

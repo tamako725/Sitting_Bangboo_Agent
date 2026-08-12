@@ -10,24 +10,23 @@
 |---|---|---|
 | 头部3电机 | ROS2 `/body_control/target` | 模型 pitch/roll/yaw |
 | 双耳4电机 | ROS2 `/ear_servo/target` | 左右耳 pitch/roll |
+| 耳舵机实际位置 | ROS2 `/ear_servo/status` | OUTPUT内与Agent下发角度同图对比 |
 | 动态表情 | ROS2 `/esp32/display_command` | PNG 或逐帧 Lottie 面屏贴图和 OUTPUT 预览 |
-| 双眼注视 | ROS2 `/esp32/gaze_command` | 在 Lottie 与3D模型面屏中平移常态左右眼 |
 | 音频 | ROS2 `/esp32/speaker_command` | 主机扬声器播放；可选浏览器播放 |
 | B线识别画面 | Agent `/api/v1/vision-frame` | 左右镜像后的识别标注画面 |
-| 人脸方向参考 | Agent B线 `face_target_screen` + `output.face_tracking.target_point_robot_base_m` | 蓝球与头部逆解共用同一个机器人基座三维目标；0.15秒平滑，丢脸0.5秒后隐藏 |
+| 人脸方向参考 | Agent B线 `face_target_screen` | 机器人前方0.65米方向球；0.15秒平滑，丢脸0.5秒后隐藏 |
 | B/C/D感知状态 | Agent `/api/v1/perception` | 视觉、ASR、声音电平和线路健康度 |
 | 决策状态 | Agent `/api/v1/decision` | M与原因、E/U/I分维度来源、刺激、身份调制、候选及最终动作 |
-| 输出状态 | Agent `/api/v1/output` | BVH阶段、7轴目标、表情、注视偏移和音频路径 |
-| D线抚摸输入 | ROS2 `/bangboo/simulation/physical_input` | 10个模型热点；头顶、后脑勺、肚子含力度；六轴IMU固定为零 |
+| 输出状态 | Agent `/api/v1/output` | BVH阶段、7轴目标、表情和音频路径 |
+| D线抚摸输入 | ROS2 `/bangboo/simulation/physical_input` | 10个模型热点；仅肚子含力度；六轴IMU固定为零 |
 
-只有使用 `--enable-hardware` 启动 Agent 时，五个ROS2输出话题才会发布。该参数同时允许真实硬件订阅者接收命令，因此联调前应确认机械空间和急停状态，或确保实体电机、耳朵及ESP32接收节点未连接。
+只有使用 `--enable-hardware` 启动 Agent 时，四个ROS2输出话题才会发布。该参数同时允许真实硬件订阅者接收命令，因此联调前应确认机械空间和急停状态，或确保实体电机、耳朵及ESP32接收节点未连接。
 
 ## 目录组成
 
-- `src/simulation_server.py`：五个ROS2输出topic订阅、D线触摸topic发布、Agent只读API代理、JPEG单帧缓存、表情/注视/音频校验和结束接口。
-- `src/main.js`：五个监控面板、3D触摸热点、20 Hz 状态轮询、10 FPS视频单帧拉取、浏览器音频和结束按钮。
+- `src/simulation_server.py`：四个ROS2输出topic与耳舵机状态topic订阅、D线触摸topic发布、Agent只读API代理、MJPEG共享缓存、表情/音频校验和结束接口。
+- `src/main.js`：五个监控面板、3D触摸热点、50 Hz 状态轮询、视频流、浏览器音频和结束按钮。
 - `src/expression-display.js`：兼容 PNG 的 Lottie Canvas 加载、逐帧定位和预览渲染。
-- `expression.html`、`src/expression-page.js`：只显示实时表情的全屏入口，复用同一个逐帧 Lottie/gaze 渲染器。
 - `src/face-display.js`：将 PNG 或 Lottie Canvas 同步到机器人面屏的 Three.js CanvasTexture。
 - `src/styles.css`：网页布局和可缩小面板样式。
 - `index.html`：Vite源页面；`dist/` 是实际启动时使用的构建结果。
@@ -61,8 +60,7 @@ cd /home/zero/桌面/bangboo_sitting_sp/仿真
 ROS_DOMAIN_ID=77 ./start.sh
 ```
 
-启动脚本会自动加载ROS Jazzy，并且只自动打开纯净表情页面 <http://127.0.0.1:8890/expression.html>；监控主页 <http://127.0.0.1:8890/> 仍可手动访问。系统 `gst-play-1.0` 同时播放Agent下发的MP3。
-纯净表情页面没有按钮、文字、边框或监控信息，只通过 `/api/state` 和 `/api/expression` 同步当前后端表情帧与 gaze。表情保持原始 `640×262` 比例等比放大到浏览器视口，剩余区域使用黑色补边，不会裁切或拉伸。
+默认页面为 <http://127.0.0.1:8890>。启动脚本会自动加载ROS Jazzy、打开浏览器，并使用系统 `gst-play-1.0` 播放Agent下发的MP3。
 启动脚本固定使用 `/usr/bin/python3`，避免 Conda Python 与 ROS Jazzy 的 `rclpy`
 二进制版本不一致。
 
@@ -71,11 +69,20 @@ ROS_DOMAIN_ID=77 ./start.sh
 ```bash
 ./start.sh --no-browser       # 不自动打开浏览器
 ./start.sh --no-host-audio    # 禁止主机gst-play播放，仍可在网页手动启用声音
+./start.sh --audio-device plughw:CARD=MAX98357A,DEV=0  # 固定输出到I²S功放
 ./start.sh --port 8891        # 8890被占用时改用其他端口
 ./start.sh --agent-api http://127.0.0.1:8878
 ```
 
 页面“结束仿真”按钮只停止本目录的网页/ROS2仿真服务，不会停止 Agent，也不会发送停止动作。
+
+`../start_all.sh` 默认使用 `plughw:CARD=MAX98357A,DEV=0`；可通过
+`BANGBOO_AUDIO_DEVICE` 覆盖。MAX98357A 使用树莓派标准 I²S 输出：
+BCM GPIO21 接 DIN、GPIO18 接 BCLK、GPIO19 接 LRC。在 Ubuntu 的
+`/boot/firmware/config.txt` 加入 `dtoverlay=max98357a`并重启后，
+`aplay -l` 应能看到 `MAX98357A` 声卡。
+动作切换不会打断当前语音；新动作语音按触发顺序排队，等前一段自然播放完再播放。
+`COMMAND_STOP`、`SAFETY_OVERRIDE` 或程序退出仍会立即停声并清空队列。
 
 ## 页面功能
 
@@ -83,10 +90,9 @@ B线、C线、D线、DECISION、OUTPUT五个监控窗都可以独立缩小和恢
 
 - **B线**：唯一的视频窗口，显示Agent共享的标注JPEG、视觉字段，以及脱敏身份标签、友好度、熟悉度、注册状态和档案版本；不显示人脸特征、session或内部用户ID。
 - **C线**：显示ASR文本、语音情绪、语义意图、VAD/声音电平及线路状态。
-- **D线**：显示屏作为正脸/脑袋前部，另有左右侧脸、头顶、后脑勺、肚子、左右屁股和左右手，共10个按钮及同位置3D热点。头顶、后脑勺和肚子使用0–1力度滑杆；其他位置仅提供区域与持续时间。按住期间每100毫秒发送心跳，后端超过0.5秒未收到时自动释放。`M3U0I0E0` 中，后脑勺和左右屁股播放后摸变体，其他触摸点播放前摸变体。
-- M3位置响应以触摸点所在侧为准：接受/享受动作主要通过头部横滚向左右脸、手或屁股所在侧倾靠，只伴随少量转头；不适/回避/慌张动作则横向倾离该侧，`M3U1I1E0`先躲再靠近。松手后保留最后触摸侧直到M3结束，位置切换使用0.25秒平滑。
+- **D线**：左右侧脸、头顶、左右后脑勺、肚子、左右屁股和左右手，共10个按钮及同位置3D热点。仅肚子使用0–1力度滑杆；其他位置仅提供区域与持续时间。按住期间每100毫秒发送心跳，后端超过0.5秒未收到时自动释放。`M3U0I0E0` 中，左右后脑勺和左右屁股播放后摸变体，其他触摸点播放前摸变体。
 - **DECISION**：显示B/C/D与身份判定证据、感知序号、M判定原因、身份友好度调制、E/U/I数值及分维度氛围/事件来源、本帧刺激、候选动作和最终动作；不重复显示视频。
-- **OUTPUT**：显示7电机输出、动作播放阶段、带人脸注视偏移的动态表情和音频状态。
+- **OUTPUT**：显示7电机输出、动作播放阶段、动态表情和音频状态；可切换左右耳 pitch/roll，在12秒滚动时间轴上叠加Agent下发角度与舵机实际角度。
 
 OUTPUT中的“网页声音”默认关闭，需用户点击开启，以符合浏览器自动播放限制。主机声音和网页声音可以同时启用，联调时避免造成重复播放。
 
@@ -104,37 +110,24 @@ Lottie 路径允许包含空格，接收端始终从命令末尾解析帧号。�
 
 切换到另一个 Lottie JSON 时，后端递增 `expression.asset_version`，前端销毁旧实例并加载新源码；同一路径逐帧更新只递增 `frame_sequence`，不会重复下载 JSON。`M1U0I1E0` 的 `ip=0`，原有 0–140 同号锁定及第 140 帧保持行为不受绝对帧修正影响。
 
-双眼注视使用独立的 `/esp32/gaze_command`，不会改变上述显示命令的兼容格式：
-
-```text
-gaze <left_x> <left_y> <right_x> <right_y>
-```
-
-四个值都是最终 `640×262` 面屏画布上的像素偏移，X向右为正、Y向下为正；左右眼水平范围分别为 `[-48, 48]`，垂直范围分别为 `[-22, 22]`。Agent的人脸锁定可以使用完整范围；全部8个M1以及 `M2U1I0E1` 的头部追脸窗口已经扩大，但瞳孔没有同步改成全程锁脸：瞳孔在人脸窗口外继续跟随原动画头部方向，通常只使用水平±18、垂直±10像素。已建立的角向锚点在人脸框丢失后仍会保持，包含瞳孔人脸窗口的动作继续朝向该锚点；其余时段仍按既有原动画注视规则执行。有限越界值会被限幅，字段缺失、多余字段和 `NaN/Inf` 会整条拒绝。Agent当前让两眼同向移动，但接收端和 `/api/state.expression.gaze` 始终保留四个独立字段。
-
-网页渲染器按原Lottie由底到顶的图层顺序合成，只平移顶层精确名为 `常态左眼`、`常态右眼` 的通道；闭眼、睡觉、开心弯眼、晕眩叉眼等其他图层不动。偏移在Lottie缩放到最终画布后应用，因此单位始终是面屏像素。9个观察动作的头部窗口已扩大：6个动作全动作100%绝对追脸；温和找人保留开头反向搜索；两个害羞动作保留刻意移开。其余有限锁脸窗口仍在原边界前后各扩展12帧（约0.5秒）。Agent把人脸框中心射线叠加到相机采集时刻的最终命令头姿，得到机器人基座角向锚点；丢脸后无限保持该锚点，重新捕获时再更新，安全停止立即清空。由于没有编码器、深度和整机世界位姿，这不是房间坐标中的三维固定点。人脸角度在输出层使用0.45秒临界阻尼、yaw 45°/s和pitch 30°/s行为限速及0.8°死区，换人和重新捕获都平滑转向；目标角域仍为yaw ±25°、pitch ±22°。全部头部来源汇合后还会经过180°/s三轴合成硬限制，仿真展示的是该限制后的`targets`，但网页插值不能替代实体驱动限速验证。瞳孔继续使用原逐动作人脸窗口，没有随头部扩窗；Agent在环境方向、人脸锁定和正常回中之间使用0.18秒指数输出滤波，网页与实体接收端直接渲染收到的连续坐标，不应再次叠加常规平滑。安全停止和接收超时仍立即归中。Agent以30 Hz持续发送当前值和归中零值；仿真超过0.25秒未收到合法 gaze 命令时仅将眼睛归中，同时保留最后payload、计数和错误诊断。实体接收端应实现相同限幅和超时规则。
-
 ## B线识别画面
 
 B线画面在 Agent 中完成处理，仿真只转发，不会再次打开摄像头或二次识别：
 
 - 输入为左右镜像，不是上下颠倒的180°旋转；对应Agent配置为 `camera.rotation_degrees=0`、`camera.mirror_horizontal=true`。
-- 主用户人脸框中心按 `camera.horizontal_fov_degrees=90` 换算为方位角和俯仰角；跟随目标的水平方向已反转（镜像画面右侧输出负方位角，左侧输出正方位角），垂直FOV按实际画面宽高与方形像素动态推算。
-- YOLO在独立子进程中异步运行，单槽队列只保留最新帧；检测框可能相对当前画面有少量异步延迟。
+- 主用户人脸框中心按 `camera.horizontal_fov_degrees=90` 换算为镜像画面中的方位角和俯仰角；垂直FOV按实际画面宽高与方形像素动态推算。
+- YOLO在独立子进程中以默认8 Hz异步运行，单槽队列只保留最新帧；视频预览独立以默认15 Hz更新。
 - 红色粗框表示主用户，绿色细框表示其他人物；人脸使用浅色框和中心点。
-- 顶部三行依次显示人员/主用户、距离/手势、表情/对视/水平目标。
-- 3D场景中的青色圆球优先读取Agent已解算的 `target_point_robot_base_m`，与头部控制器共用同一坐标系和目标点；兼容旧Agent时才退回原始角度换算。目标距离仍固定为0.65米，不表示真实人脸深度。
-- 当前笔记本摄像头使用 `fixed_robot_base`：相机射线不再重复叠加采集时的头部姿态；Agent反解pitch/yaw，使面屏上边中点的法线穿过蓝球。日后将摄像头安装在头部时，配置切换为 `head_mounted_screen`。
-- 机器人是否真正转向该圆球由Agent `output.face_tracking`逐动作策略决定；9个观察动作均已追脸，其中6个全动作锁定，反向搜索和害羞移开仍保留。`M4U0I0E1` 普通待机全程实时追脸，`M4U1I0E1` 不安待机周期看人和轻微移开。睡觉、厌倦休息、回避和不适动作继续保持原BVH；这些时段蓝球可见但法线不会强制对准。
-- `output.face_tracking` 还输出 `target_solution_reachable`、pitch/yaw限位状态、`target_solution_error_degrees` 和当前 `screen_aim_error_degrees`，可用于区分目标不可达、动作策略关闭与几何解算偏差。
+- 顶部状态同时显示人员、距离、表情、手势、身份以及采集/预览/推理FPS和帧年龄。
+- 3D场景中的青色圆球固定在距机器人面部0.65米的方向球面上，仅表示人脸方向，不表示真实人脸深度。
 - 人脸关键点、DeepFace、头部方向和Pose的处理顺序与旧 `bombu_live_demo.py` 对齐。
 - JPEG质量由 Agent `camera.jpeg_quality` 控制；设 `camera.share_annotated_frames=false` 会停止共享视频。
 
-后端只拉取一次Agent JPEG并缓存；每个浏览器以10 FPS顺序请求缓存单帧，解码到可复用Canvas后立即关闭`ImageBitmap`。页面不再建立持久MJPEG连接，避免Chrome为连续帧累积共享内存文件描述符；这也不会为每个页面重复执行识别。
+后端只拉取一次Agent JPEG并缓存，再通过持久MJPEG连接分发给所有浏览器页面，不会为每个页面重复执行识别。Agent响应包含帧序号、帧年龄和过期标记；短暂超时保留最后一帧，浏览器使用0.5至4秒渐进退避重连。
 
 ## 资源与安全边界
 
-PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作集` 或其同级共享根目录 `../邦布面部表情Lottie动画`；其他路径、符号链接越界、错误扩展名和不存在的文件都会被拒绝。Lottie 仍只接受自包含 JSON：后端会校验大小、画布、帧率、`ip/op`、命令绝对帧和图层，并拒绝引用外部图片的动画；`.lottie`/dotLottie 容器不在当前协议范围内。Gaze命令只接受四个有限数值并再次限幅。资源 HTTP 响应使用固定 MIME 和 `nosniff`。网页仅发布范围固定的仿真D线触觉状态，不能选择动作、写入决策或触发安全状态，所有反应仍经过 Agent 的 M3 决策与输出链路。
+PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作集` 或其同级共享根目录 `../邦布面部表情Lottie动画`；其他路径、符号链接越界、错误扩展名和不存在的文件都会被拒绝。Lottie 仍只接受自包含 JSON：后端会校验大小、画布、帧率、`ip/op`、命令绝对帧和图层，并拒绝引用外部图片的动画；`.lottie`/dotLottie 容器不在当前协议范围内。资源 HTTP 响应使用固定 MIME 和 `nosniff`。网页仅发布范围固定的仿真D线触觉状态，不能选择动作、写入决策或触发安全状态，所有反应仍经过 Agent 的 M3 决策与输出链路。
 
 浏览器将触摸操作POST到本仿真服务的 `/api/touch-input`，再由后端发布固定 `schema_version=1` 的ROS2 JSON包。该接口不是Agent的 `8878` 只读API。结束仿真时会先发布释放状态。
 
@@ -154,7 +147,7 @@ PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作
 
 ### 模型不动、没有表情或声音
 
-确认 Agent 使用 `--enable-hardware` 启动，并检查五个ROS2输出话题是否存在。表情/音频还要求当前动作标签在 `../动作集` 中具有匹配资源。Lottie 联调时可检查 `/api/state` 中 `expression.asset_version` 是否只在资源切换时变化、`expression.frame_sequence` 是否随逐帧命令递增，以及 `channels.gaze.fresh` 与 `expression.gaze` 是否持续更新。
+确认 Agent 使用 `--enable-hardware` 启动，并检查四个ROS2话题是否存在。表情/音频还要求当前动作标签在 `../动作集` 中具有匹配资源。Lottie 联调时可检查 `/api/state` 中 `expression.asset_version` 是否只在资源切换时变化，而 `expression.frame_sequence` 是否随逐帧命令递增。
 
 仿真内置ROS接收看门狗：当Agent API持续有硬件输出，但body/ears话题超过3秒未更新时，
 会重建ROS node/executor，并在5秒冷却后允许再次尝试。重建期间3D模型临时使用Agent API
@@ -164,7 +157,7 @@ ROS输出新鲜时才返回200。
 
 ### 按下触摸点但D线没有反应
 
-确认 Agent 带 `--physical-simulation` 启动，两个进程使用相同 `ROS_DOMAIN_ID`，并检查 `/bangboo/simulation/physical_input`。此功能不要求 `--enable-hardware`，但没有该硬件门时只能在Agent决策/API中看到M3反应，模型收不到五个输出topic。
+确认 Agent 带 `--physical-simulation` 启动，两个进程使用相同 `ROS_DOMAIN_ID`，并检查 `/bangboo/simulation/physical_input`。此功能不要求 `--enable-hardware`，但没有该硬件门时只能在Agent决策/API中看到M3反应，模型收不到四个输出topic。
 
 ### 画面显示 `cover_camera`
 

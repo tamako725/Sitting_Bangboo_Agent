@@ -1,0 +1,14 @@
+std_msgs/Header header
+uint64 sequence
+bool[3] online
+uint8[3] state
+float64[3] position
+float64[3] velocity
+float64[3] torque
+float64[3] mos_temperature
+float64[3] coil_temperature
+builtin_interfaces/Time[3] feedback_stamp
+uint64 can_tx_count
+uint64 can_rx_count
+uint64 can_tx_drop_count
+uint64 can_error_count

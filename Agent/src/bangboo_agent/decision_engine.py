@@ -109,8 +109,10 @@ I_AMBIENT_RISE_HALF_LIFE_SECONDS = 6.0
 I_AMBIENT_FALL_HALF_LIFE_SECONDS = 32.0  # 2026-07再次翻倍(16.0->32.0)，I回落到基线更慢
 
 # 氛围层各信号对target的贡献幅度(占位值，未实测校准)：
-# 2026-07更新：eye_contact本身仍然不贡献EUI(纯感知信号，只参与M判定)；
-# primary_user_detected重新加回来，贡献I+5(这次幅度不再改动)。
+# 持续对视只提供弱E/I加成；建立对视瞬间的强激活走事件层，见
+# STIMULUS_CEILINGS["eye_contact:established"]。
+AMBIENT_E_EYE_CONTACT = 4.0
+AMBIENT_I_EYE_CONTACT = 4.0
 AMBIENT_I_PRIMARY_USER = 5.0       # 检测到主要用户
 AMBIENT_I_APPROACHING = 10.0       # 用户正在靠近
 AMBIENT_U_TOO_CLOSE = 25.0         # 距离过近
@@ -123,6 +125,9 @@ AMBIENT_I_BEING_CARRIED_HOLD = 4.0     # 持续被抱着(不含刚抱起那一�
 # AMBIENT_U_NO_EYE_CONTACT。只要有一帧眼神接触，计时就清零重新开始。
 NO_EYE_CONTACT_MIN_SECONDS = 10.0
 AMBIENT_U_NO_EYE_CONTACT = 15.0  # 2026-07更新：从+30调低到+15
+
+# 建立眼神接触的强刺激只触发一次；必须连续丢失对视满40秒才重新解锁。
+EYE_CONTACT_STRONG_REARM_LOSS_SECONDS = 40.0
 
 # 2026-07新增：氛围层每个信号自己的"回基线速度"可以单独覆盖。氛围层已经改成"每个
 # 信号独立追赶自己的目标"(见EUIEngine._update_ambient_signal_states())，key是
@@ -155,12 +160,12 @@ STIMULUS_RECOVERY_HALF_LIFE_SECONDS = 40.0   # 停止触发后，饱和额度朝
 STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES = {
     "loud_noise": 24.0,   # 巨响这种强烈但短暂的刺激，余韵不宜拖太久
     "keyword": 24.0,
-    # 2026-07新增：intent:teasing/gesture:thumbs_down带来的U值上升，回落速度减慢到
-    # 默认值的5倍(40.0*5=200.0)。注意这个半衰期是按刺激类型整体覆盖的，不区分E/U/I——
-    # intent:teasing的E本来就是0，不受影响；gesture:thumbs_down的E(-16)/I(-10)也会
-    # 跟着一起变慢，不是只有U单独变慢。
+    # 2026-07新增：intent:teasing带来的U值上升按200秒半衰期回落。
+    # 2026-08调整：gesture:thumbs_down的半衰期缩短为100秒，保留倒赞的即时
+    # 高U响应，但减少无新互动时的长时间残留。半衰期按刺激类型整体覆盖，
+    # 因此对应的负向E/I也使用同一半衰期。
     "intent:teasing": 200.0,
-    "gesture:thumbs_down": 200.0,
+    "gesture:thumbs_down": 100.0,
     # 2026-07新增：剧烈晃动(shaking_intense)停止后，大约1分钟回到基线附近——
     # 4个半衰期后剩余约6%，4*15=60秒，取15.0。
     "shaking_intense": 15.0,
@@ -171,6 +176,22 @@ CEILING_STRONG = 30.0
 CEILING_MEDIUM = 18.0
 CEILING_WEAK = 10.0
 
+# 明确的正向互动需要从静息基线一次跨过E/I上阈值。这里按最不利好感度1.0
+# （正向刺激幅度缩小到50%）反推：第一次只生效ceiling的60%，因此E至少需要
+# 63.34、I至少需要50.0。略留余量，确保完整联调时无论是否识别到低好感用户，
+# 一次明确互动都能把E_bit/I_bit从0推到1。
+POSITIVE_INTERACTION_E_CEILING = 66.0
+POSITIVE_INTERACTION_I_CEILING = 52.0
+
+# 明确负面互动需要把刚由一次正向互动激活的E/I同时压回迟滞下阈值。按最不利
+# 好感度5.0反推：正向刺激会放大到150%，负向刺激缩小到50%，且第一次只生效
+# ceiling的60%；因此E/I分别至少需要约-151.3/-139.3。略留余量，确保一次负面
+# 互动即可把E_bit/I_bit从1降为0。倒赞的U按最不利的“最高好感度、刚触发会降低U
+# 的亲昵互动”反推至少需要约109；取120确保同一决策帧越过U上阈值35。
+NEGATIVE_INTERACTION_E_CEILING = -160.0
+NEGATIVE_INTERACTION_U_CEILING = 120.0
+NEGATIVE_INTERACTION_I_CEILING = -145.0
+
 # 各刺激类型的ceiling表：(E, U, I)，均为占位版本，未实测校准。
 STIMULUS_CEILINGS = {
     # 事件型信号(events dict里"只在触发那一帧为True"的标志)
@@ -179,29 +200,46 @@ STIMULUS_CEILINGS = {
 
     # 静态手型(线路B.9, vision_state["hand_gesture"])，"刚出现"边沿触发一次。
     # fist/pointing_up含义模糊，暂不接入EUI，只作为识别结果输出。
-    # 2026-07更新：thumbs_up/victory/love_you/open_palm这4个"友好"手势的E/U幅度
-    # 统一对齐(E+15/U-5)；thumbs_down单独加大到U+40/I-10，E维持原值不变。这5个手势
-    # 现在也都能触发M2(见MResolver._is_M2())。再更新：thumbs_up/victory/love_you/
-    # open_palm这4个不再影响I(原来各自16/16/28/22，现在都改成0)。
-    "gesture:thumbs_up": (15.0, -5.0, 0.0),       # 点赞：友好
-    "gesture:victory": (15.0, -5.0, 0.0),         # 比耶：友好
-    "gesture:love_you": (15.0, -5.0, 0.0),        # 爱心手势：强烈友好
-    "gesture:thumbs_down": (-16.0, 40.0, -10.0),  # 倒竖大拇指：不友好
-    "gesture:open_palm": (15.0, -5.0, 0.0),       # 张开手掌：承担原挥手/伸手互动信号角色
+    # thumbs_up/victory/love_you/open_palm四种友好手势强力提升E/I；thumbs_down
+    # 保持原有负向效果。这5个手势都能触发M2(见MResolver._is_M2())。
+    "gesture:thumbs_up": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
+    "gesture:victory": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
+    "gesture:love_you": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
+    "gesture:thumbs_down": (
+        NEGATIVE_INTERACTION_E_CEILING,
+        NEGATIVE_INTERACTION_U_CEILING,
+        NEGATIVE_INTERACTION_I_CEILING,
+    ),  # 倒竖大拇指：一次激活高U，并一次关闭E/I激活
+    "gesture:open_palm": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
 
     # 语义意图(线路C.5)"情绪修饰类"8个intent，语义变化(含从别的intent切回来)边沿触发一次。
     # command/command_stop不走这里(直接接M2强信号/COMMAND_STOP)，environmental_play/
     # unknown不产生贡献。
-    "intent:greeting": (0.0, 0.0, 14.0),
-    "intent:praise": (20.0, -10.0, 30.0),  # 2026-07更新：E/I幅度调大(原16/22)
-    "intent:question": (0.0, 0.0, 0.0),  # 2026-07更新：不再引起任何EUI变化(原I+12)
-    "intent:comfort_seeking": (-8.0, 0.0, 20.0),
-    "intent:emotional_disclosure": (0.0, 0.0, 14.0),
-    "intent:touch_affection": (16.0, -14.0, 22.0),
-    "intent:teasing": (0.0, 50.0, -30.0),  # 调侃/戏弄：U远超CEILING_STRONG档，I大幅降低
+    "intent:greeting": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:praise": (POSITIVE_INTERACTION_E_CEILING, -10.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:question": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:comfort_seeking": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:emotional_disclosure": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:touch_affection": (POSITIVE_INTERACTION_E_CEILING, -14.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:teasing": (
+        NEGATIVE_INTERACTION_E_CEILING,
+        50.0,
+        NEGATIVE_INTERACTION_I_CEILING,
+    ),  # 调侃/戏弄：保留U+50，并一次关闭E/I激活
                                              # (2026-07更新，先后从U+14/I+14 -> U+30/I-14
                                              # -> U+50/I-14 -> U+50/I-30)
-    "intent:goodbye": (0.0, 0.0, -20.0),  # 2026-07更新：E不再降低(原-8)，只降I
+    "intent:goodbye": (
+        NEGATIVE_INTERACTION_E_CEILING,
+        0.0,
+        NEGATIVE_INTERACTION_I_CEILING,
+    ),  # 告别：U不变，一次关闭E/I激活
+
+    # 首次建立对视的一次性强激活；持续对视的弱加成位于氛围层。
+    "eye_contact:established": (
+        POSITIVE_INTERACTION_E_CEILING,
+        0.0,
+        POSITIVE_INTERACTION_I_CEILING,
+    ),
 
     # 语音情绪(线路C)与表情识别(线路B)各自独立触发(两路同时判断出同类情绪时，两个刺激
     # 类型分别饱和，效果叠加，跟旧版"两路独立贡献"的语义一致)。neutral/unknown不产生贡献。
@@ -377,7 +415,7 @@ ACTION_DURATIONS = {
     "M2U1I0E1": 3.0,  # 紧张确认来源
     "M2U1I1E0": 3.0,  # 谨慎但想回应
     "M2U1I1E1": 3.0,  # 被cue到的慌张害羞
-    "M3U0I0E0": 3.0,  # 接受触碰
+    "M3U0I0E0": 10.46,  # 接受触碰：251帧 / 约24fps（正面、背面相同）
     "M3U0I0E1": 3.0,  # 被碰确认
     "M3U0I1E0": 3.0,  # 抚摸融化
     "M3U0I1E1": 3.0,  # 享受互动
@@ -435,15 +473,38 @@ M4_NON_SLEEP_RELATIVE_WEIGHTS = {
     "M4U1I1E1": 0.01,  # 犹豫陪伴
 }
 _M4_NON_SLEEP_TOTAL = sum(M4_NON_SLEEP_RELATIVE_WEIGHTS.values())
+# U1动作使用旧版最终概率的一半；腾出的份额按原相对权重补给U0动作。
+# 睡眠仍固定占40%，不参与这次U0/U1再分配。
+M4_U1_PROBABILITY_SCALE = 0.50
+_M4_U1_RELATIVE_TOTAL = sum(
+    weight
+    for code, weight in M4_NON_SLEEP_RELATIVE_WEIGHTS.items()
+    if code.startswith("M4U1")
+)
+_M4_U0_RELATIVE_TOTAL = _M4_NON_SLEEP_TOTAL - _M4_U1_RELATIVE_TOTAL
+_M4_NON_SLEEP_PROBABILITY = 1.0 - M4_SLEEP_WEIGHT
+_M4_U1_PROBABILITY = (
+    _M4_NON_SLEEP_PROBABILITY
+    * _M4_U1_RELATIVE_TOTAL / _M4_NON_SLEEP_TOTAL
+    * M4_U1_PROBABILITY_SCALE
+)
+_M4_U0_PROBABILITY = _M4_NON_SLEEP_PROBABILITY - _M4_U1_PROBABILITY
 M4_IDLE_CYCLE_WEIGHTS = {
     SLEEP_ACTION_CODE: M4_SLEEP_WEIGHT,
     **{
-        code: weight / _M4_NON_SLEEP_TOTAL * (1.0 - M4_SLEEP_WEIGHT)
+        code: (
+            weight / _M4_U1_RELATIVE_TOTAL * _M4_U1_PROBABILITY
+            if code.startswith("M4U1")
+            else weight / _M4_U0_RELATIVE_TOTAL * _M4_U0_PROBABILITY
+        )
         for code, weight in M4_NON_SLEEP_RELATIVE_WEIGHTS.items()
     },
 }
 M4_SLEEP_SUPPRESS_SECONDS = 40.0
 M4_SLEEP_GATE_IDLE_PROBABILITY = 0.50
+# 进入M4后最晚60秒正式睡着；正常实时更新时会提前一个完整的8秒
+# 半梦半醒动作启动强制入睡门控，因此第52~60秒是可见的入睡过渡。
+M4_SLEEP_DEADLINE_SECONDS = 60.0
 
 # 32种动作母型的中文名称(来自产品文档)
 ACTION_NAMES = {
@@ -672,6 +733,12 @@ class EUIEngine:
         self._prev_touch_detected = False  # 2026-07新增，见update()里touch_state的处理
         self._long_touch_soothing_applied = False
 
+        # 建立眼神接触的一次性强激活锁。初次对视允许触发；触发后只有连续丢失对视
+        # 满EYE_CONTACT_STRONG_REARM_LOSS_SECONDS才重新解锁，持续对视或短暂丢失均
+        # 不会逐帧重复刷刺激。
+        self._eye_contact_strong_armed = True
+        self._eye_contact_lost_since = None
+
         # 2026-07新增："主用户在场但一直不看机器人"计时起点，None表示当前没有在计时
         # (要么没有主用户，要么刚有过眼神接触)，见_update_no_eye_contact_timer()。
         self._no_eye_contact_since = None
@@ -705,6 +772,32 @@ class EUIEngine:
         elif self._no_eye_contact_since is None:
             self._no_eye_contact_since = now
 
+    def _update_eye_contact_stimulus(self, vision_state, now, friendliness_score):
+        """维护首次对视强激活锁，并在满足重置条件后允许下一次触发。"""
+        eye_contact = bool(vision_state.get("eye_contact", False))
+
+        if eye_contact:
+            # 感知更新可能稀疏：如果丢失期间没有中间帧，也要在恢复这一帧先判断是否
+            # 已经连续丢失满40秒，不能直接清空计时而错过重置。
+            if (
+                not self._eye_contact_strong_armed
+                and self._eye_contact_lost_since is not None
+                and now - self._eye_contact_lost_since >= EYE_CONTACT_STRONG_REARM_LOSS_SECONDS
+            ):
+                self._eye_contact_strong_armed = True
+            if self._eye_contact_strong_armed:
+                self._fire_stimulus("eye_contact:established", friendliness_score)
+                self._eye_contact_strong_armed = False
+            # 短暂丢失后重新对视会打断连续丢失计时，但不会重新触发强刺激。
+            self._eye_contact_lost_since = None
+            return
+
+        if not self._eye_contact_strong_armed:
+            if self._eye_contact_lost_since is None:
+                self._eye_contact_lost_since = now
+            elif now - self._eye_contact_lost_since >= EYE_CONTACT_STRONG_REARM_LOSS_SECONDS:
+                self._eye_contact_strong_armed = True
+
     def _ambient_contributions(self, vision_state, audio_state, physical_state, now):
         """
         持续/状态型信号(不含离散事件/边沿触发型，那些走_fire_stimulus())对ambient
@@ -719,9 +812,16 @@ class EUIEngine:
         """
         contributions = []
 
+        # --- E/I：持续对视只提供弱加成；建立对视的强刺激走事件层。 ---
+        if vision_state.get("eye_contact"):
+            contributions.append((
+                "eye_contact(持续)",
+                AMBIENT_E_EYE_CONTACT,
+                0.0,
+                AMBIENT_I_EYE_CONTACT,
+            ))
+
         # --- I：社交互动兴趣 ---
-        # 2026-07更新：primary_user_detected重新贡献I(+5)；eye_contact仍然不贡献
-        # 任何EUI(纯感知信号)。
         if vision_state.get("primary_user_detected"):
             contributions.append(("primary_user_detected", 0.0, 0.0, AMBIENT_I_PRIMARY_USER))
         if vision_state.get("distance_trend") == "approaching":
@@ -920,6 +1020,9 @@ class EUIEngine:
 
         # ---- 事件层：先衰减已有的饱和状态，再处理这一帧新触发的刺激 ----
         self._decay_impulse_categories(dt, friendliness_score)
+
+        # 首次建立眼神接触强激活一次；持续对视不重复触发，连续丢失40秒后才重置。
+        self._update_eye_contact_stimulus(vision_state, now, friendliness_score)
 
         if events.get("loud_noise"):
             self._fire_stimulus("loud_noise", friendliness_score)
@@ -1358,10 +1461,72 @@ def build_action_code(m, eui_bits):
     return f"{m}U{eui_bits['U_bit']}I{eui_bits['I_bit']}E{eui_bits['E_bit']}"
 
 
+def hold_touch_action_code(eui_bits):
+    """Map live E/U/I bits to one of the four sustained-touch M3 actions."""
+    u = int(bool(eui_bits["U_bit"]))
+    i = int(bool(eui_bits["I_bit"]))
+    e = int(bool(eui_bits["E_bit"]))
+    if not u:
+        return "M3U0I1E1"  # 享受互动
+    if not i:
+        return "M3U1I0E0"  # 不舒服收缩
+    if not e:
+        return "M3U1I1E0"  # 害羞接受
+    return "M3U1I1E1"      # 慌张被摸
+
+
+class HoldTouchActionSequencer:
+    """Run the initial M3 once, then enter a latched sustained-touch action."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.initial_code = None
+        self.hold_code = None
+        self.phase = "idle"
+
+    def update(self, touch_state, eui_bits, desired_code, current_code,
+               current_started_at, now):
+        detected = bool(touch_state and touch_state.get("touch_detected"))
+        if not detected:
+            self.reset()
+            return desired_code, False
+
+        # Safety/stop always retain their immediate interrupt semantics.
+        if desired_code in URGENT_ACTION_CODES:
+            return desired_code, False
+
+        if self.initial_code is None and desired_code.startswith("M3"):
+            self.initial_code = desired_code
+            self.phase = "initial"
+
+        if touch_state.get("touch_type") == "hold" and self.hold_code is None:
+            self.hold_code = hold_touch_action_code(eui_bits)
+
+        if self.phase == "sustained":
+            return self.hold_code, False
+
+        # Do not let later E/U/I drift replace the first M3 before it finishes.
+        if self.initial_code is not None:
+            elapsed = (
+                now - current_started_at
+                if current_code == self.initial_code and current_started_at is not None
+                else 0.0
+            )
+            if self.hold_code and elapsed >= _duration_of(self.initial_code):
+                self.phase = "sustained"
+                return self.hold_code, True
+            return self.initial_code, False
+
+        return desired_code, False
+
+
 class M4IdleCycler:
     """
     M4期间按权重在八个子状态间轮换。进入M4后的前40秒排除睡眠；之后睡眠
     候选占40%。抽中睡眠候选时先完整播放半梦半醒，再以50/50进入待机或睡觉。
+    如果随机流程尚未睡着，第52秒强制开始半梦半醒，第60秒硬截止正式睡着。
     真正进入睡觉后保持锁存，直到语音、触摸或紧急输入让M离开M4。
     """
 
@@ -1375,6 +1540,9 @@ class M4IdleCycler:
         self.sleep_gate_requested_at = None
         self.sleep_bridge_started_at = None
         self.sleep_latched = False
+        self.sleep_gate_forced = False
+        self.force_action_switch = False
+        self.sleep_deadline_reached = False
 
     def reset(self):
         self.m4_entered_at = None
@@ -1386,6 +1554,9 @@ class M4IdleCycler:
         self.sleep_gate_requested_at = None
         self.sleep_bridge_started_at = None
         self.sleep_latched = False
+        self.sleep_gate_forced = False
+        self.force_action_switch = False
+        self.sleep_deadline_reached = False
 
     def _sleep_suppressed(self, now):
         return (
@@ -1398,13 +1569,14 @@ class M4IdleCycler:
         self.cycle_started_at = now
         self.loops_target = random.randint(M4_IDLE_CYCLE_MIN_LOOPS, M4_IDLE_CYCLE_MAX_LOOPS)
 
-    def _start_sleep_gate(self, now):
+    def _start_sleep_gate(self, now, force_sleep=False):
         self.current_override_code = WAKE_BRIDGE_ACTION_CODE
         self.cycle_started_at = now
         self.loops_target = None
         self.sleep_gate_pending = True
         self.sleep_gate_requested_at = now
         self.sleep_bridge_started_at = None
+        self.sleep_gate_forced = force_sleep
 
     def _reroll(self, now):
         exclude = {"M4U0I0E0"} if self._sleep_suppressed(now) else set()
@@ -1427,14 +1599,19 @@ class M4IdleCycler:
         self.sleep_gate_pending = False
         self.sleep_gate_requested_at = None
         self.sleep_bridge_started_at = None
-        if random.random() < M4_SLEEP_GATE_IDLE_PROBABILITY:
+        if (
+            not self.sleep_gate_forced
+            and random.random() < M4_SLEEP_GATE_IDLE_PROBABILITY
+        ):
             self._start_regular_cycle(IDLE_ACTION_CODE, now)
             return IDLE_ACTION_CODE
 
+        self.sleep_gate_forced = False
         self.current_override_code = SLEEP_ACTION_CODE
         self.cycle_started_at = now
         self.loops_target = None
         self.sleep_latched = True
+        self.force_action_switch = True
         return SLEEP_ACTION_CODE
 
     def update(self, m, natural_code, now, active_code=None, active_started_at=None):
@@ -1443,6 +1620,9 @@ class M4IdleCycler:
         natural_code: EUI位算出来的原始动作编码，M4期间会被这里的随机结果整体覆盖
         返回: 最终应该使用的动作编码
         """
+        self.force_action_switch = False
+        self.sleep_deadline_reached = False
+
         if m != "M4":
             self.reset()
             return natural_code
@@ -1452,6 +1632,26 @@ class M4IdleCycler:
 
         if self.sleep_latched:
             return SLEEP_ACTION_CODE
+
+        m4_elapsed = now - self.m4_entered_at
+        if m4_elapsed >= M4_SLEEP_DEADLINE_SECONDS:
+            self.sleep_gate_pending = False
+            self.sleep_gate_forced = False
+            self.current_override_code = SLEEP_ACTION_CODE
+            self.cycle_started_at = now
+            self.loops_target = None
+            self.sleep_latched = True
+            self.force_action_switch = True
+            self.sleep_deadline_reached = True
+            return SLEEP_ACTION_CODE
+
+        bridge_start = M4_SLEEP_DEADLINE_SECONDS - _duration_of(WAKE_BRIDGE_ACTION_CODE)
+        if m4_elapsed >= bridge_start:
+            if self.sleep_gate_pending:
+                self.sleep_gate_forced = True
+            else:
+                self._start_sleep_gate(now, force_sleep=True)
+                self.force_action_switch = True
 
         if self.sleep_gate_pending:
             return self._update_sleep_gate(now, active_code, active_started_at)
@@ -1668,6 +1868,7 @@ class RuleBasedDecisionEngine:
         self.m4_idle_cycler = M4IdleCycler()
         self.semantic_transition_guard = SemanticTransitionGuard()
         self.action_selector = ActionSelector()
+        self.hold_touch_sequencer = HoldTouchActionSequencer()
         self.speech_attention_gate = SpeechAttentionGate()
         self._prev_eye_contact = False
 
@@ -1730,16 +1931,31 @@ class RuleBasedDecisionEngine:
             active_code=self.action_selector.current_action_code,
             active_started_at=self.action_selector.action_started_at,
         )
+        force_action_switch = (
+            force_action_switch or self.m4_idle_cycler.force_action_switch
+        )
 
-        final_code = self.semantic_transition_guard.update(
-            current_code=self.action_selector.current_action_code,
+        if self.m4_idle_cycler.sleep_deadline_reached:
+            self.semantic_transition_guard.reset()
+        else:
+            final_code = self.semantic_transition_guard.update(
+                current_code=self.action_selector.current_action_code,
+                desired_code=final_code,
+                current_started_at=self.action_selector.action_started_at,
+                now=now,
+            )
+
+        final_code, hold_force_switch = self.hold_touch_sequencer.update(
+            touch_state=touch_state,
+            eui_bits=eui_bits,
             desired_code=final_code,
+            current_code=self.action_selector.current_action_code,
             current_started_at=self.action_selector.action_started_at,
             now=now,
         )
 
         action = self.action_selector.update(
-            final_code, now, force=force_action_switch)
+            final_code, now, force=force_action_switch or hold_force_switch)
 
         return {
             "M": m,
@@ -1752,6 +1968,8 @@ class RuleBasedDecisionEngine:
             # 原样透传，供B.12友好度打分等下游消费方使用，见EUIEngine.update()里
             # fired_stimuli字段的说明。
             "fired_stimuli": eui_bits["fired_stimuli"],
+            "hold_touch_phase": self.hold_touch_sequencer.phase,
+            "hold_touch_action_code": self.hold_touch_sequencer.hold_code,
             "vision_input_suppressed": sleeping,
             **action,
         }

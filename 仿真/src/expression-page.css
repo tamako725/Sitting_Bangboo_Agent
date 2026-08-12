@@ -31,8 +31,19 @@ body {
 
 .expression-surface {
   position: relative;
-  width: min(100vw, calc(100vh * 640 / 262));
-  aspect-ratio: 640 / 262;
+  /*
+   * Target panel: 1980x1080 pixels across 155x74 mm. Its pixels are not
+   * physically square, so compensate the authored 640x262 canvas before the
+   * browser maps it to the panel. The result is centered at 150% of the
+   * available viewport and authored circles remain physically circular.
+   * Corrected pixel aspect = (640/262) * (74/1080) / (155/1980) = 2.13807.
+   */
+  width: min(150vw, calc(150vh * 2.13807));
+  max-width: none;
+  aspect-ratio: 2.13807 / 1;
+  flex: none;
+  transform: translateX(calc(-20vw - 80px)) scaleX(0.81);
+  transform-origin: center center;
   overflow: hidden;
   background: #000;
   isolation: isolate;
@@ -61,17 +72,14 @@ body {
   isolation: isolate;
 }
 
-#expression-lottie .expression-lottie-pass {
-  position: absolute;
-  inset: 0;
-  display: block;
+#expression-lottie canvas {
   width: 100% !important;
   height: 100% !important;
-  pointer-events: none;
-  transform: translate3d(0, 0, 0);
 }
 
-#expression-lottie .expression-lottie-eye {
-  transition: transform 80ms linear;
-  will-change: transform;
+.expression-lottie-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }

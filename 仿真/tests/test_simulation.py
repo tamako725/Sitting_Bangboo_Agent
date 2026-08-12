@@ -30,17 +30,19 @@ def write_lottie(path: Path, **overrides) -> Path:
 
 
 class SimulationTests(unittest.TestCase):
-    def test_default_browser_opens_only_the_clean_expression_page(self):
-        self.assertEqual(
-            simulation.default_browser_url("127.0.0.1", 8890),
-            "http://127.0.0.1:8890/expression.html",
-        )
+    def test_host_audio_can_target_a_named_alsa_device(self):
+        player = simulation.HostAudioPlayer(
+            True, "plughw:CARD=MAX98357A,DEV=0")
+        command = player._command(Path("/tmp/action voice.mp3"))
+        self.assertEqual(command[-1], "/tmp/action voice.mp3")
+        self.assertIn("--audiosink", command)
+        self.assertIn("alsasink device=plughw:CARD=MAX98357A,DEV=0", command)
 
     def test_body_output_is_reversed_to_model_coordinates(self):
         physical, model = simulation.body_to_model("0.3 -0.2 0.1")
         self.assertEqual(physical, {"yaw": 0.3, "roll": -0.2, "pitch": 0.1})
         self.assertAlmostEqual(model["yaw_link"], -0.3)
-        self.assertAlmostEqual(model["roll_link"], 0.2)
+        self.assertAlmostEqual(model["roll_link"], simulation.JOINT_LIMITS["roll_link"][1])
         self.assertAlmostEqual(model["pitch_link"], -0.1)
 
     def test_ear_degree_order_and_signs_match_agent_contract(self):
@@ -48,9 +50,94 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(physical["right_roll"], 19.775391)
         self.assertAlmostEqual(model["leftear_roll_link"], math.radians(10))
         self.assertAlmostEqual(model["leftear_pitch_link"], math.radians(20))
-        self.assertAlmostEqual(model["rightear_roll_link"], math.radians(19.775391))
+        self.assertAlmostEqual(
+            model["rightear_roll_link"],
+            simulation.JOINT_LIMITS["rightear_roll_link"][1],
+        )
         self.assertAlmostEqual(model["rightear_pitch_link"], math.radians(30))
         self.assertEqual(transition, 0.08)
+
+    def test_ear_servo_status_exposes_actual_positions_in_degrees(self):
+        status = simulation.parse_ear_status(
+            "mode=agent port=/dev/ttyUSB0 armed=true fault_latched=false "
+            "startup_home_complete=true "
+            "left_roll_target=1.25 left_roll_position=0.90 left_roll_current=12 "
+            "left_pitch_target=-8.50 left_pitch_position=-7.75 left_pitch_current=-21 "
+            "right_roll_target=3.00 right_roll_position=2.60 right_roll_current=9 "
+            "right_pitch_target=-5.00 right_pitch_position=-4.40 right_pitch_current=-13"
+        )
+        self.assertTrue(status["armed"])
+        self.assertFalse(status["fault_latched"])
+        self.assertEqual(status["positions_degree"]["left_pitch"], -7.75)
+        self.assertEqual(status["servo_targets_degree"]["right_roll"], 3.0)
+        self.assertEqual(status["currents_raw"]["right_pitch"], -13.0)
+
+    def test_stream_target_preserves_sequence_timestamp_velocity_and_action_context(self):
+        physical, _, transition, metadata = simulation.parse_ear_target(
+            "stream 42 123456789 M4U0I0E1 loop 17 "
+            "1.0 -2.0 3.0 -4.0 5.0 -6.0 7.0 -8.0 "
+            "9.0 -10.0 11.0 -12.0 0.5 -1.5 2.5 -3.5"
+        )
+        self.assertIsNone(transition)
+        self.assertEqual(physical["right_pitch"], -4.0)
+        self.assertEqual(metadata["source_sequence"], 42)
+        self.assertEqual(metadata["source_timestamp_ns"], 123456789)
+        self.assertEqual(metadata["action"], "M4U0I0E1")
+        self.assertEqual(metadata["phase"], "loop")
+        self.assertEqual(metadata["frame"], 17)
+        self.assertEqual(metadata["velocities_degree_s"]["left_pitch"], -6.0)
+        self.assertEqual(metadata["accelerations_degree_s2"]["right_roll"], 11.0)
+        self.assertEqual(metadata["raw_angles_degree"]["left_pitch"], -1.5)
+
+    def test_ear_history_returns_every_target_and_status_after_since_sequence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            for sequence in range(1, 4):
+                state.update_ears(
+                    f"stream {sequence} {1000 + sequence} M4U0I0E1 loop {sequence} "
+                    f"{sequence}.0 -2.0 3.0 -4.0 0.0 0.0 0.0 0.0"
+                )
+            for sequence in range(1, 3):
+                state.update_ear_status(
+                    "mode=agent armed=true fault_latched=false startup_home_complete=true "
+                    f"steady_timestamp_ns={2000 + sequence} stream_sequence={sequence} "
+                    f"source_timestamp_ns={1000 + sequence} action=M4U0I0E1 phase=loop frame={sequence} "
+                    "left_roll_target=1 left_roll_target_velocity=0 left_roll_position=1 left_roll_current=0 "
+                    "left_pitch_target=-2 left_pitch_target_velocity=0 left_pitch_position=-2 left_pitch_current=0 "
+                    "right_roll_target=3 right_roll_target_velocity=0 right_roll_position=3 right_roll_current=0 "
+                    "right_pitch_target=-4 right_pitch_target_velocity=0 right_pitch_position=-4 right_pitch_current=0"
+                )
+            history = state.ear_history(since_target=1, since_status=0)
+            self.assertEqual([item["sequence"] for item in history["targets"]], [2, 3])
+            self.assertEqual([item["sequence"] for item in history["statuses"]], [1, 2])
+            self.assertEqual(history["targets"][-1]["source_sequence"], 3)
+            self.assertEqual(history["statuses"][-1]["stream_sequence"], 2)
+            self.assertEqual(
+                history["targets"][-1]["raw_angles_degree"]["left_roll"], 3.0
+            )
+            self.assertEqual(
+                history["statuses"][-1]["target_angles_degree"]["right_roll"], 3.0
+            )
+
+    def test_snapshot_pairs_agent_ear_command_with_servo_feedback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            state.update_ears("1.00 -8.50 3.00 -5.00 0.15")
+            state.update_ear_status(
+                "mode=agent armed=true fault_latched=false startup_home_complete=true "
+                "left_roll_target=1.00 left_roll_position=0.80 left_roll_current=10 "
+                "left_pitch_target=-8.50 left_pitch_position=-7.70 left_pitch_current=-20 "
+                "right_roll_target=3.00 right_roll_position=2.70 right_roll_current=8 "
+                "right_pitch_target=-5.00 right_pitch_position=-4.50 right_pitch_current=-11"
+            )
+            snapshot = state.snapshot()
+            self.assertEqual(snapshot["physical_inputs"]["ears_degree"]["left_pitch"], -8.5)
+            self.assertEqual(snapshot["ear_feedback"]["positions_degree"]["left_pitch"], -7.7)
+            self.assertEqual(snapshot["ear_feedback"]["topic"], "/ear_servo/status")
+            self.assertTrue(snapshot["ear_feedback"]["fresh"])
+            self.assertEqual(snapshot["ear_feedback"]["count"], 1)
 
     def test_expression_and_audio_paths_cannot_escape_action_library(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -61,7 +148,7 @@ class SimulationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 simulation.resolve_asset(root, "/etc/hosts", ".png")
 
-    def test_state_accepts_all_output_channels(self):
+    def test_state_accepts_all_four_output_channels(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             face = root / "face.png"; face.write_bytes(b"png")
@@ -70,106 +157,55 @@ class SimulationTests(unittest.TestCase):
             state.update_body("0.1 0.2 0.3")
             state.update_ears("1 2 3 4 0.08")
             state.update_display(f"image {face}")
-            state.update_gaze("gaze 8 -4 8 -4")
             state.update_speaker(f"play {audio}")
             snapshot = state.snapshot()
             self.assertTrue(all(item["received"] for item in snapshot["channels"].values()))
             self.assertEqual(snapshot["expression"]["name"], "face.png")
             self.assertEqual(snapshot["expression"]["type"], "image")
-            self.assertEqual(
-                snapshot["expression"]["gaze"],
-                {
-                    "left_x": 8.0,
-                    "left_y": -4.0,
-                    "right_x": 8.0,
-                    "right_y": -4.0,
-                    "sequence": 1,
-                },
-            )
             self.assertEqual(snapshot["audio"]["name"], "voice.mp3")
-
-    def test_gaze_command_clamps_each_eye_axis_and_rejects_invalid_payloads(self):
-        self.assertEqual(
-            simulation.gaze_from_command("gaze 60 -30 -70 28"),
-            {
-                "left_x": 48.0,
-                "left_y": -22.0,
-                "right_x": -48.0,
-                "right_y": 22.0,
-            },
-        )
-        for payload in (
-            "8 -4 8 -4",
-            "look 8 -4 8 -4",
-            "gaze 1 2 3",
-            "gaze 1 2 3 4 5",
-            "gaze nan 0 0 0",
-        ):
-            with self.subTest(payload=payload):
-                with self.assertRaises(ValueError):
-                    simulation.gaze_from_command(payload)
-
-    def test_invalid_gaze_does_not_replace_last_valid_offsets(self):
-        with tempfile.TemporaryDirectory() as directory:
-            state = simulation.SimulationState(
-                Path(directory), simulation.HostAudioPlayer(False))
-            state.update_gaze("gaze 9 -3 7 2")
-            state.update_gaze("gaze bad 0 0 0")
-            snapshot = state.snapshot()
-            self.assertEqual(snapshot["expression"]["gaze"]["left_x"], 0.0)
-            self.assertEqual(snapshot["expression"]["gaze"]["right_y"], 0.0)
-            self.assertEqual(state.expression_gaze["left_x"], 9.0)
-            self.assertEqual(state.expression_gaze["right_y"], 2.0)
-            self.assertEqual(snapshot["expression"]["gaze"]["sequence"], 1)
-            self.assertEqual(snapshot["channels"]["gaze"]["count"], 2)
-            self.assertIsNotNone(snapshot["channels"]["gaze"]["error"])
-
-    def test_stale_gaze_returns_to_center_without_losing_channel_diagnostics(self):
-        with tempfile.TemporaryDirectory() as directory:
-            state = simulation.SimulationState(
-                Path(directory), simulation.HostAudioPlayer(False))
-            state.update_gaze("gaze 18 -7 18 -7")
-            received_at = state.channels["gaze"]["monotonic_at"]
-
-            fresh = state.snapshot(now=received_at + 0.1)
-            self.assertTrue(fresh["channels"]["gaze"]["fresh"])
-            self.assertEqual(fresh["expression"]["gaze"]["left_x"], 18.0)
-
-            stale = state.snapshot(
-                now=received_at + simulation.GAZE_FRESH_SECONDS + 0.001)
-            self.assertFalse(stale["channels"]["gaze"]["fresh"])
-            self.assertEqual(
-                stale["expression"]["gaze"],
-                {
-                    "left_x": 0.0,
-                    "left_y": 0.0,
-                    "right_x": 0.0,
-                    "right_y": 0.0,
-                    "sequence": 1,
-                },
-            )
-            self.assertEqual(stale["channels"]["gaze"]["payload"],
-                             "gaze 18 -7 18 -7")
-            self.assertEqual(stale["channels"]["gaze"]["count"], 1)
 
     def test_snapshot_falls_back_to_fresh_agent_targets_when_ros_is_stale(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(
                 Path(directory), simulation.HostAudioPlayer(False))
-            expected = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            raw_targets = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            expected = [
+                simulation.clamp(value, simulation.JOINT_LIMITS[name])
+                for name, value in zip(simulation.JOINT_NAMES, raw_targets)
+            ]
             state.update_agent(
                 None,
                 None,
                 {
                     "hardware_enabled": True,
                     "targets": {
-                        "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, expected)),
+                        "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, raw_targets)),
                     },
                 },
                 None,
                 now=10.0,
             )
 
+            snapshot = state.snapshot(now=10.1)
+            self.assertEqual(snapshot["target_source"], "agent_api_fallback")
+            self.assertEqual(snapshot["targets"], expected)
+
+    def test_safe_mode_uses_agent_targets_without_enabling_hardware(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            raw_targets = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            expected = [
+                simulation.clamp(value, simulation.JOINT_LIMITS[name])
+                for name, value in zip(simulation.JOINT_NAMES, raw_targets)
+            ]
+            state.update_agent(
+                None, None,
+                {"hardware_enabled": False, "targets": {
+                    "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, raw_targets)),
+                }},
+                None, now=10.0,
+            )
             snapshot = state.snapshot(now=10.1)
             self.assertEqual(snapshot["target_source"], "agent_api_fallback")
             self.assertEqual(snapshot["targets"], expected)
@@ -369,18 +405,18 @@ class SimulationTests(unittest.TestCase):
     def test_touch_input_supports_front_back_and_deadman_release(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
-            state.update_touch_input({"active": True, "area": "head_front"}, now=10.0)
+            state.update_touch_input({"active": True, "area": "head_top"}, now=10.0)
             front = state.physical_input_payload(now=10.2)
             self.assertTrue(front["touch"]["detected"])
-            self.assertEqual(front["touch"]["area"], "head_front")
+            self.assertEqual(front["touch"]["area"], "head_top")
             self.assertEqual(front["touch"]["duration_ms"], 199)
             self.assertEqual(front["imu"], [0.0] * 6)
 
-            state.update_touch_input({"active": True, "area": "head_back", "force": 0.7}, now=10.25)
+            state.update_touch_input({"active": True, "area": "head_back_left"}, now=10.25)
             back = state.physical_input_payload(now=10.3)
             self.assertTrue(back["touch"]["detected"])
-            self.assertEqual(back["touch"]["area"], "head_back")
-            self.assertEqual(back["touch"]["force"], 0.7)
+            self.assertEqual(back["touch"]["area"], "head_back_left")
+            self.assertEqual(back["touch"]["force"], 0.0)
             expired = state.physical_input_payload(now=10.8)
             self.assertFalse(expired["touch"]["detected"])
             self.assertEqual(expired["touch"]["area"], "none")
@@ -391,20 +427,32 @@ class SimulationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 state.update_touch_input({"active": True, "area": "left"})
 
-    def test_force_is_limited_to_top_back_head_and_belly(self):
+    def test_force_is_limited_to_belly(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
             with self.assertRaises(ValueError):
                 state.update_touch_input({"active": True, "area": "hand_left", "force": 0.5})
+            with self.assertRaises(ValueError):
+                state.update_touch_input({"active": True, "area": "head_top", "force": 0.5})
+            with self.assertRaises(ValueError):
+                state.update_touch_input({"active": True, "area": "head_back_right", "force": 0.5})
             state.update_touch_input({"active": True, "area": "belly", "force": 0.5})
             self.assertEqual(state.physical_input_payload()["touch"]["force"], 0.5)
 
-    def test_vision_relay_cache_exposes_latest_single_frame(self):
+    def test_vision_relay_cache_is_shared_and_wakes_stream_readers(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
             context = simulation.WebContext(state, "http://127.0.0.1:8878")
-            context.update_vision(b"jpeg-frame", "123.456", None)
+            context.update_vision(
+                b"jpeg-frame", "123.456", None, sequence="7", stale=False
+            )
             self.assertEqual(context.vision_snapshot(), (b"jpeg-frame", "123.456", None))
+            sequence, age, stale = context.vision_metadata()
+            self.assertEqual(sequence, "7")
+            self.assertIsNotNone(age)
+            self.assertFalse(stale)
+            self.assertEqual(context.wait_vision(None, timeout=0.01)[:2],
+                             (b"jpeg-frame", "123.456"))
 
     def test_runtime_source_does_not_reference_old_project(self):
         sources = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "src").glob("*.py"))
