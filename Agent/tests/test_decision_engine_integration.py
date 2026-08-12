@@ -8,7 +8,7 @@ import time
 import pytest
 
 from bangboo_agent.decision import RuleEngine
-from bangboo_agent.decision_engine import E_BASELINE, I_BASELINE, EUIEngine
+from bangboo_agent.decision_engine import E_BASELINE, I_BASELINE, U_BASELINE, EUIEngine
 from bangboo_agent.decision_service import decision_worker
 
 
@@ -251,6 +251,28 @@ def test_one_thumbs_down_immediately_activates_u_after_positive_interaction():
     assert activated["E_bit"] == activated["I_bit"] == 1
     assert "gesture:thumbs_down" in rejected["fired_stimuli"]
     assert rejected["U_bit"] == 1
+
+
+def test_thumbs_down_impulse_uses_one_hundred_second_half_life():
+    engine = EUIEngine()
+    fired = engine.update(
+        {"hand_gesture": "thumbs_down"},
+        {},
+        {},
+        now=0.0,
+        friendliness_score=3.0,
+    )
+    recovered = engine.update(
+        {},
+        {},
+        {},
+        now=100.0,
+        friendliness_score=3.0,
+    )
+
+    initial_u_impulse = fired["U"] - U_BASELINE
+    recovered_u_impulse = recovered["U"] - U_BASELINE
+    assert recovered_u_impulse == pytest.approx(initial_u_impulse * 0.5, abs=0.1)
 
 
 def test_eye_contact_strong_activation_rearms_only_after_forty_seconds_lost():

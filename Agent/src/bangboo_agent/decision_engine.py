@@ -160,11 +160,12 @@ STIMULUS_RECOVERY_HALF_LIFE_SECONDS = 40.0   # 停止触发后，饱和额度朝
 STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES = {
     "loud_noise": 24.0,   # 巨响这种强烈但短暂的刺激，余韵不宜拖太久
     "keyword": 24.0,
-    # 2026-07新增：intent:teasing/gesture:thumbs_down带来的U值上升，回落速度减慢到
-    # 默认值的5倍(40.0*5=200.0)。注意这个半衰期是按刺激类型整体覆盖的，不区分E/U/I——
-    # 这两个刺激的强负向E/I也会跟着一起变慢，不是只有U单独变慢。
+    # 2026-07新增：intent:teasing带来的U值上升按200秒半衰期回落。
+    # 2026-08调整：gesture:thumbs_down的半衰期缩短为100秒，保留倒赞的即时
+    # 高U响应，但减少无新互动时的长时间残留。半衰期按刺激类型整体覆盖，
+    # 因此对应的负向E/I也使用同一半衰期。
     "intent:teasing": 200.0,
-    "gesture:thumbs_down": 200.0,
+    "gesture:thumbs_down": 100.0,
     # 2026-07新增：剧烈晃动(shaking_intense)停止后，大约1分钟回到基线附近——
     # 4个半衰期后剩余约6%，4*15=60秒，取15.0。
     "shaking_intense": 15.0,
