@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "manifest_crc32": 753503719,
+  "manifest_crc32": 3502094744,
   "expressions": [
     {
       "id": 1,
@@ -33,10 +33,10 @@
       "id": 4,
       "path": "动作集/M2U1I1E0/EMOTE/M2-U1-I1-E0 (戒备偷看) .json",
       "asset": "expression_004.json",
-      "sha256": "230774c2642e456ec32c4e9659d886c39c5f22022530c85cb29586ce97eebb85",
+      "sha256": "e08ecdbe1799e6139d1d5a7be5128492581976369c49e8977fcdcab1cdb0a8f2",
       "fps": 25.0,
       "frames": 203,
-      "bytes": 21227
+      "bytes": 20597
     },
     {
       "id": 5,
@@ -51,10 +51,10 @@
       "id": 6,
       "path": "动作集/M3U1I1E0/EMOTE/M3-U1-I1-E0 （害羞接受）.json",
       "asset": "expression_006.json",
-      "sha256": "c529cc7eb30a7e321ced044a19fd136329302546821eb7ede76f9c2beb7606a2",
+      "sha256": "08b9f21f14c70b051b52cee6a75bc76c1f74208733d8dafdec506f27e0f0ae3e",
       "fps": 25.0,
       "frames": 193,
-      "bytes": 16741
+      "bytes": 16117
     },
     {
       "id": 7,
@@ -78,10 +78,10 @@
       "id": 9,
       "path": "动作集/M4U0I0E1/EMOTE/M4-U0-I0-E1(常态循环)表情动画.json",
       "asset": "expression_009.json",
-      "sha256": "175ad4895b870ba5287c719fefe6a9cd812a47ef46f91c4875eb3a732f2cf865",
+      "sha256": "cd7f51eb37a6819417532b84dd7e16351d083eccbb22ac79fb6c911b72e7fd77",
       "fps": 25.0,
       "frames": 122,
-      "bytes": 8861
+      "bytes": 7673
     },
     {
       "id": 10,

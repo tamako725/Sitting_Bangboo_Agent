@@ -10,14 +10,24 @@ export const JOINT_NAMES = Object.freeze([
   'rightear_roll_link',
 ]);
 
+export const URDF_JOINT_NAMES = Object.freeze({
+  pitch_link: 'neck_pitch_1',
+  roll_link: 'neck_row_2',
+  yaw_link: 'neck_yaw_3',
+  leftear_pitch_link: 'ear_left_pitch_7',
+  leftear_roll_link: 'ear_left_row_6',
+  rightear_pitch_link: 'ear_right_pitch4',
+  rightear_roll_link: 'ear_right_row_5',
+});
+
 export const JOINT_LIMITS = Object.freeze({
-  pitch_link: [-0.5235987755982988, 0.7853981633974483],
-  roll_link: [-0.5235987755982988, 0.5235987755982988],
+  pitch_link: [-0.41887902047863906, 0.41887902047863906],
+  roll_link: [-0.15707963267948966, 0.15707963267948966],
   yaw_link: [-0.7853981633974483, 0.7853981633974483],
-  leftear_pitch_link: [-0.6108652381980153, 0.8726646259971648],
-  leftear_roll_link: [-0.3490658503988659, 1.3089969389957472],
-  rightear_pitch_link: [-0.8726646259971648, 0.6108652381980153],
-  rightear_roll_link: [-1.3089969389957472, 0.3490658503988659],
+  leftear_pitch_link: [-0.5235987755982988, 0.5235987755982988],
+  leftear_roll_link: [-0.3490658503988659, 0.2617993877991494],
+  rightear_pitch_link: [-0.5235987755982988, 0.5235987755982988],
+  rightear_roll_link: [-0.3490658503988659, 0.2617993877991494],
 });
 
 const LEFT_EAR_BONE = 'Bone.002';

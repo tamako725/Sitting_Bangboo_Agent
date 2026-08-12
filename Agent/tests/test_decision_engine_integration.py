@@ -8,7 +8,7 @@ import time
 import pytest
 
 from bangboo_agent.decision import RuleEngine
-from bangboo_agent.decision_engine import EUIEngine
+from bangboo_agent.decision_engine import E_BASELINE, I_BASELINE, EUIEngine
 from bangboo_agent.decision_service import decision_worker
 
 
@@ -108,6 +108,130 @@ def test_long_touch_waits_for_high_u_and_can_fire_later_during_the_same_touch():
     )
     assert "intent:teasing" in raised_while_held["fired_stimuli"]
     assert "touch:long_soothing" in raised_while_held["fired_stimuli"]
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "greeting",
+        "praise",
+        "question",
+        "comfort_seeking",
+        "emotional_disclosure",
+        "touch_affection",
+    ],
+)
+@pytest.mark.parametrize("friendliness_score", [None, 1.0])
+def test_positive_or_neutral_dialogue_activates_e_and_i_from_rest(
+    intent,
+    friendliness_score,
+):
+    engine = EUIEngine()
+
+    result = engine.update(
+        {},
+        {"semantic_intent": intent},
+        {},
+        now=0.0,
+        friendliness_score=friendliness_score,
+    )
+
+    assert f"intent:{intent}" in result["fired_stimuli"]
+    assert result["E_bit"] == 1
+    assert result["I_bit"] == 1
+
+
+@pytest.mark.parametrize(
+    "gesture",
+    ["thumbs_up", "victory", "love_you", "open_palm"],
+)
+@pytest.mark.parametrize("friendliness_score", [None, 1.0])
+def test_friendly_gesture_activates_e_and_i_from_rest(
+    gesture,
+    friendliness_score,
+):
+    engine = EUIEngine()
+
+    result = engine.update(
+        {"hand_gesture": gesture},
+        {},
+        {},
+        now=0.0,
+        friendliness_score=friendliness_score,
+    )
+
+    assert f"gesture:{gesture}" in result["fired_stimuli"]
+    assert result["E_bit"] == 1
+    assert result["I_bit"] == 1
+
+
+@pytest.mark.parametrize(
+    ("vision", "audio", "stimulus"),
+    [
+        ({}, {"semantic_intent": "teasing"}, "intent:teasing"),
+        ({}, {"semantic_intent": "goodbye"}, "intent:goodbye"),
+        ({"hand_gesture": "thumbs_down"}, {}, "gesture:thumbs_down"),
+    ],
+)
+def test_negative_interactions_keep_their_existing_negative_effect(
+    vision,
+    audio,
+    stimulus,
+):
+    engine = EUIEngine()
+
+    result = engine.update(vision, audio, {}, now=0.0)
+
+    assert stimulus in result["fired_stimuli"]
+    assert result["E_bit"] == 0
+    assert result["I_bit"] == 0
+    assert result["E"] <= E_BASELINE
+    assert result["I"] < I_BASELINE
+
+
+def test_eye_contact_strong_activation_rearms_only_after_forty_seconds_lost():
+    engine = EUIEngine()
+    looking = {"eye_contact": True}
+    not_looking = {"eye_contact": False}
+
+    first = engine.update(looking, {}, {}, now=0.0, friendliness_score=1.0)
+    held = engine.update(looking, {}, {}, now=0.5, friendliness_score=1.0)
+    engine.update(not_looking, {}, {}, now=1.0, friendliness_score=1.0)
+    almost_rearmed = engine.update(not_looking, {}, {}, now=40.9, friendliness_score=1.0)
+    early_return = engine.update(looking, {}, {}, now=40.9, friendliness_score=1.0)
+    engine.update(not_looking, {}, {}, now=41.0, friendliness_score=1.0)
+    engine.update(not_looking, {}, {}, now=81.0, friendliness_score=1.0)
+    reestablished = engine.update(looking, {}, {}, now=81.1, friendliness_score=1.0)
+
+    assert "eye_contact:established" in first["fired_stimuli"]
+    assert first["E_bit"] == 1
+    assert first["I_bit"] == 1
+    assert "eye_contact:established" not in held["fired_stimuli"]
+    assert "eye_contact:established" not in almost_rearmed["fired_stimuli"]
+    assert "eye_contact:established" not in early_return["fired_stimuli"]
+    assert "eye_contact:established" in reestablished["fired_stimuli"]
+
+
+def test_sustained_eye_contact_adds_only_a_weak_continuous_ambient_boost():
+    engine = EUIEngine()
+    looking = {"eye_contact": True}
+
+    engine.update(looking, {}, {}, now=0.0)
+    held = engine.update(looking, {}, {}, now=6.0)
+
+    assert E_BASELINE < engine.E_ambient < 55.0
+    assert I_BASELINE < engine.I_ambient < 55.0
+    assert "eye_contact:established" not in held["fired_stimuli"]
+
+
+def test_eye_contact_rearms_on_return_frame_after_sparse_forty_second_loss():
+    engine = EUIEngine()
+
+    engine.update({"eye_contact": True}, {}, {}, now=0.0)
+    engine.update({"eye_contact": False}, {}, {}, now=1.0)
+    returned = engine.update({"eye_contact": True}, {}, {}, now=41.0)
+
+    assert "eye_contact:established" in returned["fired_stimuli"]
 
 
 def test_legacy_wave_gesture_reaches_updated_hand_gesture_path():

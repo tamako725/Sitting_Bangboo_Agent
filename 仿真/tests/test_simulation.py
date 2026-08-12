@@ -42,7 +42,7 @@ class SimulationTests(unittest.TestCase):
         physical, model = simulation.body_to_model("0.3 -0.2 0.1")
         self.assertEqual(physical, {"yaw": 0.3, "roll": -0.2, "pitch": 0.1})
         self.assertAlmostEqual(model["yaw_link"], -0.3)
-        self.assertAlmostEqual(model["roll_link"], 0.2)
+        self.assertAlmostEqual(model["roll_link"], simulation.JOINT_LIMITS["roll_link"][1])
         self.assertAlmostEqual(model["pitch_link"], -0.1)
 
     def test_ear_degree_order_and_signs_match_agent_contract(self):
@@ -50,7 +50,10 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(physical["right_roll"], 19.775391)
         self.assertAlmostEqual(model["leftear_roll_link"], math.radians(10))
         self.assertAlmostEqual(model["leftear_pitch_link"], math.radians(20))
-        self.assertAlmostEqual(model["rightear_roll_link"], math.radians(19.775391))
+        self.assertAlmostEqual(
+            model["rightear_roll_link"],
+            simulation.JOINT_LIMITS["rightear_roll_link"][1],
+        )
         self.assertAlmostEqual(model["rightear_pitch_link"], math.radians(30))
         self.assertEqual(transition, 0.08)
 
@@ -165,14 +168,18 @@ class SimulationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(
                 Path(directory), simulation.HostAudioPlayer(False))
-            expected = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            raw_targets = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            expected = [
+                simulation.clamp(value, simulation.JOINT_LIMITS[name])
+                for name, value in zip(simulation.JOINT_NAMES, raw_targets)
+            ]
             state.update_agent(
                 None,
                 None,
                 {
                     "hardware_enabled": True,
                     "targets": {
-                        "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, expected)),
+                        "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, raw_targets)),
                     },
                 },
                 None,
@@ -187,11 +194,15 @@ class SimulationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(
                 Path(directory), simulation.HostAudioPlayer(False))
-            expected = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            raw_targets = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.3]
+            expected = [
+                simulation.clamp(value, simulation.JOINT_LIMITS[name])
+                for name, value in zip(simulation.JOINT_NAMES, raw_targets)
+            ]
             state.update_agent(
                 None, None,
                 {"hardware_enabled": False, "targets": {
-                    "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, expected)),
+                    "raw_joints_rad": dict(zip(simulation.JOINT_NAMES, raw_targets)),
                 }},
                 None, now=10.0,
             )

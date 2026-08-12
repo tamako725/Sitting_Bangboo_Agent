@@ -109,8 +109,10 @@ I_AMBIENT_RISE_HALF_LIFE_SECONDS = 6.0
 I_AMBIENT_FALL_HALF_LIFE_SECONDS = 32.0  # 2026-07再次翻倍(16.0->32.0)，I回落到基线更慢
 
 # 氛围层各信号对target的贡献幅度(占位值，未实测校准)：
-# 2026-07更新：eye_contact本身仍然不贡献EUI(纯感知信号，只参与M判定)；
-# primary_user_detected重新加回来，贡献I+5(这次幅度不再改动)。
+# 持续对视只提供弱E/I加成；建立对视瞬间的强激活走事件层，见
+# STIMULUS_CEILINGS["eye_contact:established"]。
+AMBIENT_E_EYE_CONTACT = 4.0
+AMBIENT_I_EYE_CONTACT = 4.0
 AMBIENT_I_PRIMARY_USER = 5.0       # 检测到主要用户
 AMBIENT_I_APPROACHING = 10.0       # 用户正在靠近
 AMBIENT_U_TOO_CLOSE = 25.0         # 距离过近
@@ -123,6 +125,9 @@ AMBIENT_I_BEING_CARRIED_HOLD = 4.0     # 持续被抱着(不含刚抱起那一�
 # AMBIENT_U_NO_EYE_CONTACT。只要有一帧眼神接触，计时就清零重新开始。
 NO_EYE_CONTACT_MIN_SECONDS = 10.0
 AMBIENT_U_NO_EYE_CONTACT = 15.0  # 2026-07更新：从+30调低到+15
+
+# 建立眼神接触的强刺激只触发一次；必须连续丢失对视满40秒才重新解锁。
+EYE_CONTACT_STRONG_REARM_LOSS_SECONDS = 40.0
 
 # 2026-07新增：氛围层每个信号自己的"回基线速度"可以单独覆盖。氛围层已经改成"每个
 # 信号独立追赶自己的目标"(见EUIEngine._update_ambient_signal_states())，key是
@@ -171,6 +176,13 @@ CEILING_STRONG = 30.0
 CEILING_MEDIUM = 18.0
 CEILING_WEAK = 10.0
 
+# 明确的正向互动需要从静息基线一次跨过E/I上阈值。这里按最不利好感度1.0
+# （正向刺激幅度缩小到50%）反推：第一次只生效ceiling的60%，因此E至少需要
+# 63.34、I至少需要50.0。略留余量，确保完整联调时无论是否识别到低好感用户，
+# 一次明确互动都能把E_bit/I_bit从0推到1。
+POSITIVE_INTERACTION_E_CEILING = 66.0
+POSITIVE_INTERACTION_I_CEILING = 52.0
+
 # 各刺激类型的ceiling表：(E, U, I)，均为占位版本，未实测校准。
 STIMULUS_CEILINGS = {
     # 事件型信号(events dict里"只在触发那一帧为True"的标志)
@@ -179,29 +191,34 @@ STIMULUS_CEILINGS = {
 
     # 静态手型(线路B.9, vision_state["hand_gesture"])，"刚出现"边沿触发一次。
     # fist/pointing_up含义模糊，暂不接入EUI，只作为识别结果输出。
-    # 2026-07更新：thumbs_up/victory/love_you/open_palm这4个"友好"手势的E/U幅度
-    # 统一对齐(E+15/U-5)；thumbs_down单独加大到U+40/I-10，E维持原值不变。这5个手势
-    # 现在也都能触发M2(见MResolver._is_M2())。再更新：thumbs_up/victory/love_you/
-    # open_palm这4个不再影响I(原来各自16/16/28/22，现在都改成0)。
-    "gesture:thumbs_up": (15.0, -5.0, 0.0),       # 点赞：友好
-    "gesture:victory": (15.0, -5.0, 0.0),         # 比耶：友好
-    "gesture:love_you": (15.0, -5.0, 0.0),        # 爱心手势：强烈友好
+    # thumbs_up/victory/love_you/open_palm四种友好手势强力提升E/I；thumbs_down
+    # 保持原有负向效果。这5个手势都能触发M2(见MResolver._is_M2())。
+    "gesture:thumbs_up": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
+    "gesture:victory": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
+    "gesture:love_you": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
     "gesture:thumbs_down": (-16.0, 40.0, -10.0),  # 倒竖大拇指：不友好
-    "gesture:open_palm": (15.0, -5.0, 0.0),       # 张开手掌：承担原挥手/伸手互动信号角色
+    "gesture:open_palm": (POSITIVE_INTERACTION_E_CEILING, -5.0, POSITIVE_INTERACTION_I_CEILING),
 
     # 语义意图(线路C.5)"情绪修饰类"8个intent，语义变化(含从别的intent切回来)边沿触发一次。
     # command/command_stop不走这里(直接接M2强信号/COMMAND_STOP)，environmental_play/
     # unknown不产生贡献。
-    "intent:greeting": (0.0, 0.0, 14.0),
-    "intent:praise": (20.0, -10.0, 30.0),  # 2026-07更新：E/I幅度调大(原16/22)
-    "intent:question": (0.0, 0.0, 0.0),  # 2026-07更新：不再引起任何EUI变化(原I+12)
-    "intent:comfort_seeking": (-8.0, 0.0, 20.0),
-    "intent:emotional_disclosure": (0.0, 0.0, 14.0),
-    "intent:touch_affection": (16.0, -14.0, 22.0),
+    "intent:greeting": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:praise": (POSITIVE_INTERACTION_E_CEILING, -10.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:question": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:comfort_seeking": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:emotional_disclosure": (POSITIVE_INTERACTION_E_CEILING, 0.0, POSITIVE_INTERACTION_I_CEILING),
+    "intent:touch_affection": (POSITIVE_INTERACTION_E_CEILING, -14.0, POSITIVE_INTERACTION_I_CEILING),
     "intent:teasing": (0.0, 50.0, -30.0),  # 调侃/戏弄：U远超CEILING_STRONG档，I大幅降低
                                              # (2026-07更新，先后从U+14/I+14 -> U+30/I-14
                                              # -> U+50/I-14 -> U+50/I-30)
     "intent:goodbye": (0.0, 0.0, -20.0),  # 2026-07更新：E不再降低(原-8)，只降I
+
+    # 首次建立对视的一次性强激活；持续对视的弱加成位于氛围层。
+    "eye_contact:established": (
+        POSITIVE_INTERACTION_E_CEILING,
+        0.0,
+        POSITIVE_INTERACTION_I_CEILING,
+    ),
 
     # 语音情绪(线路C)与表情识别(线路B)各自独立触发(两路同时判断出同类情绪时，两个刺激
     # 类型分别饱和，效果叠加，跟旧版"两路独立贡献"的语义一致)。neutral/unknown不产生贡献。
@@ -672,6 +689,12 @@ class EUIEngine:
         self._prev_touch_detected = False  # 2026-07新增，见update()里touch_state的处理
         self._long_touch_soothing_applied = False
 
+        # 建立眼神接触的一次性强激活锁。初次对视允许触发；触发后只有连续丢失对视
+        # 满EYE_CONTACT_STRONG_REARM_LOSS_SECONDS才重新解锁，持续对视或短暂丢失均
+        # 不会逐帧重复刷刺激。
+        self._eye_contact_strong_armed = True
+        self._eye_contact_lost_since = None
+
         # 2026-07新增："主用户在场但一直不看机器人"计时起点，None表示当前没有在计时
         # (要么没有主用户，要么刚有过眼神接触)，见_update_no_eye_contact_timer()。
         self._no_eye_contact_since = None
@@ -705,6 +728,32 @@ class EUIEngine:
         elif self._no_eye_contact_since is None:
             self._no_eye_contact_since = now
 
+    def _update_eye_contact_stimulus(self, vision_state, now, friendliness_score):
+        """维护首次对视强激活锁，并在满足重置条件后允许下一次触发。"""
+        eye_contact = bool(vision_state.get("eye_contact", False))
+
+        if eye_contact:
+            # 感知更新可能稀疏：如果丢失期间没有中间帧，也要在恢复这一帧先判断是否
+            # 已经连续丢失满40秒，不能直接清空计时而错过重置。
+            if (
+                not self._eye_contact_strong_armed
+                and self._eye_contact_lost_since is not None
+                and now - self._eye_contact_lost_since >= EYE_CONTACT_STRONG_REARM_LOSS_SECONDS
+            ):
+                self._eye_contact_strong_armed = True
+            if self._eye_contact_strong_armed:
+                self._fire_stimulus("eye_contact:established", friendliness_score)
+                self._eye_contact_strong_armed = False
+            # 短暂丢失后重新对视会打断连续丢失计时，但不会重新触发强刺激。
+            self._eye_contact_lost_since = None
+            return
+
+        if not self._eye_contact_strong_armed:
+            if self._eye_contact_lost_since is None:
+                self._eye_contact_lost_since = now
+            elif now - self._eye_contact_lost_since >= EYE_CONTACT_STRONG_REARM_LOSS_SECONDS:
+                self._eye_contact_strong_armed = True
+
     def _ambient_contributions(self, vision_state, audio_state, physical_state, now):
         """
         持续/状态型信号(不含离散事件/边沿触发型，那些走_fire_stimulus())对ambient
@@ -719,9 +768,16 @@ class EUIEngine:
         """
         contributions = []
 
+        # --- E/I：持续对视只提供弱加成；建立对视的强刺激走事件层。 ---
+        if vision_state.get("eye_contact"):
+            contributions.append((
+                "eye_contact(持续)",
+                AMBIENT_E_EYE_CONTACT,
+                0.0,
+                AMBIENT_I_EYE_CONTACT,
+            ))
+
         # --- I：社交互动兴趣 ---
-        # 2026-07更新：primary_user_detected重新贡献I(+5)；eye_contact仍然不贡献
-        # 任何EUI(纯感知信号)。
         if vision_state.get("primary_user_detected"):
             contributions.append(("primary_user_detected", 0.0, 0.0, AMBIENT_I_PRIMARY_USER))
         if vision_state.get("distance_trend") == "approaching":
@@ -920,6 +976,9 @@ class EUIEngine:
 
         # ---- 事件层：先衰减已有的饱和状态，再处理这一帧新触发的刺激 ----
         self._decay_impulse_categories(dt, friendliness_score)
+
+        # 首次建立眼神接触强激活一次；持续对视不重复触发，连续丢失40秒后才重置。
+        self._update_eye_contact_stimulus(vision_state, now, friendliness_score)
 
         if events.get("loud_noise"):
             self._fire_stimulus("loud_noise", friendliness_score)

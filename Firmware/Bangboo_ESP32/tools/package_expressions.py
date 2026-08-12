@@ -11,12 +11,15 @@ import zlib
 
 ALLOWED_LAYER_TYPES = {4}
 ALLOWED_SHAPE_TYPES = {"gr", "tr", "fl", "st", "sh", "el", "rc", "tm"}
+IGNORED_DIRECTORY_NAMES = {"node_modules", "dist", "__pycache__", "graphify-out"}
 
 
 def lottie_files(repo_root: Path) -> list[Path]:
     files = []
     for relative in ("动作集", "邦布面部表情Lottie动画"):
         for path in (repo_root / relative).rglob("*.json"):
+            if any(part in IGNORED_DIRECTORY_NAMES for part in path.parts):
+                continue
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):

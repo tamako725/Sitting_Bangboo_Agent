@@ -2,7 +2,13 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import URDFLoader from 'urdf-loader';
 import { timeAtActionFrame } from './audio-timing.js';
-import { convertBvhToMotion, createReferencePose, JOINT_NAMES, parseBvh } from './bvh.js';
+import {
+  convertBvhToMotion,
+  createReferencePose,
+  JOINT_NAMES,
+  parseBvh,
+  URDF_JOINT_NAMES,
+} from './bvh.js';
 import {
   diagnoseLottieFrameRate,
   lottieFrameForBvhFrame,
@@ -11,8 +17,9 @@ import {
 import { FaceDisplay } from './face-display.js';
 import './styles.css';
 
-const CAMERA_POSITION = new THREE.Vector3(0.62, 0.34, 0.72);
-const CAMERA_TARGET = new THREE.Vector3(0.08, 0.12, 0);
+const CAMERA_POSITION = new THREE.Vector3(0.5, 0.28, -0.72);
+const CAMERA_TARGET = new THREE.Vector3(0, 0.07, 0);
+const MODEL_GROUND_Y = -0.193;
 const TARGET_RENDER_FPS = 60;
 
 function formatTime(seconds) {
@@ -87,6 +94,7 @@ class MotionViewer {
     this.resetCamera();
 
     this.grid = new THREE.GridHelper(1.2, 24, 0x47616d, 0x26353d);
+    this.grid.position.y = MODEL_GROUND_Y;
     this.axes = new THREE.AxesHelper(0.18);
     this.axes.visible = false;
     this.scene.add(this.grid, this.axes);
@@ -544,7 +552,8 @@ class MotionViewer {
     this.lastPoseKey = poseKey;
 
     JOINT_NAMES.forEach((name, index) => {
-      this.robot.joints[name]?.setJointValue(active.clip.motion.targets[active.frame][index]);
+      this.robot.joints[URDF_JOINT_NAMES[name]]
+        ?.setJointValue(active.clip.motion.targets[active.frame][index]);
     });
     const emoteDetail = this.updateFace(active);
 

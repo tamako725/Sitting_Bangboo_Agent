@@ -8,6 +8,7 @@ import {
   FACE_TARGET_LOST_TTL_MS,
   FACE_TARGET_SMOOTH_SECONDS,
   FaceTargetOverlay,
+  canonicalPointToUrdf,
   faceTargetPosition,
 } from '../src/face-target-overlay.js';
 import * as THREE from 'three';
@@ -140,6 +141,11 @@ assert.ok(
   faceTargetRight[1] < -0.66 && Math.abs(faceTargetRight[0] - 0.095) < 1e-9,
   '镜像画面右侧必须映射到机器人右侧(-Y)',
 );
+assert.deepEqual(
+  canonicalPointToUrdf([0.65, 0.2, 0.1]),
+  [-0.2, 0.65, 0.1],
+  'Agent坐标必须映射到新URDF的-X左侧/+Y前方坐标约定',
+);
 const faceOverlay = new FaceTargetOverlay();
 const faceOverlayRoot = new THREE.Group();
 faceOverlay.attach(faceOverlayRoot);
@@ -156,8 +162,30 @@ if (!packageJson.dependencies?.['lottie-web']) throw new Error('package.json 缺
 const meshDir = resolve(root, 'public/model/meshes');
 const meshes = (await readdir(meshDir)).filter((name) => name.endsWith('.STL'));
 if (meshes.length !== 8) throw new Error(`预期 8 个独立 STL，实际 ${meshes.length}`);
+const expectedMeshes = new Set([
+  'base_link.STL', 'neck_pitch_1.STL', 'neck_row_2.STL', 'neck_yaw_3.STL',
+  'ear_left_pitch_7.STL', 'ear_left_row_6.STL',
+  'ear_right_pitch4.STL', 'ear_right_row_5.STL',
+]);
 for (const name of meshes) {
+  if (!expectedMeshes.has(name)) throw new Error(`存在旧模型网格：${name}`);
   if ((await stat(resolve(meshDir, name))).size < 1000) throw new Error(`${name} 无效`);
+}
+if (!source.includes("pitch_link: 'neck_pitch_1'")
+    || !source.includes("yaw_link: 'neck_yaw_3'")
+    || !source.includes('URDF_JOINTS[name]')) {
+  throw new Error('旧七轴协议到新URDF关节的兼容映射缺失');
+}
+const urdf = await readFile(resolve(root, 'public/model/small_head_ear.urdf'), 'utf8');
+if (urdf.includes('package://')) throw new Error('浏览器URDF仍包含无法解析的package:// URI');
+for (const jointName of [
+  'neck_pitch_1', 'neck_row_2', 'neck_yaw_3',
+  'ear_left_pitch_7', 'ear_left_row_6', 'ear_right_pitch4', 'ear_right_row_5',
+]) {
+  assert.match(urdf, new RegExp(`<joint\\s+name="${jointName}"`), `URDF缺少原生关节：${jointName}`);
+}
+for (const meshName of expectedMeshes) {
+  assert.ok(urdf.includes(`filename="meshes/${meshName}"`), `URDF未引用新网格：${meshName}`);
 }
 const dist = await readFile(resolve(root, 'dist/index.html'), 'utf8');
 if (!dist.includes('Bangboo 实际输出仿真')) throw new Error('生产构建不存在或页面标题错误');

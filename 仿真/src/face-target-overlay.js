@@ -5,6 +5,12 @@ export const FACE_TARGET_LOST_TTL_MS = 500;
 export const FACE_TARGET_SMOOTH_SECONDS = 0.15;
 export const FACE_REFERENCE_ORIGIN = Object.freeze([0.095, -0.015, 0.161]);
 
+// Agent coordinates are +X forward, +Y left, +Z up. The replacement URDF
+// uses +Y forward, -X left, +Z up.
+export function canonicalPointToUrdf([forward, left, up]) {
+  return [-left, forward, up];
+}
+
 export function faceTargetPosition(
   observation,
   distance = FACE_TARGET_DISTANCE_METERS,
@@ -79,7 +85,7 @@ export class FaceTargetOverlay {
     if (!this.group) return;
     const position = faceTargetPosition(observation, this.distance);
     if (position === null) return;
-    this.target.set(...position);
+    this.target.set(...canonicalPointToUrdf(position));
     if (!this.group.visible || now - this.lastSeenAt > this.lostTtlMs) {
       this.group.position.copy(this.target);
     }

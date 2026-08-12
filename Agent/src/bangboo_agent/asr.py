@@ -117,14 +117,26 @@ def classify_intent(text: str, keyword: str | None = None) -> tuple[str, float]:
         return "none", 0.0
     if keyword == "stop":
         return "command_stop", 0.99
+    # 负向调侃优先于夸奖等正向规则，避免“小笨蛋真可爱”被误判成praise。
+    if any(word in compact for word in ("是不是傻", "你好笨", "笨蛋", "小笨蛋", "逗你的")):
+        return "teasing", 0.90
+    # 主动向邦布表达身体亲昵；“抱抱我/陪陪我”仍属于向邦布寻求安慰。
+    if any(word in compact for word in (
+        "让我摸摸你", "摸摸你", "摸摸头", "抱一下", "让我抱抱", "亲一下", "我爱你",
+    )):
+        return "touch_affection", 0.90
     if keyword == "hello" or any(word in compact for word in ("早上好", "下午好", "晚上好")):
         return "greeting", 0.95
     if keyword == "goodbye":
         return "goodbye", 0.95
     if any(word in compact for word in ("真棒", "厉害", "可爱", "做得好", "喜欢你")):
         return "praise", 0.90
-    if any(word in compact for word in ("难过", "伤心", "陪陪我", "安慰我")):
+    if any(word in compact for word in ("难过", "伤心", "陪陪我", "安慰我", "抱抱我", "好累")):
         return "comfort_seeking", 0.90
+    if any(word in compact for word in (
+        "上班好烦", "跟朋友吵架", "吵架了", "我升职了", "考试没考好", "心情特别好", "很委屈",
+    )):
+        return "emotional_disclosure", 0.90
     if any(word in compact for word in ("过来", "坐下", "抬头", "低头", "看这里", "转过来")):
         return "command", 0.90
     if compact.endswith(("吗", "呢", "？", "?")) or any(

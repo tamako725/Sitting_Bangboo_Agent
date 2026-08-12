@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 import math
 from pathlib import Path
@@ -90,11 +91,34 @@ def test_all_bvh_and_expression_assets_are_valid():
             }:
                 assert motion["clipped_frames"] == 0
         if assets.emote_mapping:
-            assert validate_expression_mapping(assets, library.mapping(assets.emote_mapping)) == []
+            assert validate_expression_mapping(
+                assets, library.mapping(assets.emote_mapping)
+            ) == []
         if assets.emote_lottie:
             animation = json.loads(assets.emote_lottie.read_text(encoding="utf-8"))
             assert validate_lottie_animation(animation) == []
             assert library.lottie(assets.emote_lottie)["frame_count"] > 0
+
+
+def test_firmware_expression_assets_match_their_authoritative_sources():
+    repo_root = CONFIG.parents[2]
+    firmware_root = repo_root / "Firmware" / "Bangboo_ESP32"
+    manifest = json.loads(
+        (firmware_root / "expression_manifest.json").read_text(encoding="utf-8")
+    )
+
+    for entry in manifest["expressions"]:
+        source = json.loads(
+            (repo_root / entry["path"]).read_text(encoding="utf-8")
+        )
+        expected = json.dumps(
+            source, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        packaged = (
+            firmware_root / "main" / "expression_assets" / entry["asset"]
+        ).read_bytes()
+        assert packaged == expected, entry["path"]
+        assert hashlib.sha256(packaged).hexdigest() == entry["sha256"]
 
 
 def test_decision_audio_ids_match_action_music_assets():
@@ -1085,9 +1109,11 @@ def test_eui_pursuit_is_stable_across_update_rates():
             result = engine.update(state, 1.0 + index * step)
         assert result is not None
         results.append(result)
-    assert results[0]["E"] == results[1]["E"] == 36.0
+    assert results[0]["E"] == results[1]["E"]
     assert results[0]["U"] == results[1]["U"] == 15.0
-    assert results[0]["I"] == results[1]["I"] == 41.0
+    assert results[0]["I"] == results[1]["I"]
+    assert results[0]["E"] > 55.0
+    assert results[0]["I"] > 55.0
 
 
 def test_m4_sleep_is_suppressed_during_initial_idle_window():
@@ -1301,3 +1327,21 @@ def test_asr_metadata_and_utterance_segmentation():
     assert result is not None
     assert result.dtype == np.float32
     assert len(result) == 960
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_intent"),
+    [
+        ("今天发生了件让我很委屈的事", "emotional_disclosure"),
+        ("过来让我抱抱", "touch_affection"),
+        ("我爱你", "touch_affection"),
+        ("你这个小笨蛋", "teasing"),
+        ("刚才是逗你的", "teasing"),
+        ("抱抱我好不好", "comfort_seeking"),
+    ],
+)
+def test_asr_classifies_interaction_intents_used_by_eui(text, expected_intent):
+    intent, confidence = classify_intent(text)
+
+    assert intent == expected_intent
+    assert confidence >= 0.85
