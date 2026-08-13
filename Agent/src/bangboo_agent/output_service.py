@@ -11,6 +11,7 @@ import time
 import numpy as np
 
 from .face_attention import EyeGazeController, FaceAttentionController
+from .head_pose_history import ActualHeadPoseHistory
 from .ipc import drain_latest, put_latest
 from .motion import (
     ACTION_PATTERN,
@@ -554,13 +555,36 @@ def gaze_command(gaze: dict | None) -> str:
 
 
 class Ros2Publisher:
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, face_tracking_config: dict | None = None):
         import rclpy
+        from bangboo_body.msg import BodyHeadPose
         from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
         from rclpy.signals import SignalHandlerOptions
         from std_msgs.msg import String
 
         self.rclpy, self.String = rclpy, String
+        tracking = face_tracking_config or {}
+        self.actual_pose_enabled = bool(
+            tracking.get("actual_pose_feedback_enabled", True)
+        )
+        self.actual_pose_topic = str(
+            tracking.get("actual_pose_topic", "/body_control/actual_head_pose")
+        )
+        self.actual_pose_clock_tolerance_seconds = max(
+            0.01, float(tracking.get("actual_pose_clock_tolerance_seconds", 1.0))
+        )
+        self.actual_pose_history = ActualHeadPoseHistory(
+            history_seconds=float(
+                tracking.get("actual_pose_history_seconds", 5.0)
+            ),
+            max_interpolation_gap_seconds=float(
+                tracking.get("actual_pose_max_interpolation_gap_seconds", 0.05)
+            ),
+        )
+        self.actual_pose_received = 0
+        self.actual_pose_invalid = 0
+        self.actual_pose_clock_mismatch = 0
         # The supervisor owns SIGINT/SIGTERM.  If rclpy installs handlers in
         # this child, Ctrl+C invalidates the context before the shared stop
         # event reaches the publishing loop.
@@ -573,6 +597,51 @@ class Ros2Publisher:
             "display": self.node.create_publisher(String, config["display_topic"], 2),
             "gaze": self.node.create_publisher(String, config["gaze_topic"], 2),
             "speaker": self.node.create_publisher(String, config["speaker_topic"], 2),
+        }
+        self.actual_pose_subscription = (
+            self.node.create_subscription(
+                BodyHeadPose,
+                self.actual_pose_topic,
+                self._on_actual_head_pose,
+                qos_profile_sensor_data,
+            )
+            if self.actual_pose_enabled
+            else None
+        )
+
+    def _on_actual_head_pose(self, message) -> None:
+        self.actual_pose_received += 1
+        if not bool(message.valid):
+            self.actual_pose_invalid += 1
+            return
+        monotonic_at = int(message.monotonic_ns) / 1_000_000_000.0
+        if abs(time.monotonic() - monotonic_at) > self.actual_pose_clock_tolerance_seconds:
+            self.actual_pose_clock_mismatch += 1
+            return
+        try:
+            self.actual_pose_history.append(
+                monotonic_at,
+                float(message.pitch),
+                float(message.roll),
+                float(message.yaw),
+                sequence=int(message.sequence),
+            )
+        except (TypeError, ValueError, OverflowError):
+            self.actual_pose_invalid += 1
+
+    def actual_head_pose_at(self, captured_at: float) -> dict:
+        if not self.actual_pose_enabled:
+            return {"status": "actual_feedback_disabled", "pose": None}
+        return self.actual_pose_history.lookup(captured_at)
+
+    def actual_head_pose_snapshot(self, monotonic_now: float) -> dict:
+        return {
+            "enabled": self.actual_pose_enabled,
+            "topic": self.actual_pose_topic,
+            "received_messages": self.actual_pose_received,
+            "invalid_messages": self.actual_pose_invalid,
+            "clock_mismatch_messages": self.actual_pose_clock_mismatch,
+            **self.actual_pose_history.snapshot(monotonic_now),
         }
 
     def send(self, channel: str, value: str) -> bool:
@@ -789,7 +858,16 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     face_attention = FaceAttentionController(face_tracking_config)
     eye_gaze = EyeGazeController(face_tracking_config)
     touch_interaction = TouchInteractionController(touch_interaction_config)
-    publisher = Ros2Publisher(output_config) if output_config["enabled"] else None
+    publisher = (
+        Ros2Publisher(output_config, face_tracking_config)
+        if output_config["enabled"]
+        else None
+    )
+    require_actual_pose = bool(
+        publisher
+        and publisher.actual_pose_enabled
+        and face_tracking_config.get("require_actual_pose_when_hardware", True)
+    )
     runtime = Path(config["paths"]["runtime"])
     decision_path = runtime / "decision_snapshot.json"
     perception_path = runtime / "perception_snapshot.json"
@@ -817,7 +895,14 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
             started = time.monotonic()
             decision = decision_reader.latest()
             perception = perception_reader.latest()
-            face_attention.update_from_perception(perception, started)
+            face_attention.update_from_perception(
+                perception,
+                started,
+                actual_pose_lookup=(
+                    publisher.actual_head_pose_at if publisher is not None else None
+                ),
+                require_actual_pose=require_actual_pose,
+            )
             decision_age = started - float(decision.get("monotonic_at", started))
             requested = decision.get("action_code", "M4U0I0E1")
             requested_variant = decision.get("motion_variant")
@@ -958,6 +1043,14 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                         float(sample["terminal_hold_seconds"]), 3),
                 },
                 "face_tracking": face_tracking_state,
+                "actual_head_pose": (
+                    publisher.actual_head_pose_snapshot(started)
+                    if publisher is not None
+                    else {
+                        "enabled": False,
+                        "status": "hardware_output_disabled",
+                    }
+                ),
                 "head_velocity_limit": head_velocity_state,
                 "gaze": gaze,
                 "touch_interaction": touch_interaction_state,

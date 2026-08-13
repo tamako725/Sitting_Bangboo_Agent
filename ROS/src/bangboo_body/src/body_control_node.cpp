@@ -29,6 +29,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
+#include "bangboo_body/msg/body_head_pose.hpp"
 #include "bangboo_body/msg/body_motor_command.hpp"
 #include "bangboo_body/msg/body_motor_control.hpp"
 #include "bangboo_body/msg/body_motor_state.hpp"
@@ -157,7 +158,7 @@ public:
     tracking_error_protection_enabled_ = declare_parameter<bool>(
       "tracking_error_protection_enabled", true);
     tracking_error_limit_rad_ = std::max(0.01, declare_parameter<double>(
-      "tracking_error_limit_rad", 0.20));
+      "tracking_error_limit_rad", 0.6981317008));  // 40 degrees
     tracking_error_duration_seconds_ = std::max(0.1, declare_parameter<double>(
       "tracking_error_duration_seconds", 3.0));
     motor_command_topic_ = declare_parameter<std::string>(
@@ -165,6 +166,8 @@ public:
     motor_control_topic_ = declare_parameter<std::string>(
       "motor_control_topic", "/body_motors/control");
     motor_state_topic_ = declare_parameter<std::string>("motor_state_topic", "/body_motors/state");
+    actual_head_pose_topic_ = declare_parameter<std::string>(
+      "actual_head_pose_topic", "/body_control/actual_head_pose");
     ear_command_topic_ = declare_parameter<std::string>(
       "ear_command_topic", "/ear_servo/command");
     left_ear_roll_sign_ = declare_parameter<double>("left_ear_roll_sign", 1.0) < 0.0 ? -1.0 : 1.0;
@@ -202,6 +205,8 @@ public:
         rclcpp::QoS(10));
     motor_control_pub_ = create_publisher<msg::BodyMotorControl>(motor_control_topic_,
         rclcpp::QoS(10));
+    actual_head_pose_pub_ = create_publisher<msg::BodyHeadPose>(
+      actual_head_pose_topic_, rclcpp::SensorDataQoS());
     motor_state_sub_ = create_subscription<msg::BodyMotorState>(
       motor_state_topic_, rclcpp::SensorDataQoS(),
       [this](msg::BodyMotorState::ConstSharedPtr message) {handle_motor_state(*message);});
@@ -382,6 +387,40 @@ private:
       axis.velocity = message.velocity[index];
       axis.torque = message.torque[index];
     }
+    publish_actual_head_pose(message);
+  }
+
+  void publish_actual_head_pose(const msg::BodyMotorState & source)
+  {
+    msg::BodyHeadPose pose;
+    pose.header = source.header;
+    pose.sequence = source.sequence;
+    pose.monotonic_ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    pose.valid = true;
+    for (const auto & axis : axes_) {
+      pose.valid = pose.valid && axis.active && axis.has_feedback && axis.online &&
+        axis.state == 1 && std::isfinite(axis.position) && std::isfinite(axis.velocity);
+    }
+
+    // Agent joint coordinates are the sign-inverted logical body targets:
+    // motor = neutral + logical * position_sign; BVH joint = -logical.
+    const auto joint_position = [this](size_t index) {
+        const auto & axis = axes_[index];
+        return -(axis.position - axis.neutral_position) * axis.position_sign;
+      };
+    const auto joint_velocity = [this](size_t index) {
+        const auto & axis = axes_[index];
+        return -axis.velocity * axis.position_sign;
+      };
+    pose.pitch = joint_position(2);
+    pose.roll = joint_position(1);
+    pose.yaw = joint_position(0);
+    pose.pitch_velocity = joint_velocity(2);
+    pose.roll_velocity = joint_velocity(1);
+    pose.yaw_velocity = joint_velocity(0);
+    actual_head_pose_pub_->publish(pose);
   }
 
   bool axis_is_offline(const AxisState & axis) const
@@ -1388,6 +1427,7 @@ private:
   std::string motor_command_topic_;
   std::string motor_control_topic_;
   std::string motor_state_topic_;
+  std::string actual_head_pose_topic_;
   bool open_feedback_terminal_{true};
   int startup_check_period_ms_{100};
   int enable_retry_period_ms_{200};
@@ -1420,7 +1460,7 @@ private:
   bool gravity_feedforward_enabled_{true};
   double gravity_feedforward_max_torque_{1.0};
   bool tracking_error_protection_enabled_{true};
-  double tracking_error_limit_rad_{0.20};
+  double tracking_error_limit_rad_{0.6981317008};  // 40 degrees
   double tracking_error_duration_seconds_{3.0};
   bool tracking_error_fault_latched_{false};
   std::string tracking_error_fault_message_;
@@ -1458,6 +1498,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ear_command_pub_;
   rclcpp::Publisher<msg::BodyMotorCommand>::SharedPtr motor_command_pub_;
   rclcpp::Publisher<msg::BodyMotorControl>::SharedPtr motor_control_pub_;
+  rclcpp::Publisher<msg::BodyHeadPose>::SharedPtr actual_head_pose_pub_;
   rclcpp::Subscription<msg::BodyMotorState>::SharedPtr motor_state_sub_;
   rclcpp::TimerBase::SharedPtr startup_timer_;
   rclcpp::TimerBase::SharedPtr disable_timer_;

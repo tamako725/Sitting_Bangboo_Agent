@@ -10,6 +10,7 @@ body_control_node:
     motor_command_topic: /body_motors/command
     motor_control_topic: /body_motors/control
     motor_state_topic: /body_motors/state
+    actual_head_pose_topic: /body_control/actual_head_pose
     # Enable with zero gain first. body_control then holds measured positions,
     # aligns to physical neutral, discards pre-alignment body targets, and only
     # accepts live Agent targets received after neutral alignment.
@@ -48,7 +49,7 @@ body_control_node:
     # Latch and disable all body motors if an axis cannot follow its slew-limited
     # MIT position command. Recovery requires reset_fault followed by mit_on.
     tracking_error_protection_enabled: true
-    tracking_error_limit_rad: 0.20            # about 11.5 degrees
+    tracking_error_limit_rad: 0.6981317008    # 40 degrees
     tracking_error_duration_seconds: 3.0
     # Triggers synchronized ear homing when the body leaves its startup hold.
     ear_command_topic: /ear_servo/command
@@ -69,19 +70,22 @@ body_control_node:
     yaw.mit_position_min: -0.7
     yaw.mit_position_max: 0.7
     yaw.mit_velocity: 0.0
-    yaw.mit_kp: 8.0
+    # Fixed-center ABAB sine testing reduced tracking RMS and phase lag at Kp 9.6.
+    yaw.mit_kp: 9.6
     yaw.mit_kd: 0.3
     yaw.mit_torque: 0.0
     yaw.max_target_velocity: 0.4
     yaw.max_target_acceleration: 1.0
     # Increased by 0.03 rad from the original 0.05 rad startup tolerance.
     yaw.startup_alignment_position_tolerance_rad: 0.08
-    # Body-control coordinates: negative yaw is the mechanically weaker direction
-    # (equivalent to positive Agent yaw). Keep the stronger direction at 0.5 N*m.
-    yaw.friction_feedforward_torque: 0.50
-    yaw.friction_feedforward_positive_torque: 0.50
-    yaw.friction_feedforward_negative_torque: 0.70
-    yaw.friction_feedforward_torque_rate: 1.0
+    # Conservative symmetric compensation for the measured residual static friction.
+    # The global error ramp keeps the applied torque well below this maximum for
+    # small tracking errors; use the same value in both directions because the
+    # measured directional bias changes with absolute yaw angle.
+    yaw.friction_feedforward_torque: 0.10
+    yaw.friction_feedforward_positive_torque: 0.10
+    yaw.friction_feedforward_negative_torque: 0.10
+    yaw.friction_feedforward_torque_rate: 0.3
     yaw.gravity_feedforward_rear_torque: 0.0
     yaw.gravity_feedforward_torque_rate: 1.0
     # Set to -1.0 if the physical yaw motor direction is reversed.
@@ -122,7 +126,7 @@ body_control_node:
     pitch.mit_position_min: -0.4
     pitch.mit_position_max: 0.5
     pitch.mit_velocity: 0.0
-    pitch.mit_kp: 6.0
+    pitch.mit_kp: 8.0
     pitch.mit_kd: 0.3
     pitch.mit_torque: 0.0
     pitch.max_target_velocity: 0.5

@@ -636,6 +636,19 @@ Content-Type: application/json
 `time.monotonic()` 和0.5秒TTL判断新鲜度；超时输出 `remote_stale` 安全中性B线，不使用
 Orin的单调时钟驱动动作。远程B线和本地camera不能同时启用。
 
+视频延迟补偿额外使用Orin原样返回的 `frame_ref`，把MPEG-TS流会话和PTS解析到Pi
+相机`SensorTimestamp`对应的真实采集时刻。帧时钟通过
+`runtime/video_frame_clock.sock`非阻塞传入并只在内存保留8秒，不再逐帧重写JSON；之后
+从头部历史中插值拍摄时姿态。兼容模式允许旧Orin暂时回退到接收时刻；联调时设置
+`remote_vision_input.require_frame_timestamp=true` 可禁止该回退。协议和Orin示例见
+`tools/REMOTE_VISION_FRAME_TIMESTAMP.md`。
+
+真机延迟补偿的第二阶段使用 `/body_control/actual_head_pose` 中带Pi单调时钟的DM三轴反馈，
+并保留5秒实际头姿历史。每个精确帧时间戳到达后，Agent在采集时刻前后的反馈样本之间
+插值，以当时的真实Pitch/Roll/Yaw标定人脸射线；硬件模式不会在反馈缺失、插值跨度超过
+50 ms或时钟不一致时退回命令姿态。safe仿真没有DM反馈，因此继续使用命令历史。诊断字段、
+Orin接入协议和严格测试方法见 `tools/REMOTE_VISION_FRAME_TIMESTAMP.md`。
+
 部署入口是项目根目录的 `./start_all.sh` 或 `./start_all.sh hardware`。该入口同时管理正确
 项目的Agent和仿真页面，并明确关闭ROS `camera_node` 与 `esp32_serial_node`。
 

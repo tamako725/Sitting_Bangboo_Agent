@@ -51,6 +51,7 @@ def _perception(
     track_id: str = "user_1",
     now: float = 1.0,
     frame_at: float | None = None,
+    frame_timestamp_exact: bool = False,
 ):
     target = (
         None
@@ -72,7 +73,15 @@ def _perception(
                     "primary_user_track_id": track_id,
                     "face_target_screen": target,
                     "frame_monotonic_at": now if frame_at is None else frame_at,
-                    "meta": {"monotonic_at": now},
+                    "frame_timestamp_exact": frame_timestamp_exact,
+                    "meta": {
+                        "monotonic_at": now,
+                        "frame_timestamp_source": (
+                            "pi_video_frame_clock"
+                            if frame_timestamp_exact
+                            else "receive_fallback"
+                        ),
+                    },
                 },
             }
         },
@@ -217,6 +226,126 @@ def test_face_box_error_is_added_to_interpolated_commanded_head_pose():
     centred_gaze = EyeGazeController(_config()).update(centred_state)
     assert centred_gaze["left_x"] == centred_gaze["right_x"] == 0.0
     assert centred_gaze["left_y"] == centred_gaze["right_y"] == 0.0
+
+
+def test_exact_frame_timestamp_uses_history_and_reports_match_quality():
+    controller = FaceAttentionController(
+        _config(command_pose_history_seconds=5.0), random_seed=7
+    )
+    earlier = np.zeros(7)
+    earlier[YAW_INDEX] = math.radians(0.0)
+    later = np.zeros(7)
+    later[YAW_INDEX] = math.radians(10.0)
+    controller.commit_output_pose(earlier, 10.0)
+    controller.commit_output_pose(later, 10.2)
+    controller.update_from_perception(
+        _perception(
+            1,
+            azimuth=5.0,
+            now=10.25,
+            frame_at=10.1,
+            frame_timestamp_exact=True,
+        ),
+        10.25,
+    )
+    _, state = controller.apply(
+        np.zeros(7), _sample("M4U0I0E1", "loop", 0), 10.25
+    )
+    assert state["command_pose_history_seconds"] == 5.0
+    assert state["capture_timestamp_exact"] is True
+    assert state["capture_timestamp_source"] == "pi_video_frame_clock"
+    assert state["capture_pose_match_status"] == "interpolated_exact"
+    assert state["capture_head_yaw_degrees"] == 5.0
+    assert state["spatial_anchor_yaw_degrees"] == 10.0
+
+
+def test_exact_frame_timestamp_prefers_interpolated_actual_motor_pose():
+    controller = FaceAttentionController(
+        _config(command_pose_history_seconds=5.0), random_seed=7
+    )
+    earlier = np.zeros(7)
+    later = np.zeros(7)
+    later[YAW_INDEX] = math.radians(10.0)
+    controller.commit_output_pose(earlier, 10.0)
+    controller.commit_output_pose(later, 10.2)
+
+    controller.update_from_perception(
+        _perception(
+            1,
+            azimuth=5.0,
+            now=10.25,
+            frame_at=10.1,
+            frame_timestamp_exact=True,
+        ),
+        10.25,
+        actual_pose_lookup=lambda _captured: {
+            "status": "interpolated_actual_feedback",
+            "pose": (0.0, 0.0, math.radians(2.0)),
+        },
+        require_actual_pose=True,
+    )
+    _, state = controller.apply(
+        np.zeros(7), _sample("M4U0I0E1", "loop", 0), 10.25
+    )
+
+    assert state["capture_pose_source"] == "actual_motor_feedback"
+    assert state["capture_pose_match_status"] == "interpolated_actual_feedback"
+    assert state["anchor_coordinate_frame"] == "robot_base_actual_motor_angles"
+    assert state["capture_head_yaw_degrees"] == 2.0
+    assert state["capture_commanded_yaw_degrees"] == 5.0
+    assert state["capture_actual_minus_command_yaw_degrees"] == -3.0
+    assert state["spatial_anchor_yaw_degrees"] == 7.0
+
+
+def test_required_actual_motor_pose_rejects_unbracketed_capture():
+    controller = FaceAttentionController(_config(), random_seed=7)
+    controller.commit_output_pose(np.zeros(7), 10.0)
+    controller.commit_output_pose(np.zeros(7), 10.2)
+
+    controller.update_from_perception(
+        _perception(
+            1,
+            azimuth=5.0,
+            now=10.25,
+            frame_at=10.1,
+            frame_timestamp_exact=True,
+        ),
+        10.25,
+        actual_pose_lookup=lambda _captured: {
+            "status": "actual_feedback_interpolation_gap",
+            "pose": None,
+        },
+        require_actual_pose=True,
+    )
+    _, state = controller.apply(
+        np.zeros(7), _sample("M4U0I0E1", "loop", 0), 10.25
+    )
+
+    assert state["spatial_anchor_valid"] is False
+    assert state["capture_pose_source"] == "actual_motor_feedback_unavailable"
+    assert state["capture_pose_match_status"] == \
+        "actual_feedback_interpolation_gap"
+
+
+def test_exact_frame_timestamp_outside_command_history_is_not_clamped_to_endpoint():
+    controller = FaceAttentionController(_config(), random_seed=7)
+    controller.commit_output_pose(np.zeros(7), 10.0)
+    controller.commit_output_pose(np.zeros(7), 10.2)
+    controller.update_from_perception(
+        _perception(
+            1,
+            azimuth=5.0,
+            now=10.25,
+            frame_at=9.9,
+            frame_timestamp_exact=True,
+        ),
+        10.25,
+    )
+    _, state = controller.apply(
+        np.zeros(7), _sample("M4U0I0E1", "loop", 0), 10.25
+    )
+    assert state["spatial_anchor_valid"] is False
+    assert state["capture_pose_match_status"] == "outside_command_history"
 
 
 def test_lost_face_keeps_spatial_anchor_until_reacquired_or_safety_clears_it():

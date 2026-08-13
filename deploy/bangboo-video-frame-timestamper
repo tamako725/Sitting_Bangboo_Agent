@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Timestamp fixed-size raw video frames without changing their bytes.
+
+The process sits between rpicam-vid and ffmpeg.  For every complete YUV420
+frame it records the Pi CLOCK_MONOTONIC capture-completion time together with
+the deterministic MPEG-TS PTS that ffmpeg will assign at the configured FPS.
+The small latest-only ring snapshot is intentionally written without fsync;
+it is runtime coordination data, not durable state.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
+MPEG_TS_TIME_BASE = 90_000
+
+
+def _write_all(fd: int, data: bytearray) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise BrokenPipeError("video output pipe closed")
+        view = view[written:]
+
+
+def _atomic_snapshot(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def _read_frame(fd: int, frame_size: int) -> bytearray | None:
+    frame = bytearray(frame_size)
+    view = memoryview(frame)
+    received = 0
+    while received < frame_size:
+        chunk = os.read(fd, frame_size - received)
+        if not chunk:
+            if received == 0:
+                return None
+            raise EOFError(
+                f"raw video ended inside a frame ({received}/{frame_size} bytes)"
+            )
+        view[received : received + len(chunk)] = chunk
+        received += len(chunk)
+    return frame
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--frame-size", type=int, required=True)
+    parser.add_argument("--fps", type=float, required=True)
+    parser.add_argument("--history-seconds", type=float, default=8.0)
+    parser.add_argument("--clock-snapshot", type=Path, required=True)
+    parser.add_argument("--stream-session-id", required=True)
+    args = parser.parse_args()
+    if args.frame_size <= 0 or args.fps <= 0.0 or args.history_seconds <= 0.0:
+        parser.error("frame size, fps and history seconds must be positive")
+
+    pts_step = round(MPEG_TS_TIME_BASE / args.fps)
+    if abs(pts_step * args.fps - MPEG_TS_TIME_BASE) > 1e-6:
+        parser.error("fps must divide the 90000 Hz MPEG-TS time base exactly")
+    capacity = max(2, int(args.fps * args.history_seconds) + 2)
+    frames: deque[dict] = deque(maxlen=capacity)
+    input_fd = sys.stdin.fileno()
+    output_fd = sys.stdout.fileno()
+    frame_id = 0
+
+    try:
+        while True:
+            frame = _read_frame(input_fd, args.frame_size)
+            if frame is None:
+                break
+            capture_monotonic_us = time.monotonic_ns() // 1_000
+            _write_all(output_fd, frame)
+            frames.append(
+                {
+                    "frame_id": frame_id,
+                    "video_pts": frame_id * pts_step,
+                    "capture_monotonic_us": capture_monotonic_us,
+                }
+            )
+            _atomic_snapshot(
+                args.clock_snapshot,
+                {
+                    "schema_version": 1,
+                    "stream_session_id": args.stream_session_id,
+                    "fps": args.fps,
+                    "video_time_base_num": 1,
+                    "video_time_base_den": MPEG_TS_TIME_BASE,
+                    "updated_monotonic_us": time.monotonic_ns() // 1_000,
+                    "frames": list(frames),
+                },
+            )
+            frame_id += 1
+    except BrokenPipeError:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

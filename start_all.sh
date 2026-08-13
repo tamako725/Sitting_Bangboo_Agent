@@ -77,7 +77,18 @@ if [[ -z "${BANGBOO_VISION_TOKEN:-}" ]]; then
   exit 1
 fi
 
-if ! systemctl --user is-active --quiet bangboo-video-stream.service; then
+VIDEO_STREAM_WAS_RUNNING=false
+if systemctl --user is-active --quiet bangboo-video-stream.service; then
+  VIDEO_STREAM_WAS_RUNNING=true
+fi
+if [[ "$VIDEO_STREAM_WAS_RUNNING" == true ]]; then
+  VIDEO_STREAM_MAIN_PID="$(systemctl --user show -p MainPID --value bangboo-video-stream.service)"
+  if [[ -z "$VIDEO_STREAM_MAIN_PID" ]] || \
+     ! pgrep -P "$VIDEO_STREAM_MAIN_PID" -f 'bangboo-video-frame-clock-publisher' >/dev/null 2>&1; then
+    echo "检测到旧版视频帧时钟链路，正在切换到内存帧时钟版本。"
+    systemctl --user restart bangboo-video-stream.service
+  fi
+else
   echo "Pi到Orin视频推流未运行，正在启动bangboo-video-stream.service。"
   systemctl --user start bangboo-video-stream.service
 fi
@@ -85,6 +96,17 @@ if ! systemctl --user is-active --quiet bangboo-video-stream.service; then
   echo "视频推流服务启动失败；请执行 systemctl --user status bangboo-video-stream.service" >&2
   exit 1
 fi
+VIDEO_STREAM_MAIN_PID="$(systemctl --user show -p MainPID --value bangboo-video-stream.service)"
+for attempt in {1..30}; do
+  if pgrep -P "$VIDEO_STREAM_MAIN_PID" -f 'bangboo-video-frame-clock-publisher' >/dev/null 2>&1; then
+    break
+  fi
+  if [[ "$attempt" == 30 ]]; then
+    echo "视频帧时钟发布器未启动；请检查 bangboo-video-stream.service 日志" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
 
 # Do not inherit another ROS workspace overlay (for example ~/Desktop/ros2_workspace).
 unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH LD_LIBRARY_PATH
@@ -226,17 +248,20 @@ start_expression_browser() {
 if [[ -f "$ROOT/runtime/pids/launcher.pid" ]] && kill -0 "$(cat "$ROOT/runtime/pids/launcher.pid")" 2>/dev/null; then
   echo "Bangboo 已在运行，请先执行 ./stop_all.sh" >&2; exit 1
 fi
-if [[ "$MODE" == "hardware" ]] && pgrep -f '/(can_bridge_node|body_control_node|dm_motor_node|dm_motors_node)' >/dev/null 2>&1; then
+if [[ "$MODE" == "hardware" ]] && \
+   pgrep -f '/(can_bridge_node|body_control_node|dm_motor_node|dm_motors_node)([[:space:]]|$)' \
+     >/dev/null 2>&1; then
   echo "检测到已有 CAN/身体电机节点，拒绝启动重复的真机实例。" >&2
   echo "请先执行 ./stop_all.sh，并确认相关 ROS 节点已结束。" >&2
   exit 1
 fi
-if [[ "$MODE" == "hardware" ]] && pgrep -f '/ear_servo_control_node' >/dev/null 2>&1; then
+if [[ "$MODE" == "hardware" ]] && \
+   pgrep -f '/ear_servo_control_node([[:space:]]|$)' >/dev/null 2>&1; then
   echo "检测到耳朵舵机节点正在运行，拒绝启动重复的真机实例。" >&2
   echo "请先执行 ./stop_ears_test.sh 并确认 pgrep -af ear_servo_control_node 无输出。" >&2
   exit 1
 fi
-if pgrep -f '/(camera_node|esp32_serial_node)' >/dev/null 2>&1; then
+if pgrep -f '/(camera_node|esp32_serial_node)([[:space:]]|$)' >/dev/null 2>&1; then
   echo "检测到本地camera或ESP32节点仍在运行，拒绝启动混合实例。" >&2
   echo "请先停止旧节点，并确认 pgrep -af 'camera_node|esp32_serial_node' 无输出。" >&2
   exit 1

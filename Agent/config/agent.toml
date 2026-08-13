@@ -55,6 +55,15 @@ vision_ttl_seconds = 0.5
 max_body_bytes = 262144
 retired_session_cache = 8
 wall_clock_synchronized = false
+# Orin returns the MPEG-TS service/session ID and decoded frame PTS. The Pi
+# resolves them against the camera SensorTimestamp kept only in Agent memory.
+frame_clock_socket = "runtime/video_frame_clock.sock"
+frame_clock_history_seconds = 8.0
+frame_timestamp_max_age_seconds = 0.75
+frame_timestamp_future_tolerance_seconds = 0.05
+# Orin now returns the MPEG-TS frame reference. Reject missing/mismatched
+# references instead of silently using the later network receive time.
+require_frame_timestamp = true
 
 [audio_input]
 enabled = false
@@ -153,6 +162,16 @@ enabled = true
 target_filter_seconds = 0.35
 weight_smooth_seconds = 0.20
 acquire_seconds = 0.25
+command_pose_history_seconds = 5.0
+# Phase-two capture pose: use measured DM feedback on the same Pi monotonic
+# timeline as the camera. Hardware mode rejects a face update when feedback
+# cannot bracket its capture time; safe simulation keeps commanded-pose fallback.
+actual_pose_feedback_enabled = true
+actual_pose_topic = "/body_control/actual_head_pose"
+actual_pose_history_seconds = 5.0
+actual_pose_max_interpolation_gap_seconds = 0.05
+actual_pose_clock_tolerance_seconds = 1.0
+require_actual_pose_when_hardware = true
 # A lost face keeps its last robot-base angular anchor until reacquisition.
 # SAFETY_OVERRIDE and COMMAND_STOP clear the anchor immediately.
 # Run a critically damped target follower on every output tick so 15 Hz face

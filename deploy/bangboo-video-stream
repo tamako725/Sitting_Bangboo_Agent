@@ -1,24 +1,66 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+FPS=20
+STREAM_SESSION_ID="pi-camera-$(cat /proc/sys/kernel/random/uuid)"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bangboo"
+FRAME_CLOCK_SOCKET="${BANGBOO_VIDEO_FRAME_CLOCK_SOCKET:-$RUNTIME_DIR/video_frame_clock.sock}"
+FRAME_CLOCK_DIAGNOSTICS="${BANGBOO_VIDEO_FRAME_CLOCK_DIAGNOSTICS:-$RUNTIME_DIR/video_frame_clock.json}"
+FRAME_CLOCK_PUBLISHER="${BANGBOO_VIDEO_FRAME_CLOCK_PUBLISHER:-$HOME/.local/bin/bangboo-video-frame-clock-publisher}"
+FRAME_CAPTURE_OFFSET_US="${BANGBOO_VIDEO_FRAME_CAPTURE_OFFSET_US:-0}"
+RPICAM_VID_BIN="${BANGBOO_RPICAM_VID_BIN:-rpicam-vid}"
+FFMPEG_BIN="${BANGBOO_FFMPEG_BIN:-ffmpeg}"
+METADATA_FIFO="$RUNTIME_DIR/rpicam-metadata-$STREAM_SESSION_ID.fifo"
+PUBLISHER_PID=""
+
+if [[ ! -x "$FRAME_CLOCK_PUBLISHER" ]]; then
+    echo "video frame clock publisher is missing: $FRAME_CLOCK_PUBLISHER" >&2
+    exit 1
+fi
+
+install -d -m 0700 "$RUNTIME_DIR"
+mkfifo -m 0600 "$METADATA_FIFO"
+
+cleanup() {
+    if [[ -n "$PUBLISHER_PID" ]]; then
+        kill "$PUBLISHER_PID" 2>/dev/null || true
+        wait "$PUBLISHER_PID" 2>/dev/null || true
+    fi
+    rm -f -- "$METADATA_FIFO"
+}
+trap cleanup EXIT INT TERM
+
+"$FRAME_CLOCK_PUBLISHER" \
+    --fps "$FPS" \
+    --socket "$FRAME_CLOCK_SOCKET" \
+    --diagnostics "$FRAME_CLOCK_DIAGNOSTICS" \
+    --capture-offset-us "$FRAME_CAPTURE_OFFSET_US" \
+    --stream-session-id "$STREAM_SESSION_ID" \
+    < "$METADATA_FIFO" &
+PUBLISHER_PID=$!
+
+echo "video stream session=$STREAM_SESSION_ID frame_clock_socket=$FRAME_CLOCK_SOCKET" >&2
+
 # IMX219 raw frames -> low-latency H.264 -> MPEG-TS -> Orin wired UDP input.
-rpicam-vid \
+"$RPICAM_VID_BIN" \
     --camera 0 \
     --timeout 0 \
     --width 640 \
     --height 480 \
-    --framerate 20 \
+    --framerate "$FPS" \
     --codec yuv420 \
     --flush \
     --nopreview \
+    --metadata "$METADATA_FIFO" \
+    --metadata-format txt \
     --output - \
-| ffmpeg \
+| "$FFMPEG_BIN" \
     -hide_banner \
     -loglevel warning \
     -f rawvideo \
     -pixel_format yuv420p \
     -video_size 640x480 \
-    -framerate 20 \
+    -framerate "$FPS" \
     -i pipe:0 \
     -an \
     -c:v libx264 \
@@ -27,14 +69,17 @@ rpicam-vid \
     -profile:v baseline \
     -level:v 3.0 \
     -pix_fmt yuv420p \
-    -r 20 \
-    -g 20 \
-    -keyint_min 20 \
+    -r "$FPS" \
+    -g "$FPS" \
+    -keyint_min "$FPS" \
     -sc_threshold 0 \
     -b:v 1500k \
     -maxrate 1500k \
     -bufsize 3000k \
+    -metadata "service_name=$STREAM_SESSION_ID" \
+    -metadata service_provider=bangboo \
     -mpegts_flags +resend_headers \
+    -mpegts_copyts 1 \
     -muxdelay 0 \
     -muxpreload 0 \
     -flush_packets 1 \

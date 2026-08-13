@@ -66,6 +66,32 @@ def _payload(sequence: int = 1, session_id: str = "session-one") -> dict:
     }
 
 
+def _frame_ref(*, stream_session_id="pi-camera-test", frame_id=4, video_pts=18000):
+    return {
+        "stream_session_id": stream_session_id,
+        "frame_id": frame_id,
+        "video_pts": video_pts,
+        "video_time_base_num": 1,
+        "video_time_base_den": 90000,
+    }
+
+
+def _write_frame_clock(path: Path, *, capture_monotonic=9.8):
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "stream_session_id": "pi-camera-test",
+        "fps": 20.0,
+        "video_time_base_num": 1,
+        "video_time_base_den": 90000,
+        "updated_monotonic_us": 9_900_000,
+        "frames": [{
+            "frame_id": 4,
+            "video_pts": 18000,
+            "capture_monotonic_us": round(capture_monotonic * 1_000_000),
+        }],
+    }), encoding="utf-8")
+
+
 def _receiver(tmp_path: Path, monkeypatch, **overrides) -> RemoteVisionReceiver:
     monkeypatch.setenv("BANGBOO_VISION_TOKEN", "correct-secret")
     config = {
@@ -151,6 +177,21 @@ def test_receiver_switches_sessions_and_rejects_retired_session_replay(tmp_path,
     assert captured.value.error == "retired_session"
     assert captured.value.details["last_sequence"] == 7
     assert receiver.latest()["session_id"] == "second"
+
+
+def test_receiver_accepts_and_strictly_validates_optional_video_frame_reference(
+    tmp_path, monkeypatch
+):
+    receiver = _receiver(tmp_path, monkeypatch)
+    payload = _payload()
+    payload["frame_ref"] = _frame_ref()
+    receiver.accept(payload)
+    assert receiver.latest()["frame_ref"] == _frame_ref()
+
+    invalid = _payload(2)
+    invalid["frame_ref"] = {**_frame_ref(), "unexpected": 1}
+    with pytest.raises(RemoteVisionError, match="unknown_field"):
+        receiver.accept(invalid)
 
 
 def test_receiver_normalizes_unknown_enums_and_neutralizes_contradictions(tmp_path, monkeypatch):
@@ -269,6 +310,62 @@ def test_remote_input_uses_pi_monotonic_ttl_and_returns_safe_stale_line(tmp_path
     assert rebooted["meta"]["status"] == "remote_stale"
 
 
+def test_remote_input_resolves_returned_pts_to_pi_capture_monotonic(tmp_path, monkeypatch):
+    clock_path = tmp_path / "video_frame_clock.json"
+    _write_frame_clock(clock_path, capture_monotonic=9.8)
+    receiver = _receiver(tmp_path, monkeypatch)
+    payload = _payload()
+    payload["frame_ref"] = _frame_ref()
+    receiver.accept(payload, received_at=100.0, received_monotonic=10.0)
+    adapter = RemoteVisionInput({
+        "snapshot": str(tmp_path / "remote_vision_snapshot.json"),
+        "vision_ttl_seconds": 0.5,
+        "allowed_source": "orin",
+        "frame_clock_snapshot": str(clock_path),
+        "frame_timestamp_max_age_seconds": 0.75,
+        "require_frame_timestamp": True,
+    })
+
+    state = adapter.read(10.1)
+    assert state["frame_monotonic_at"] == 9.8
+    assert state["frame_timestamp_exact"] is True
+    assert state["meta"]["monotonic_at"] == 10.0
+    assert state["meta"]["frame_timestamp_source"] == "pi_video_frame_clock"
+    assert state["meta"]["frame_capture_age_seconds"] == 0.3
+
+
+def test_remote_input_rejects_missing_mismatched_or_stale_required_frame_timestamp(
+    tmp_path, monkeypatch
+):
+    clock_path = tmp_path / "video_frame_clock.json"
+    _write_frame_clock(clock_path, capture_monotonic=9.8)
+    receiver = _receiver(tmp_path, monkeypatch)
+    receiver.accept(_payload(), received_at=100.0, received_monotonic=10.0)
+    config = {
+        "snapshot": str(tmp_path / "remote_vision_snapshot.json"),
+        "vision_ttl_seconds": 0.5,
+        "allowed_source": "orin",
+        "frame_clock_snapshot": str(clock_path),
+        "frame_timestamp_max_age_seconds": 0.75,
+        "require_frame_timestamp": True,
+    }
+    missing = RemoteVisionInput(config).read(10.1)
+    assert missing["meta"]["status"] == "remote_stale"
+    assert missing["meta"]["frame_timestamp_error"] == "frame_reference_missing"
+
+    payload = _payload(2)
+    payload["frame_ref"] = _frame_ref(stream_session_id="old-stream")
+    receiver.accept(payload, received_at=100.1, received_monotonic=10.1)
+    mismatched = RemoteVisionInput(config).read(10.2)
+    assert mismatched["meta"]["frame_timestamp_error"] == "stream_session_mismatch"
+
+    payload = _payload(3)
+    payload["frame_ref"] = _frame_ref()
+    receiver.accept(payload, received_at=101.0, received_monotonic=11.0)
+    stale = RemoteVisionInput(config).read(11.1)
+    assert stale["meta"]["frame_timestamp_error"] == "capture_timestamp_stale"
+
+
 def test_remote_and_local_camera_authorities_conflict_but_no_camera_override_is_valid():
     config = load_config(CONFIG)
     config["remote_vision_input"]["enabled"] = True
@@ -278,6 +375,10 @@ def test_remote_and_local_camera_authorities_conflict_but_no_camera_override_is_
     result = with_runtime_overrides(config, no_camera=True)
     assert result["remote_vision_input"]["enabled"] is True
     assert result["camera"]["enabled"] is False
+    assert result["remote_vision_input"]["frame_clock_socket"].endswith(
+        "/Agent/runtime/video_frame_clock.sock"
+    )
+    assert result["remote_vision_input"]["frame_clock_history_seconds"] == 8.0
 
 
 def test_coordinator_uses_remote_snapshot_as_the_only_b_line(tmp_path, monkeypatch):

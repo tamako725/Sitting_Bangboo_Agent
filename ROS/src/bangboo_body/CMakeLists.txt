@@ -20,6 +20,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/BodyMotorCommand.msg"
   "msg/BodyMotorControl.msg"
   "msg/BodyMotorState.msg"
+  "msg/BodyHeadPose.msg"
   DEPENDENCIES builtin_interfaces std_msgs
 )
 

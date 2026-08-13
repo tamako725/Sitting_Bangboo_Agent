@@ -892,6 +892,11 @@ def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
     assert config["face_tracking"]["max_pitch_speed_degrees_per_second"] == 30.0
     assert config["face_tracking"]["max_yaw_degrees"] == 20.0
     assert config["face_tracking"]["max_blended_yaw_degrees"] == 20.0
+    assert config["face_tracking"]["actual_pose_feedback_enabled"] is True
+    assert config["face_tracking"]["actual_pose_topic"] == \
+        "/body_control/actual_head_pose"
+    assert config["face_tracking"]["actual_pose_history_seconds"] == 5.0
+    assert config["face_tracking"]["require_actual_pose_when_hardware"] is True
 
 
 def test_gaze_ros_stream_republishes_current_and_zero_offsets():

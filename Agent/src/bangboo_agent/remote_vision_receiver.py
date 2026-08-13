@@ -13,9 +13,10 @@ from typing import Any
 from .state_io import atomic_write_json
 
 
-_TOP_LEVEL_FIELDS = {
+_TOP_LEVEL_REQUIRED_FIELDS = {
     "source", "session_id", "sequence", "captured_at", "monotonic_at", "state",
 }
+_TOP_LEVEL_FIELDS = _TOP_LEVEL_REQUIRED_FIELDS | {"frame_ref"}
 _STATE_FIELDS = {
     "person_present",
     "primary_user_detected",
@@ -54,6 +55,13 @@ _IDENTITY_FIELDS = {
     "stale",
 }
 _STATE_META_FIELDS = {"status", "recognizer", "frame_id", "inference_ms"}
+_FRAME_REF_FIELDS = {
+    "stream_session_id",
+    "frame_id",
+    "video_pts",
+    "video_time_base_num",
+    "video_time_base_den",
+}
 
 
 class RemoteVisionError(ValueError):
@@ -100,6 +108,22 @@ def _number(
     return result
 
 
+def _integer(
+    value: Any,
+    name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RemoteVisionError(400, "invalid_field", field=name)
+    if minimum is not None and value < minimum:
+        raise RemoteVisionError(400, "invalid_field", field=name)
+    if maximum is not None and value > maximum:
+        raise RemoteVisionError(400, "invalid_field", field=name)
+    return value
+
+
 def _enum(value: Any, name: str, allowed: set[str], fallback: str) -> str:
     if not isinstance(value, str):
         raise RemoteVisionError(400, "invalid_field", field=name)
@@ -132,6 +156,41 @@ def _reject_unknown(value: dict, allowed: set[str], name: str) -> None:
     unknown = sorted(set(value) - allowed)
     if unknown:
         raise RemoteVisionError(400, "unknown_field", field=f"{name}.{unknown[0]}")
+
+
+def _sanitize_frame_ref(value: Any) -> dict | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise RemoteVisionError(400, "invalid_field", field="frame_ref")
+    _reject_unknown(value, _FRAME_REF_FIELDS, "frame_ref")
+    required = {"stream_session_id", "frame_id", "video_pts"}
+    if not required <= value.keys():
+        missing = sorted(required - value.keys())[0]
+        raise RemoteVisionError(400, "missing_field", field=f"frame_ref.{missing}")
+    return {
+        "stream_session_id": _plain_string(
+            value["stream_session_id"], "frame_ref.stream_session_id", maximum=128
+        ),
+        "frame_id": _integer(
+            value["frame_id"], "frame_ref.frame_id", minimum=0
+        ),
+        "video_pts": _integer(
+            value["video_pts"], "frame_ref.video_pts", minimum=0
+        ),
+        "video_time_base_num": _integer(
+            value.get("video_time_base_num", 1),
+            "frame_ref.video_time_base_num",
+            minimum=1,
+            maximum=1_000_000,
+        ),
+        "video_time_base_den": _integer(
+            value.get("video_time_base_den", 90_000),
+            "frame_ref.video_time_base_den",
+            minimum=1,
+            maximum=1_000_000_000,
+        ),
+    }
 
 
 def _optional_text(value: Any, name: str, maximum: int = 128) -> str | None:
@@ -387,7 +446,7 @@ class RemoteVisionReceiver:
         if not isinstance(payload, dict):
             raise RemoteVisionError(400, "invalid_payload")
         _reject_unknown(payload, _TOP_LEVEL_FIELDS, "payload")
-        missing = sorted(_TOP_LEVEL_FIELDS - payload.keys())
+        missing = sorted(_TOP_LEVEL_REQUIRED_FIELDS - payload.keys())
         if missing:
             raise RemoteVisionError(400, "missing_field", field=missing[0])
         source = _plain_string(payload["source"], "source", maximum=64)
@@ -399,6 +458,7 @@ class RemoteVisionReceiver:
             raise RemoteVisionError(400, "invalid_field", field="sequence")
         captured_at = _number(payload["captured_at"], "captured_at", minimum=0.0)
         remote_monotonic = _number(payload["monotonic_at"], "monotonic_at", minimum=0.0)
+        frame_ref = _sanitize_frame_ref(payload.get("frame_ref"))
         state = _sanitize_state(payload["state"])
         wall_now = time.time() if received_at is None else _number(received_at, "received_at")
         monotonic_now = (
@@ -441,6 +501,7 @@ class RemoteVisionReceiver:
                 "sequence": sequence,
                 "captured_at": captured_at,
                 "remote_monotonic_at": remote_monotonic,
+                "frame_ref": frame_ref,
                 "received_at": wall_now,
                 "received_monotonic": monotonic_now,
                 "transport_age_ms": (

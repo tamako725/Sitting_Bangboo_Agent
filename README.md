@@ -5,6 +5,22 @@
 MAX98357A 真机音频的独占播放、DMA 自动恢复和 systemd 部署见
 [MAX98357A_AUDIO.md](MAX98357A_AUDIO.md)。
 
+## 当前分支更新（2026-08-14）
+
+- 远程视觉改为端到端帧引用：Pi记录相机`SensorTimestamp`与MPEG-TS PTS的对应关系，
+  Orin随推理结果原样返回`frame_ref`，Agent据此恢复画面真实采集时刻。帧历史通过非阻塞
+  Unix数据报只保存在内存中，不再为每一帧重写完整JSON文件。
+- 人脸跟踪完成第二阶段延迟补偿：`body_control_node`发布带Pi单调时钟的DM三轴实际姿态，
+  Agent保留5秒反馈历史，并在画面采集时刻对相邻反馈插值。真机模式下时间戳、会话或
+  实际姿态无法可靠匹配时会拒绝该次视觉更新，避免用推理返回时的错误头姿计算人脸方位。
+- 真机DM参数与保护已按测试结果更新：跟踪误差失能阈值为40°；Yaw采用
+  `Kp=9.6`、`Kd=0.3`和两个方向各`0.10 N·m`的对称摩擦前馈；Pitch采用
+  `Kp=8.0`、`Kd=0.3`，并保留后仰区域重力补偿。
+- `motor_sine_test.py`增加固定中心及ABAB对比测试和更完整的命令、反馈、误差与时序日志，
+  用于区分小幅卡顿中的控制参数、摩擦、插值和通信因素。
+- 视频服务安装支持`--no-restart`，`start_all.sh hardware`会检查并切换旧版帧时钟链路，
+  同时收紧重复ROS进程检测，减少旧节点残留造成的重复真机实例误判。
+
 ## 目录
 
 | 目录 | 用途 |
@@ -135,8 +151,13 @@ npm run build
 ### 1. Pi到Orin视频UDP桥
 
 树莓派上的 `bangboo-video-stream.service` 独占CSI摄像头，执行链为
-`rpicam-vid → ffmpeg/libx264 → MPEG-TS/UDP`，参数固定为640×480、20 FPS、
+`rpicam-vid → 帧时钟记录器 → ffmpeg/libx264 → MPEG-TS/UDP`，参数固定为640×480、20 FPS、
 `pkt_size=1316`，目标为 `192.168.50.1:5000`。
+
+帧时钟记录器不修改图像字节。每次视频流启动都会生成新的MPEG-TS service/session ID，
+并在编码前记录每帧PTS对应的Pi单调时钟，供Orin回传推理结果后恢复拍摄时头部姿态。
+Orin接入协议和严格测试步骤见
+`Agent/tools/REMOTE_VISION_FRAME_TIMESTAMP.md`。
 
 首次部署先安装仓库内已验证的脚本和user service：
 

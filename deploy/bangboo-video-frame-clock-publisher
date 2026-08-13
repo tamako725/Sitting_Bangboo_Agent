@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Publish rpicam per-frame capture times without touching video bytes."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+import time
+
+
+MAGIC = b"BFC2"
+VERSION = 2
+FLAG_SENSOR_TIMESTAMP = 1
+HEADER = struct.Struct("!4sBBHIIQQQ")
+MAX_SESSION_BYTES = 128
+TIME_BASE_NUM = 1
+TIME_BASE_DEN = 90_000
+
+
+def _arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Convert rpicam txt metadata to non-blocking frame-clock datagrams"
+    )
+    parser.add_argument("--fps", type=float, required=True)
+    parser.add_argument("--socket", required=True, dest="socket_path")
+    parser.add_argument("--stream-session-id", required=True)
+    parser.add_argument("--diagnostics")
+    parser.add_argument(
+        "--capture-offset-us",
+        type=int,
+        default=0,
+        help="optional calibrated offset added to SensorTimestamp (default: 0)",
+    )
+    return parser.parse_args()
+
+
+def _encode(
+    session: bytes,
+    frame_id: int,
+    video_pts: int,
+    capture_monotonic_ns: int,
+) -> bytes:
+    return HEADER.pack(
+        MAGIC,
+        VERSION,
+        len(session),
+        FLAG_SENSOR_TIMESTAMP,
+        TIME_BASE_NUM,
+        TIME_BASE_DEN,
+        frame_id,
+        video_pts,
+        capture_monotonic_ns,
+    ) + session
+
+
+def _sensor_to_monotonic_ns(sensor_timestamp_ns: int) -> int:
+    # libcamera SensorTimestamp uses CLOCK_BOOTTIME. Sample the two clocks
+    # around one another so scheduling delay contributes at most half of the
+    # very small sampling interval.
+    monotonic_before = time.monotonic_ns()
+    boottime_now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    monotonic_after = time.monotonic_ns()
+    boottime_minus_monotonic = boottime_now - (
+        (monotonic_before + monotonic_after) // 2
+    )
+    return sensor_timestamp_ns - boottime_minus_monotonic
+
+
+def _write_diagnostics(path: Path, state: dict) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    data = json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n"
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(data)
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _parse_record(lines: list[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for raw_line in lines:
+        key, separator, value = raw_line.partition("=")
+        if separator:
+            result[key.strip()] = value.strip()
+    return result
+
+
+def main() -> int:
+    args = _arguments()
+    if not (args.fps > 0.0):
+        raise SystemExit("--fps must be positive")
+    session = args.stream_session_id.encode("utf-8")
+    if not session or len(session) > MAX_SESSION_BYTES:
+        raise SystemExit("--stream-session-id must contain 1..128 UTF-8 bytes")
+
+    destination = str(Path(args.socket_path))
+    diagnostic_path = Path(args.diagnostics) if args.diagnostics else None
+    if diagnostic_path is not None:
+        diagnostic_path.parent.mkdir(parents=True, exist_ok=True)
+    sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    sender.setblocking(False)
+
+    frame_id = 0
+    records = 0
+    invalid_metadata = 0
+    socket_sent = 0
+    socket_dropped = 0
+    diagnostic_errors = 0
+    previous_capture_ns: int | None = None
+    maximum_capture_gap_ms = 0.0
+    long_capture_gaps = 0
+    last_diagnostic_at = 0.0
+    latest: dict = {}
+
+    def publish(raw_lines: list[str]) -> None:
+        nonlocal frame_id, records, invalid_metadata
+        nonlocal socket_sent, socket_dropped, previous_capture_ns
+        nonlocal maximum_capture_gap_ms, long_capture_gaps, latest
+        record_id = frame_id
+        frame_id += 1
+        records += 1
+        values = _parse_record(raw_lines)
+        try:
+            sensor_timestamp_ns = int(values["SensorTimestamp"])
+            capture_ns = _sensor_to_monotonic_ns(sensor_timestamp_ns)
+            capture_ns += int(args.capture_offset_us) * 1_000
+            if capture_ns < 1:
+                raise ValueError("non-positive converted timestamp")
+        except (KeyError, TypeError, ValueError, OverflowError):
+            invalid_metadata += 1
+            latest = {"frame_id": record_id, "valid": False}
+            return
+
+        video_pts = round(record_id * TIME_BASE_DEN / args.fps)
+        payload = _encode(session, record_id, video_pts, capture_ns)
+        try:
+            sender.sendto(payload, destination)
+            socket_sent += 1
+        except OSError:
+            # Timestamp delivery is deliberately lossy: a missing/restarting
+            # Agent must never back-pressure rpicam or the live video stream.
+            socket_dropped += 1
+
+        if previous_capture_ns is not None:
+            gap_ms = (capture_ns - previous_capture_ns) / 1_000_000.0
+            maximum_capture_gap_ms = max(maximum_capture_gap_ms, gap_ms)
+            if gap_ms > (1_500.0 / args.fps):
+                long_capture_gaps += 1
+        previous_capture_ns = capture_ns
+        latest = {
+            "frame_id": record_id,
+            "video_pts": video_pts,
+            "sensor_timestamp_ns": sensor_timestamp_ns,
+            "capture_monotonic_ns": capture_ns,
+            "exposure_time_us": values.get("ExposureTime"),
+            "valid": True,
+        }
+
+    def diagnostics(final: bool = False) -> None:
+        nonlocal diagnostic_errors, last_diagnostic_at
+        if diagnostic_path is None:
+            return
+        now = time.monotonic()
+        if not final and now - last_diagnostic_at < 1.0:
+            return
+        last_diagnostic_at = now
+        state = {
+            "schema_version": 2,
+            "transport": "unix_datagram",
+            "timestamp_source": "libcamera_sensor_timestamp",
+            "stream_session_id": args.stream_session_id,
+            "fps": args.fps,
+            "video_time_base_num": TIME_BASE_NUM,
+            "video_time_base_den": TIME_BASE_DEN,
+            "records": records,
+            "invalid_metadata": invalid_metadata,
+            "socket_sent": socket_sent,
+            "socket_dropped": socket_dropped,
+            "maximum_capture_gap_ms": maximum_capture_gap_ms,
+            "long_capture_gaps": long_capture_gaps,
+            "diagnostic_errors": diagnostic_errors,
+            "latest": latest,
+            "updated_monotonic_at": now,
+            "final": final,
+        }
+        try:
+            _write_diagnostics(diagnostic_path, state)
+        except OSError:
+            diagnostic_errors += 1
+
+    pending: list[str] = []
+    try:
+        for line in sys.stdin:
+            stripped = line.strip()
+            if stripped:
+                pending.append(stripped)
+                continue
+            if pending:
+                publish(pending)
+                pending.clear()
+                diagnostics()
+        if pending:
+            publish(pending)
+        diagnostics(final=True)
+    finally:
+        sender.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

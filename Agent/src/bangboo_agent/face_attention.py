@@ -34,7 +34,7 @@ M1_TAIL_FULL_FRACTION = 0.90
 FACE_LOCK_WINDOW_MARGIN_FRAMES = 12.0
 # Perception is accepted for at most 0.75 seconds by default. Keeping a longer
 # command history lets us reconstruct the head pose at the camera capture time.
-COMMAND_POSE_HISTORY_SECONDS = 2.0
+DEFAULT_COMMAND_POSE_HISTORY_SECONDS = 5.0
 ENVIRONMENT_GAZE_ACTION_CODES = frozenset(
     {
         *(f"M1U{u}I{i}E{e}" for u in range(2) for i in range(2) for e in range(2)),
@@ -817,6 +817,15 @@ class FaceAttentionController:
         self.perception_ttl_seconds = max(
             0.05, float(values.get("perception_ttl_seconds", 0.75))
         )
+        self.command_pose_history_seconds = max(
+            self.perception_ttl_seconds,
+            float(
+                values.get(
+                    "command_pose_history_seconds",
+                    DEFAULT_COMMAND_POSE_HISTORY_SECONDS,
+                )
+            ),
+        )
         self.max_pitch = math.radians(
             max(0.0, float(values.get("max_pitch_degrees", 22.0)))
         )
@@ -866,6 +875,10 @@ class FaceAttentionController:
         self._capture_head_pitch = 0.0
         self._capture_head_roll = 0.0
         self._capture_head_yaw = 0.0
+        self._capture_commanded_pitch: float | None = None
+        self._capture_commanded_roll: float | None = None
+        self._capture_commanded_yaw: float | None = None
+        self._capture_pose_source = "unavailable"
         self._camera_ray_pitch = 0.0
         self._camera_ray_yaw = 0.0
         self._target_point_robot_base: np.ndarray | None = None
@@ -886,6 +899,12 @@ class FaceAttentionController:
         self._last_seen_at: float | None = None
         self._acquired_at: float | None = None
         self._latest_observation_visible = False
+        self._capture_timestamp_exact = False
+        self._capture_timestamp_source = "unavailable"
+        self._capture_monotonic_at: float | None = None
+        self._capture_age_seconds: float | None = None
+        self._capture_pose_match_status = "unavailable"
+        self._last_exact_capture_monotonic_at: float | None = None
         self._last_apply_at: float | None = None
         self._current_weight = 0.0
         self._last_code: str | None = None
@@ -916,7 +935,7 @@ class FaceAttentionController:
         else:
             self._commanded_pose_history.append(sample)
 
-        cutoff = timestamp - COMMAND_POSE_HISTORY_SECONDS
+        cutoff = timestamp - self.command_pose_history_seconds
         while (
             len(self._commanded_pose_history) > 1
             and self._commanded_pose_history[1][0] < cutoff
@@ -924,14 +943,24 @@ class FaceAttentionController:
             self._commanded_pose_history.popleft()
 
     def _commanded_pose_at(
-        self, captured_at: float
-    ) -> tuple[float, float, float]:
+        self, captured_at: float, *, strict: bool = False
+    ) -> tuple[float, float, float] | None:
         if not self._commanded_pose_history:
-            return 0.0, 0.0, 0.0
-        if captured_at <= self._commanded_pose_history[0][0]:
+            return None if strict else (0.0, 0.0, 0.0)
+        if captured_at < self._commanded_pose_history[0][0]:
+            if strict:
+                return None
             _, pitch, roll, yaw = self._commanded_pose_history[0]
             return pitch, roll, yaw
-        if captured_at >= self._commanded_pose_history[-1][0]:
+        if captured_at > self._commanded_pose_history[-1][0]:
+            if strict:
+                return None
+            _, pitch, roll, yaw = self._commanded_pose_history[-1]
+            return pitch, roll, yaw
+        if captured_at == self._commanded_pose_history[0][0]:
+            _, pitch, roll, yaw = self._commanded_pose_history[0]
+            return pitch, roll, yaw
+        if captured_at == self._commanded_pose_history[-1][0]:
             _, pitch, roll, yaw = self._commanded_pose_history[-1]
             return pitch, roll, yaw
 
@@ -958,6 +987,10 @@ class FaceAttentionController:
         self._capture_head_pitch = 0.0
         self._capture_head_roll = 0.0
         self._capture_head_yaw = 0.0
+        self._capture_commanded_pitch = None
+        self._capture_commanded_roll = None
+        self._capture_commanded_yaw = None
+        self._capture_pose_source = "unavailable"
         self._camera_ray_pitch = 0.0
         self._camera_ray_yaw = 0.0
         self._target_point_robot_base = None
@@ -971,9 +1004,22 @@ class FaceAttentionController:
         self._last_seen_at = None
         self._acquired_at = None
         self._latest_observation_visible = False
+        self._capture_timestamp_exact = False
+        self._capture_timestamp_source = "unavailable"
+        self._capture_monotonic_at = None
+        self._capture_age_seconds = None
+        self._capture_pose_match_status = "unavailable"
+        self._last_exact_capture_monotonic_at = None
         self._reset_angle_follower(float(now))
 
-    def update_from_perception(self, snapshot: dict | None, now: float) -> None:
+    def update_from_perception(
+        self,
+        snapshot: dict | None,
+        now: float,
+        *,
+        actual_pose_lookup=None,
+        require_actual_pose: bool = False,
+    ) -> None:
         if not self.enabled or not isinstance(snapshot, dict):
             return
         try:
@@ -1014,6 +1060,12 @@ class FaceAttentionController:
             return
 
         capture_meta = data.get("meta")
+        timestamp_exact = bool(data.get("frame_timestamp_exact", False))
+        timestamp_source = (
+            str(capture_meta.get("frame_timestamp_source", "pi_video_frame_clock"))
+            if isinstance(capture_meta, dict) and timestamp_exact
+            else "receive_fallback"
+        )
         capture_candidates = [data.get("frame_monotonic_at")]
         if isinstance(capture_meta, dict):
             capture_candidates.append(capture_meta.get("monotonic_at"))
@@ -1027,9 +1079,86 @@ class FaceAttentionController:
             if math.isfinite(candidate):
                 camera_captured = candidate
                 break
-        capture_head_pitch, capture_head_roll, capture_head_yaw = self._commanded_pose_at(
-            camera_captured
+        capture_age = float(now) - camera_captured
+        if timestamp_exact and (
+            capture_age < -0.05 or capture_age > self.perception_ttl_seconds
+        ):
+            self._capture_timestamp_exact = True
+            self._capture_timestamp_source = timestamp_source
+            self._capture_monotonic_at = camera_captured
+            self._capture_age_seconds = capture_age
+            self._capture_pose_match_status = "capture_time_stale"
+            return
+        if (
+            timestamp_exact
+            and self._last_exact_capture_monotonic_at is not None
+            and camera_captured <= self._last_exact_capture_monotonic_at
+        ):
+            return
+        commanded_pose = self._commanded_pose_at(
+            camera_captured, strict=timestamp_exact
         )
+        actual_match = None
+        if actual_pose_lookup is not None:
+            try:
+                actual_match = actual_pose_lookup(camera_captured)
+            except Exception:
+                actual_match = {
+                    "status": "actual_feedback_lookup_error",
+                    "pose": None,
+                }
+        actual_pose = (
+            actual_match.get("pose") if isinstance(actual_match, dict) else None
+        )
+        if actual_pose is not None:
+            try:
+                actual_pose = tuple(float(value) for value in actual_pose)
+            except (TypeError, ValueError, OverflowError):
+                actual_pose = None
+            if (
+                actual_pose is None
+                or len(actual_pose) != 3
+                or not all(math.isfinite(value) for value in actual_pose)
+            ):
+                actual_pose = None
+                actual_match = {
+                    "status": "invalid_actual_feedback_pose",
+                    "pose": None,
+                }
+        if require_actual_pose and actual_pose is None:
+            self._capture_timestamp_exact = timestamp_exact
+            self._capture_timestamp_source = timestamp_source
+            self._capture_monotonic_at = camera_captured
+            self._capture_age_seconds = capture_age
+            self._capture_pose_source = "actual_motor_feedback_unavailable"
+            self._capture_pose_match_status = (
+                str(actual_match.get("status"))
+                if isinstance(actual_match, dict)
+                else "actual_feedback_provider_unavailable"
+            )
+            return
+        if actual_pose is not None:
+            capture_pose = actual_pose
+            self._capture_pose_source = "actual_motor_feedback"
+            pose_match_status = str(
+                actual_match.get("status", "interpolated_actual_feedback")
+            )
+        else:
+            capture_pose = commanded_pose
+            self._capture_pose_source = "commanded_output"
+            pose_match_status = (
+                "interpolated_exact"
+                if timestamp_exact
+                else "receive_time_fallback"
+            )
+        if capture_pose is None:
+            self._capture_timestamp_exact = timestamp_exact
+            self._capture_timestamp_source = timestamp_source
+            self._capture_monotonic_at = camera_captured
+            self._capture_age_seconds = capture_age
+            self._capture_pose_match_status = "outside_command_history"
+            return
+        capture_head_pitch, capture_head_roll, capture_head_yaw = capture_pose
         target_point = face_target_point(
             azimuth=camera_ray_yaw,
             elevation=camera_ray_pitch,
@@ -1116,6 +1245,16 @@ class FaceAttentionController:
         self._capture_head_pitch = capture_head_pitch
         self._capture_head_roll = capture_head_roll
         self._capture_head_yaw = capture_head_yaw
+        if commanded_pose is not None:
+            (
+                self._capture_commanded_pitch,
+                self._capture_commanded_roll,
+                self._capture_commanded_yaw,
+            ) = commanded_pose
+        else:
+            self._capture_commanded_pitch = None
+            self._capture_commanded_roll = None
+            self._capture_commanded_yaw = None
         self._camera_ray_pitch = camera_ray_pitch
         self._camera_ray_yaw = camera_ray_yaw
         self._target_point_robot_base = target_point
@@ -1126,6 +1265,13 @@ class FaceAttentionController:
         self._last_seen_at = float(now)
         self._track_id = track_id
         self._latest_observation_visible = True
+        self._capture_timestamp_exact = timestamp_exact
+        self._capture_timestamp_source = timestamp_source
+        self._capture_monotonic_at = camera_captured
+        self._capture_age_seconds = max(0.0, capture_age)
+        self._capture_pose_match_status = pose_match_status
+        if timestamp_exact:
+            self._last_exact_capture_monotonic_at = camera_captured
 
     def _target_gain(self, now: float) -> tuple[float, str]:
         if not self.enabled or not self._spatial_anchor_valid:
@@ -1600,11 +1746,28 @@ class FaceAttentionController:
                 math.degrees(blended_yaw_before_limit), 4
             ),
             "target_track_id": self._track_id,
+            "command_pose_history_seconds": round(
+                self.command_pose_history_seconds, 3
+            ),
+            "capture_timestamp_exact": self._capture_timestamp_exact,
+            "capture_timestamp_source": self._capture_timestamp_source,
+            "capture_monotonic_at": self._capture_monotonic_at,
+            "capture_age_seconds": (
+                round(self._capture_age_seconds, 6)
+                if self._capture_age_seconds is not None
+                else None
+            ),
+            "capture_pose_match_status": self._capture_pose_match_status,
+            "capture_pose_source": self._capture_pose_source,
             "camera_coordinate_frame": self.camera_coordinate_frame,
             "anchor_coordinate_frame": (
                 "robot_base_screen_aim"
                 if self.camera_coordinate_frame == "fixed_robot_base"
-                else "robot_base_commanded_angles"
+                else (
+                    "robot_base_actual_motor_angles"
+                    if self._capture_pose_source == "actual_motor_feedback"
+                    else "robot_base_commanded_angles"
+                )
             ),
             "spatial_anchor_valid": self._spatial_anchor_valid,
             "target_point_robot_base_m": (
@@ -1639,6 +1802,45 @@ class FaceAttentionController:
             ),
             "capture_head_yaw_degrees": round(
                 math.degrees(self._capture_head_yaw), 4
+            ),
+            "capture_commanded_pitch_degrees": (
+                round(math.degrees(self._capture_commanded_pitch), 4)
+                if self._capture_commanded_pitch is not None
+                else None
+            ),
+            "capture_commanded_roll_degrees": (
+                round(math.degrees(self._capture_commanded_roll), 4)
+                if self._capture_commanded_roll is not None
+                else None
+            ),
+            "capture_commanded_yaw_degrees": (
+                round(math.degrees(self._capture_commanded_yaw), 4)
+                if self._capture_commanded_yaw is not None
+                else None
+            ),
+            "capture_actual_minus_command_pitch_degrees": (
+                round(math.degrees(
+                    self._capture_head_pitch - self._capture_commanded_pitch
+                ), 4)
+                if self._capture_pose_source == "actual_motor_feedback"
+                and self._capture_commanded_pitch is not None
+                else None
+            ),
+            "capture_actual_minus_command_roll_degrees": (
+                round(math.degrees(
+                    self._capture_head_roll - self._capture_commanded_roll
+                ), 4)
+                if self._capture_pose_source == "actual_motor_feedback"
+                and self._capture_commanded_roll is not None
+                else None
+            ),
+            "capture_actual_minus_command_yaw_degrees": (
+                round(math.degrees(
+                    self._capture_head_yaw - self._capture_commanded_yaw
+                ), 4)
+                if self._capture_pose_source == "actual_motor_feedback"
+                and self._capture_commanded_yaw is not None
+                else None
             ),
             "camera_ray_pitch_error_degrees": round(
                 math.degrees(self._camera_ray_pitch), 4

@@ -5,9 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=BANGBOO_VIDEO_FRAME_CLOCK_SOCKET=%h/Desktop/Sitting_Bangboo_Agent/Agent/runtime/video_frame_clock.sock
 ExecStart=%h/.local/bin/bangboo-video-stream
 Restart=always
 RestartSec=2
+UMask=0077
 
 [Install]
 WantedBy=default.target

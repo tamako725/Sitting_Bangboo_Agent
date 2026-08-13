@@ -24,6 +24,15 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
         remote["snapshot"] = str(
             (root / snapshot).resolve() if not snapshot.is_absolute() else snapshot.resolve()
         )
+        for field in ("frame_clock_socket", "frame_clock_snapshot"):
+            clock_value = remote.get(field)
+            if clock_value:
+                clock_path = Path(clock_value).expanduser()
+                remote[field] = str(
+                    (root / clock_path).resolve()
+                    if not clock_path.is_absolute()
+                    else clock_path.resolve()
+                )
     remote_audio = config.get("remote_audio_input")
     if remote_audio is not None:
         snapshot = Path(remote_audio["snapshot"]).expanduser()
@@ -63,6 +72,11 @@ def validate_runtime_config(config: dict) -> None:
         ttl = float(remote.get("vision_ttl_seconds", 0.5))
         maximum = int(remote.get("max_body_bytes", 262144))
         retired = int(remote.get("retired_session_cache", 8))
+        frame_age = float(remote.get("frame_timestamp_max_age_seconds", 0.75))
+        future_tolerance = float(
+            remote.get("frame_timestamp_future_tolerance_seconds", 0.05)
+        )
+        clock_history = float(remote.get("frame_clock_history_seconds", 8.0))
         if not math.isfinite(ttl) or ttl <= 0.0:
             raise ValueError("remote_vision_input.vision_ttl_seconds must be positive")
         if maximum < 1 or maximum > 16 * 1024 * 1024:
@@ -72,6 +86,50 @@ def validate_runtime_config(config: dict) -> None:
         if retired < 1 or retired > 1024:
             raise ValueError(
                 "remote_vision_input.retired_session_cache must be between 1 and 1024"
+            )
+        if not math.isfinite(frame_age) or frame_age <= 0.0:
+            raise ValueError(
+                "remote_vision_input.frame_timestamp_max_age_seconds must be positive"
+            )
+        if not math.isfinite(future_tolerance) or future_tolerance < 0.0:
+            raise ValueError(
+                "remote_vision_input.frame_timestamp_future_tolerance_seconds must be non-negative"
+            )
+        if not math.isfinite(clock_history) or clock_history <= 0.0:
+            raise ValueError(
+                "remote_vision_input.frame_clock_history_seconds must be positive"
+            )
+        if bool(remote.get("require_frame_timestamp", False)) and not (
+            remote.get("frame_clock_socket") or remote.get("frame_clock_snapshot")
+        ):
+            raise ValueError(
+                "remote_vision_input requires frame_clock_socket when frame timestamps are required"
+            )
+    face_tracking = config.get("face_tracking", {})
+    if bool(face_tracking.get("actual_pose_feedback_enabled", False)):
+        history_seconds = float(
+            face_tracking.get("actual_pose_history_seconds", 5.0)
+        )
+        interpolation_gap = float(
+            face_tracking.get("actual_pose_max_interpolation_gap_seconds", 0.05)
+        )
+        clock_tolerance = float(
+            face_tracking.get("actual_pose_clock_tolerance_seconds", 1.0)
+        )
+        topic = str(face_tracking.get("actual_pose_topic", ""))
+        if not topic.startswith("/"):
+            raise ValueError("face_tracking.actual_pose_topic must be absolute")
+        if not math.isfinite(history_seconds) or history_seconds <= 0.0:
+            raise ValueError(
+                "face_tracking.actual_pose_history_seconds must be positive"
+            )
+        if not math.isfinite(interpolation_gap) or interpolation_gap <= 0.0:
+            raise ValueError(
+                "face_tracking.actual_pose_max_interpolation_gap_seconds must be positive"
+            )
+        if not math.isfinite(clock_tolerance) or clock_tolerance <= 0.0:
+            raise ValueError(
+                "face_tracking.actual_pose_clock_tolerance_seconds must be positive"
             )
     remote_audio = config.get("remote_audio_input", {})
     remote_audio_enabled = bool(remote_audio.get("enabled", False))
