@@ -1,0 +1,34 @@
+[Unit]
+Description=Bangboo complete hardware project with startup self-check
+Documentation=file:/home/onana/Desktop/Sitting_Bangboo_Agent/DEPLOY_RASPBERRY_PI.md
+Requires=bangboo-can0.service
+After=bangboo-can0.service network-online.target graphical.target user@1000.service
+Wants=network-online.target graphical.target user@1000.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=onana
+Group=onana
+SupplementaryGroups=dialout video plugdev
+WorkingDirectory=/home/onana/Desktop/Sitting_Bangboo_Agent
+Environment=HOME=/home/onana
+Environment=USER=onana
+Environment=LOGNAME=onana
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStartPre=/home/onana/Desktop/Sitting_Bangboo_Agent/deploy/bangboo_boot_preflight.sh
+ExecStart=/home/onana/Desktop/Sitting_Bangboo_Agent/start_all.sh hardware
+ExecStop=/home/onana/Desktop/Sitting_Bangboo_Agent/stop_all.sh
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=45
+KillMode=control-group
+# Allow only explicitly configured worker threads to select real-time
+# scheduling. Agent, simulation, ROS executors and logging remain SCHED_OTHER.
+LimitRTPRIO=80
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=graphical.target

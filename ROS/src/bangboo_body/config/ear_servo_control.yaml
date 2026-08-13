@@ -4,17 +4,42 @@ ear_servo_control_node:
     # successfully exchanges feedback with the four ear servos.
     port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B79030534-if00
     baud_rate: 1000000
+    # Keep 15 ms for startup/configuration transactions, which are outside the
+    # 50 Hz real-time loop.
     serial_timeout_ms: 15
+    # Runtime feedback uses the tested 10 ms deadline. On the first missed read,
+    # freeze the trajectory and retransmit the last safety-checked current for
+    # continuity. Retry on the next 20 ms cycle; the second consecutive miss
+    # commands zero current, and later misses keep commanding zero.
+    runtime_feedback_timeout_ms: 10
+    serial_zero_current_after_failures: 2
     # Freeze at the last reliable feedback position while retrying the bus.
     # Only a continuous five-second communication loss latches the disable protection.
     serial_loss_disable_seconds: 5.0
+    # A serial-loss safety disable may recover automatically only while all three
+    # DM axes remain online, enabled, and publish fresh feedback. Mechanical
+    # safety faults such as position-limit violations still require manual reset.
+    auto_recovery_enabled: true
+    dm_state_topic: /body_motors/state
+    dm_feedback_timeout_seconds: 1.0
+    # Retry the ear signal board every two seconds. After communication returns,
+    # start at measured ear positions and use minimum-jerk homing before Agent resumes.
+    auto_recovery_retry_seconds: 2.0
+    auto_recovery_home_duration_seconds: 3.0
     control_rate_hz: 50.0
+    control_fifo_priority: 60
     # Isolated test topics: the Agent publishes /ear_servo/target and cannot arm this node.
     target_topic: /ear_servo/test_target
     command_topic: /ear_servo/test_command
     status_topic: /ear_servo/test_status
     open_control_terminal: false
+    # Status reads the real-time state double buffer and never blocks control.
     status_period_ms: 20
+    # The isolated latency-test launch overrides this to true. Samples are kept
+    # in memory and written once when the node exits, avoiding per-cycle log I/O.
+    latency_recording_enabled: false
+    latency_csv_path: /tmp/ear_servo_latency.csv
+    latency_max_samples: 200000
     print_torque_feedback: true
     torque_report_period_ms: 1000
     # Keep high-rate q/v targets and position status off the INFO path. Aggregate
@@ -41,8 +66,12 @@ ear_servo_control_node:
     startup_home_speed_tolerance_deg_s: 10.0
     # Stop applying outward current 3 degrees before each calibrated boundary.
     limit_margin_deg: 3.0
-    # Permit up to 30 raw encoder counts beyond calibrated bounds before faulting.
+    # A crossing of a calibrated endpoint first commands only that axis back into
+    # the safe range. It faults only if it exceeds this hard slack or cannot return.
     position_slack: 30
+    limit_recovery_margin_deg: 3.0
+    limit_recovery_timeout_seconds: 0.7
+    limit_recovery_current_raw: 250
     enable_position_limit_protection: true
     restore_position_mode: true
     # HLS3606 current-mode peak ceiling. HLS current raw values are interpreted as mA.
@@ -53,6 +82,21 @@ ear_servo_control_node:
     overcurrent_threshold_raw: 350
     overcurrent_duration_seconds: 1.0
     overcurrent_limit_raw: 350
+    # A much larger sustained current is a per-axis fault, not a whole-ear stop.
+    enable_hard_overcurrent_protection: true
+    hard_overcurrent_threshold_raw: 700
+    hard_overcurrent_duration_seconds: 0.25
+    # 70C is the requested thermal derating threshold. At 75C the affected axis
+    # holds its measured position with lower current; at 78C only that axis releases.
+    enable_temperature_protection: true
+    temperature_derate_c: 70
+    temperature_derate_current_raw: 350
+    temperature_hold_c: 75
+    temperature_hold_current_raw: 200
+    temperature_disable_c: 78
+    # Resume from thermal hold only after cooling below 65C for 30 seconds.
+    temperature_resume_c: 65
+    temperature_resume_hold_seconds: 30.0
     # Startup homing and its automatic retry use the same 900 mA peak ceiling.
     startup_home_max_current_raw: 900
     startup_home_retry_max_current_raw: 900

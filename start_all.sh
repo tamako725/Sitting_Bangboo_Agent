@@ -9,18 +9,46 @@ fi
 
 # The complete launcher is the only owner of the Agent process. Retire the
 # legacy user service before checking the project lock so its Restart=always
-# policy cannot race this launch or leave a disabled-input Agent behind.
-if systemctl --user is-enabled --quiet bangboo-agent.service 2>/dev/null; then
-  echo "正在禁用旧 bangboo-agent.service；Agent 由 start_all.sh 统一管理。"
-  systemctl --user disable --now bangboo-agent.service
-elif systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
-  echo "正在停止旧 bangboo-agent.service；Agent 由 start_all.sh 统一管理。"
-  systemctl --user stop bangboo-agent.service
-fi
-if systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+# policy cannot race this launch or leave a duplicate Agent behind. Do not
+# wait for the legacy unit's 90-second TimeoutStopSec: its supervisor can
+# restart children while systemd is trying to stop it.
+retire_legacy_agent_service() {
+  local attempt
+
+  if systemctl --user is-enabled --quiet bangboo-agent.service 2>/dev/null; then
+    echo "正在禁用旧 bangboo-agent.service；Agent 由 start_all.sh 统一管理。"
+    systemctl --user disable bangboo-agent.service
+  elif systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+    echo "正在停止旧 bangboo-agent.service；Agent 由 start_all.sh 统一管理。"
+  else
+    return 0
+  fi
+
+  systemctl --user stop --no-block bangboo-agent.service || true
+  for attempt in {1..50}; do
+    if ! systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+      systemctl --user reset-failed bangboo-agent.service 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  echo "旧 bangboo-agent.service 在5秒内未停止，正在清理其残留进程。" >&2
+  systemctl --user kill --kill-whom=all --signal=SIGKILL bangboo-agent.service \
+    2>/dev/null || true
+  for attempt in {1..20}; do
+    if ! systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+      systemctl --user reset-failed bangboo-agent.service 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.1
+  done
+
   echo "bangboo-agent.service 未能停止，拒绝启动重复 Agent。" >&2
-  exit 1
-fi
+  return 1
+}
+
+retire_legacy_agent_service
 
 # Load the shared remote-audio token automatically for the Agent API. An
 # already-exported value wins, which keeps temporary/operator overrides
@@ -98,6 +126,18 @@ done
 set -u
 mkdir -p "$ROOT/runtime/logs" "$ROOT/runtime/pids"
 
+if [[ "$MODE" == "hardware" ]]; then
+  RT_HARD_LIMIT="$(ulimit -Hr)"
+  if [[ "$RT_HARD_LIMIT" == "unlimited" || "$RT_HARD_LIMIT" -ge 80 ]]; then
+    ulimit -Sr 80
+  else
+    echo "实时优先级硬上限为 $RT_HARD_LIMIT，无法应用 FIFO 80/70/60 和 RR 18。" >&2
+    echo "请执行 sudo ./deploy/install_boot_autostart.sh，注销并重新登录；" >&2
+    echo "或通过 sudo systemctl start bangboo-autostart.service 启动。" >&2
+    exit 1
+  fi
+fi
+
 ROS_DAEMON_START_TIMEOUT_SECONDS=10
 ROS_NODE_LIST_TIMEOUT_SECONDS=5
 
@@ -132,6 +172,12 @@ start_expression_browser() {
   fi
 
   firefox_bin="${BANGBOO_FIREFOX_BIN:-$(command -v firefox || true)}"
+  # Ubuntu/Raspberry Pi desktop images commonly install Firefox as a snap.
+  # System services use a minimal PATH, so resolve the stable snap launcher
+  # explicitly instead of treating an omitted /snap/bin as a missing browser.
+  if [[ -z "$firefox_bin" && -x /snap/bin/firefox ]]; then
+    firefox_bin=/snap/bin/firefox
+  fi
   if [[ -z "$firefox_bin" ]]; then
     echo "未找到 Firefox，无法自动打开表情页；请手动打开 $EXPRESSION_URL" >&2
     return
@@ -279,6 +325,13 @@ if systemctl is-active --quiet bangboo-audio.service 2>/dev/null; then
   START_AUDIO_NODE=false
 fi
 if [[ "$MODE" == "hardware" ]]; then
+  EAR_LATENCY_TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
+  EAR_LATENCY_CSV="$ROOT/runtime/logs/ear-servo-full-latency-$EAR_LATENCY_TIMESTAMP.csv"
+  printf '%s\n' "$EAR_LATENCY_CSV" > \
+    "$ROOT/runtime/logs/ear-servo-full-latency-latest.path"
+  ln -sfn "${EAR_LATENCY_CSV##*/}" \
+    "$ROOT/runtime/logs/ear-servo-full-latency-latest.csv"
+  echo "耳朵真机时延记录已启用；正常停止后写入: $EAR_LATENCY_CSV"
   echo "正在启动 ROS 2 discovery daemon。"
   if ! timeout "$ROS_DAEMON_START_TIMEOUT_SECONDS" ros2 daemon start \
       >"$ROOT/runtime/logs/ros-daemon.log" 2>&1; then
@@ -289,8 +342,38 @@ if [[ "$MODE" == "hardware" ]]; then
   ros2 launch bangboo_body sitting_bangboo_hardware.launch.py \
     audio_device:="$AUDIO_DEVICE" start_audio_node:="$START_AUDIO_NODE" \
     start_camera_node:=false start_esp32_node:=false \
+    ear_latency_recording_enabled:=true \
+    ear_latency_csv_path:="$EAR_LATENCY_CSV" \
     >"$ROOT/runtime/logs/ros.log" 2>&1 &
   echo $! > "$ROOT/runtime/pids/ros.pid"
+
+  # Audit scheduling as soon as the hardware worker threads exist. Keep this
+  # evidence even when a later motor/ear homing safety check rejects startup.
+  RT_PRIORITY_LOG="$ROOT/runtime/logs/thread-priorities.log"
+  RT_PRIORITY_READY=false
+  for attempt in {1..50}; do
+    ps -eLo pid=,tid=,cls=,rtprio=,comm=,args= > "$RT_PRIORITY_LOG"
+    if awk '$3 == "FF" && $4 == 80 && $5 == "dm_can_rx" {found=1} END {exit !found}' \
+        "$RT_PRIORITY_LOG" && \
+       awk '$3 == "FF" && $4 == 70 && $5 == "dm_control" {found=1} END {exit !found}' \
+        "$RT_PRIORITY_LOG" && \
+       awk '$3 == "FF" && $4 == 60 && $5 == "ear_control" {found=1} END {exit !found}' \
+        "$RT_PRIORITY_LOG" && \
+       awk '$3 == "RR" && $4 == 18 && $5 == "bangboo-audio" {found=1} END {exit !found}' \
+        "$RT_PRIORITY_LOG"; then
+      RT_PRIORITY_READY=true
+      break
+    fi
+    sleep 0.1
+  done
+  grep -E 'dm_can_rx|dm_control|ear_control|bangboo-audio' \
+    "$RT_PRIORITY_LOG" > "$ROOT/runtime/logs/realtime-threads.log" || true
+  if [[ "$RT_PRIORITY_READY" != true ]]; then
+    echo "实时线程优先级未达到 FIFO80/70/60、RR18；拒绝继续真机运行。" >&2
+    echo "线程审计: $RT_PRIORITY_LOG" >&2
+    cat "$ROOT/runtime/logs/realtime-threads.log" >&2
+    exit 1
+  fi
 fi
 AGENT_ARGS=(--physical-simulation --no-camera)
 if [[ "$MODE" == "hardware" ]]; then
@@ -381,6 +464,9 @@ else
 fi
 if [[ "$MODE" == "hardware" ]]; then
   echo "触觉输入: 树莓派 BCM GPIO（头部右侧为 GPIO27）"
+  echo "耳朵时延CSV（执行 ./stop_all.sh 后落盘）: $EAR_LATENCY_CSV"
+  echo "耳朵时延CSV固定入口: $ROOT/runtime/logs/ear-servo-full-latency-latest.csv"
+  echo "实时线程审计: $ROOT/runtime/logs/realtime-threads.log"
 else
   echo "触觉输入: 网页仿真"
 fi

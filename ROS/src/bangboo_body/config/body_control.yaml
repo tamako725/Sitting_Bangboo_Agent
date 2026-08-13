@@ -50,7 +50,6 @@ body_control_node:
     tracking_error_protection_enabled: true
     tracking_error_limit_rad: 0.20            # about 11.5 degrees
     tracking_error_duration_seconds: 3.0
-    ear_target_topic: /ear_servo/target
     # Triggers synchronized ear homing when the body leaves its startup hold.
     ear_command_topic: /ear_servo/command
     # Set any sign to -1.0 if that servo channel moves in the opposite direction.
@@ -144,7 +143,9 @@ body_control_node:
 dm_motors_node:
   ros__parameters:
     can_interface: can0
-    control_rate_hz: 200.0
+    control_rate_hz: 150.0
+    can_rx_fifo_priority: 80
+    control_fifo_priority: 70
     socket_buffer_bytes: 1048576
     command_topic: /body_motors/command
     control_topic: /body_motors/control

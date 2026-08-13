@@ -78,6 +78,13 @@ def generate_launch_description():
                     'command_topic': '/ear_servo/command',
                     'status_topic': '/ear_servo/status',
                     'open_control_terminal': False,
+                    'latency_recording_enabled': ParameterValue(
+                        LaunchConfiguration('ear_latency_recording_enabled'),
+                        value_type=bool,
+                    ),
+                    'latency_csv_path': LaunchConfiguration(
+                        'ear_latency_csv_path'
+                    ),
                 },
             ],
             output='screen',
@@ -113,6 +120,13 @@ def generate_launch_description():
             DeclareLaunchArgument('start_audio_node', default_value='true'),
             DeclareLaunchArgument('start_esp32_node', default_value='false'),
             DeclareLaunchArgument('start_camera_node', default_value='false'),
+            DeclareLaunchArgument(
+                'ear_latency_recording_enabled', default_value='false'
+            ),
+            DeclareLaunchArgument(
+                'ear_latency_csv_path',
+                default_value='/tmp/ear_servo_latency.csv',
+            ),
             TimerAction(period=1.0, actions=nodes),
         ]
     )

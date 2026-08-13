@@ -333,8 +333,10 @@ def test_correct_project_startup_disables_camera_and_esp32_and_starts_simulation
     ).read_text(encoding="utf-8")
     assert "/home/onana/Sitting_Bangboo_Agent" not in launcher
     assert "bangboo-video-stream.service" in launcher
-    assert "systemctl --user disable --now bangboo-agent.service" in launcher
-    assert "systemctl --user disable --now bangboo-agent.service" in stopper
+    assert "systemctl --user disable bangboo-agent.service" in launcher
+    assert "systemctl --user stop --no-block bangboo-agent.service" in launcher
+    assert "systemctl --user disable bangboo-agent.service" in stopper
+    assert "systemctl --user stop --no-block bangboo-agent.service" in stopper
     assert "ros2 daemon start" in launcher
     assert "ROS_NODE_LIST_TIMEOUT_SECONDS=5" in launcher
     assert "start_camera_node:=false" in launcher

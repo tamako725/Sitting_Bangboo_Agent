@@ -225,6 +225,39 @@ candump can0
 
 `candump`用于现场诊断，确认有报文后按 `Ctrl+C` 退出，再启动完整项目，避免长时间占用终端。
 
+## 耳朵舵机通信架构
+
+耳朵四轴与机身三轴 DM 电机是两套独立总线：DM 电机使用 `can0`；耳朵不经过
+CAN，也不经过 ESP32。树莓派上的 `ear_servo_control_node` 独占一个 HLS 舵机信号板
+提供的 USB 串口，以 1 Mbps 直接管理四个 HLS3606M 电流模式舵机。
+
+```text
+Agent / 动作播放器
+  └─ ROS 2 /ear_servo/target（四轴角度、速度/过渡信息）
+       └─ ear_servo_control_node（50 Hz，FIFO 60，串口唯一所有者）
+            └─ USB HLS 信号板，1 Mbps
+                 └─ 同一串行总线：ID 3 左滚转、ID 2 左俯仰、ID 0 右滚转、ID 1 右俯仰
+```
+
+每个 20 ms 控制周期，节点先用 HLS `SYNC READ` 一次读取四轴的位置、速度、电流和温度，
+在树莓派内计算带角度/速度反馈的电流 PD 指令及安全限幅，再用广播 `SYNC WRITE` 一次下发
+四轴目标电流。这样不会按单轴依次读写而产生明显的左右耳相位差。ROS 回调只更新无锁命令
+邮箱；串口读写始终由控制线程执行，避免状态查询或高频目标消息与实际总线事务竞争。
+
+真机启动使用 `/ear_servo/target`、`/ear_servo/command`、`/ear_servo/status`：
+
+- Agent 和动作播放器向 `/ear_servo/target` 发布四轴目标；`body_control_node` 在机身完成
+  启动对齐后向 `/ear_servo/command` 发出同步回中命令。
+- 控制节点向 `/ear_servo/status` 发布位置、电流、温度、回中状态和逐轴保护状态，并订阅
+  `/body_motors/state` 作为通信丢失自动恢复的机身在线条件。
+- 独立耳朵测试改用 `/ear_servo/test_target`、`/ear_servo/test_command` 和
+  `/ear_servo/test_status`，不会接收 Agent 的正式命令，避免测试时误驱动真机动作链。
+
+串口设备在 `ROS/src/bangboo_body/config/ear_servo_control.yaml` 中通过稳定的
+`/dev/serial/by-id/...` 路径配置；部署时不要改成易变化的 `/dev/ttyUSB*`。该节点还会对
+每轴执行标定位置限幅、单轴软回退、持续过流限流/故障和 70°C 起的温度降额；这些保护都在
+同步写入前生效，正常情况下只限制或释放故障轴，不会直接停止其余三轴。
+
 ## 完整启动顺序
 
 ### Orin终端

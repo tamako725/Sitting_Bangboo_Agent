@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Publish a conservative, smooth ear-motion sequence on isolated test topics."""
+"""Run the full ear controller through a symmetric +/-5 degree sine test."""
 
+import argparse
 import math
 import time
 
@@ -9,17 +10,16 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 
-RATE_HZ = 10.0
-DURATION_SECONDS = 16.0
-TRAJECTORY_SECONDS = 0.08
+RATE_HZ = 50.0
+DEFAULT_DURATION_SECONDS = 60.0
+FREQUENCY_HZ = 0.5
+AMPLITUDE_DEG = 5.0
+TRAJECTORY_SECONDS = 1.0 / RATE_HZ
 
 LEFT_ROLL_NEUTRAL = 0.09
 LEFT_PITCH_NEUTRAL = -3.31
-RIGHT_ROLL_NEUTRAL = 4.74
+RIGHT_ROLL_NEUTRAL = 2.20
 RIGHT_PITCH_NEUTRAL = -5.80
-
-PITCH_AMPLITUDE_DEG = 6.0
-
 
 class EarMotionTest(Node):
     def __init__(self) -> None:
@@ -30,6 +30,17 @@ class EarMotionTest(Node):
         self.command_publisher = self.create_publisher(
             String, "/ear_servo/test_command", 10
         )
+        self.status_subscription = self.create_subscription(
+            String, "/ear_servo/test_status", self._status_callback, 10
+        )
+        self.latest_status = ""
+        self.startup_home_complete = False
+        self.fault_latched = False
+
+    def _status_callback(self, message: String) -> None:
+        self.latest_status = message.data
+        self.startup_home_complete = "startup_home_complete=true" in message.data
+        self.fault_latched = "fault_latched=true" in message.data
 
     def publish_target(
         self,
@@ -56,6 +67,12 @@ class EarMotionTest(Node):
             RIGHT_PITCH_NEUTRAL,
         )
 
+    def publish_command(self, command: str) -> None:
+        message = String()
+        message.data = command
+        self.command_publisher.publish(message)
+        rclpy.spin_once(self, timeout_sec=0.0)
+
     def disable(self) -> None:
         message = String()
         message.data = "off"
@@ -65,10 +82,24 @@ class EarMotionTest(Node):
             time.sleep(0.1)
 
 
-def main() -> None:
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Run the complete four-ear-servo controller with a +/-5 degree sine."
+    )
+    parser.add_argument(
+        "--duration-seconds", type=float, default=DEFAULT_DURATION_SECONDS
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.duration_seconds <= 0:
+        raise SystemExit("--duration-seconds must be positive")
     rclpy.init()
     node = EarMotionTest()
     completed = False
+    exit_code = 0
 
     try:
         # DDS discovery may take more than one second on the desktop. Process
@@ -88,36 +119,58 @@ def main() -> None:
                 "ear_servo_control_node 正在运行，且两个终端的 ROS_DOMAIN_ID 相同"
             )
 
-        print("开始12秒连续耳朵动作测试；按 Ctrl+C 可随时失能。")
+        node.publish_command("startup_home 3.0")
+        home_deadline = time.monotonic() + 20.0
+        while time.monotonic() < home_deadline:
+            rclpy.spin_once(node, timeout_sec=0.1)
+            if node.fault_latched:
+                raise RuntimeError(
+                    "同步回中期间发生故障：" + (node.latest_status or "无状态详情")
+                )
+            if node.startup_home_complete:
+                break
+        else:
+            raise RuntimeError(
+                "20秒内同步回中未完成：" + (node.latest_status or "未收到状态")
+            )
+
+        print(
+            f"开始 {args.duration_seconds:.1f} 秒完整控制测试："
+            f"50 Hz、{FREQUENCY_HZ:.2f} Hz正弦、各轴严格±{AMPLITUDE_DEG:.1f}°；"
+            "按 Ctrl+C 可随时失能。"
+        )
         started_at = time.monotonic()
+        next_publish = started_at
         while True:
             elapsed = time.monotonic() - started_at
-            if elapsed >= DURATION_SECONDS:
+            if elapsed >= args.duration_seconds:
                 completed = True
                 break
 
-            phase = 2.0 * math.pi * elapsed / 2.0
-            # Start/end at neutral while sweeping from 3 degrees inward to
-            # 8 degrees outward. Right roll uses the mirrored target below.
-            roll_center = 2.5
-            roll_amplitude = 5.5
-            roll_phase_offset = math.asin(-roll_center / roll_amplitude)
-            roll = roll_center + roll_amplitude * math.sin(
-                phase + roll_phase_offset
-            )
-            # Positive pitch moves both ears forward.
-            pitch = PITCH_AMPLITUDE_DEG * math.sin(phase)
+            phase = 2.0 * math.pi * FREQUENCY_HZ * elapsed
+            offset = AMPLITUDE_DEG * math.sin(phase)
             node.publish_target(
-                LEFT_ROLL_NEUTRAL + roll,
-                LEFT_PITCH_NEUTRAL + pitch,
-                RIGHT_ROLL_NEUTRAL - roll,
-                RIGHT_PITCH_NEUTRAL + pitch,
+                LEFT_ROLL_NEUTRAL + offset,
+                LEFT_PITCH_NEUTRAL + offset,
+                RIGHT_ROLL_NEUTRAL - offset,
+                RIGHT_PITCH_NEUTRAL + offset,
             )
-            time.sleep(1.0 / RATE_HZ)
+            if node.fault_latched:
+                raise RuntimeError(
+                    "正弦测试期间发生故障：" + (node.latest_status or "无状态详情")
+                )
+            next_publish += 1.0 / RATE_HZ
+            delay = next_publish - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_publish = time.monotonic()
     except KeyboardInterrupt:
         print("\n测试被中断，正在失能耳朵舵机……")
+        exit_code = 130
     except Exception as error:
         print(f"测试未运行：{error}")
+        exit_code = 1
     finally:
         if completed:
             # Give the controller one uninterrupted trajectory to return to
@@ -134,7 +187,8 @@ def main() -> None:
         node.destroy_node()
         rclpy.shutdown()
         print("连续动作测试结束，已发送 off。")
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

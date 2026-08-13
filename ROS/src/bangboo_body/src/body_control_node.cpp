@@ -86,17 +86,6 @@ struct AxisState
   bool offline_reported{false};
 };
 
-bool read_number_after_key(const std::string & text, const std::string & key, double & value)
-{
-  const auto pos = text.find(key);
-  if (pos == std::string::npos) {
-    return false;
-  }
-  std::istringstream iss(text.substr(pos + key.size()));
-  iss >> value;
-  return !iss.fail();
-}
-
 std::string shell_quote(const std::string & text)
 {
   std::string quoted = "'";
@@ -176,8 +165,6 @@ public:
     motor_control_topic_ = declare_parameter<std::string>(
       "motor_control_topic", "/body_motors/control");
     motor_state_topic_ = declare_parameter<std::string>("motor_state_topic", "/body_motors/state");
-    ear_target_topic_ = declare_parameter<std::string>("ear_target_topic",
-        "body_motion/ear_target");
     ear_command_topic_ = declare_parameter<std::string>(
       "ear_command_topic", "/ear_servo/command");
     left_ear_roll_sign_ = declare_parameter<double>("left_ear_roll_sign", 1.0) < 0.0 ? -1.0 : 1.0;
@@ -208,10 +195,6 @@ public:
     external_target_sub_ = create_subscription<std_msgs::msg::String>(
       external_target_topic_, rclcpp::QoS(10), [this](const std_msgs::msg::String::SharedPtr msg) {
         handle_external_target(msg->data);
-      });
-    ear_target_sub_ = create_subscription<std_msgs::msg::String>(
-      ear_target_topic_, rclcpp::QoS(50), [this](const std_msgs::msg::String::SharedPtr msg) {
-        handle_ear_target(msg->data);
       });
     ear_command_pub_ = create_publisher<std_msgs::msg::String>(
       ear_command_topic_, rclcpp::QoS(10));
@@ -399,45 +382,6 @@ private:
       axis.velocity = message.velocity[index];
       axis.torque = message.torque[index];
     }
-  }
-
-  bool parse_ear_target_text(const std::string & text, EarTarget & target) const
-  {
-    if (read_number_after_key(text, "left_roll_deg=", target.left_roll_deg) &&
-      read_number_after_key(text, "left_pitch_deg=", target.left_pitch_deg) &&
-      read_number_after_key(text, "right_roll_deg=", target.right_roll_deg) &&
-      read_number_after_key(text, "right_pitch_deg=", target.right_pitch_deg))
-    {
-      return true;
-    }
-
-    std::istringstream values(text);
-    if (!(values >> target.left_roll_deg >> target.left_pitch_deg >>
-      target.right_roll_deg >> target.right_pitch_deg))
-    {
-      return false;
-    }
-    double transition_seconds = 0.0;
-    if (values >> transition_seconds) {
-      return values.eof();
-    }
-    return values.eof();
-  }
-
-  void handle_ear_target(const std::string & text)
-  {
-    EarTarget target;
-    if (!parse_ear_target_text(text, target)) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "ignore malformed ear target: %s",
-          text.c_str());
-      return;
-    }
-    target.left_roll_deg *= left_ear_roll_sign_;
-    target.left_pitch_deg *= left_ear_pitch_sign_;
-    target.right_roll_deg *= right_ear_roll_sign_;
-    target.right_pitch_deg *= right_ear_pitch_sign_;
-    current_ear_target_ = target;
-    has_ear_target_ = true;
   }
 
   bool axis_is_offline(const AxisState & axis) const
@@ -1186,7 +1130,6 @@ private:
     current_ear_target_.left_pitch_deg = left_pitch * left_ear_pitch_sign_;
     current_ear_target_.right_roll_deg = right_roll * right_ear_roll_sign_;
     current_ear_target_.right_pitch_deg = right_pitch * right_ear_pitch_sign_;
-    has_ear_target_ = true;
   }
 
   void apply_external_target_values(const std::vector<double> & values)
@@ -1441,7 +1384,6 @@ private:
   std::string control_topic_;
   std::string test_control_topic_;
   std::string external_target_topic_;
-  std::string ear_target_topic_;
   std::string ear_command_topic_;
   std::string motor_command_topic_;
   std::string motor_control_topic_;
@@ -1493,7 +1435,6 @@ private:
   double left_ear_pitch_sign_{1.0};
   double right_ear_roll_sign_{1.0};
   double right_ear_pitch_sign_{1.0};
-  bool has_ear_target_{false};
   bool has_agent_target_{false};
   bool agent_follow_active_{false};
   bool takeover_in_progress_{false};
@@ -1514,7 +1455,6 @@ private:
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr test_control_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr legacy_control_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr external_target_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr ear_target_sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ear_command_pub_;
   rclcpp::Publisher<msg::BodyMotorCommand>::SharedPtr motor_command_pub_;
   rclcpp::Publisher<msg::BodyMotorControl>::SharedPtr motor_control_pub_;

@@ -2,6 +2,8 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -30,6 +32,7 @@
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include "bangboo_body/msg/body_motor_state.hpp"
 #include <std_msgs/msg/string.hpp>
 
 namespace bangboo_body
@@ -47,8 +50,9 @@ constexpr uint8_t kPositionMode = 0;
 constexpr uint8_t kTorqueEnableAddress = 40;
 constexpr uint8_t kGoalCurrentAddress = 44;
 constexpr uint8_t kPresentPositionAddress = 56;
-constexpr uint8_t kPresentCurrentAddress = 69;
+constexpr uint8_t kPresentTemperatureAddress = 63;
 constexpr double kSpeedUnitDegPerSecond = 0.732 * 6.0;
+constexpr std::size_t kMailboxCapacity = 128;
 
 struct AxisConfig
 {
@@ -70,6 +74,7 @@ struct ServoState
   double angle_deg{0.0};
   double speed_deg_s{0.0};
   int present_current{0};
+  int temperature_c{0};
 };
 
 struct Setpoint
@@ -92,6 +97,88 @@ struct TargetCommand
   std::string action{"NONE"};
   std::string phase{"none"};
   int frame{0};
+};
+
+using SteadyTimePoint = std::chrono::steady_clock::time_point;
+
+enum class MailboxCommandType
+{
+  kTarget,
+  kStop,
+  kReset,
+  kStartupHome,
+  kHold,
+};
+
+struct MailboxCommand
+{
+  MailboxCommandType type{MailboxCommandType::kTarget};
+  TargetCommand target{};
+  double duration{0.0};
+  SteadyTimePoint received_at{};
+};
+
+struct DmHealthSnapshot
+{
+  bool received{false};
+  SteadyTimePoint received_at{};
+  std::array<bool, 3> online{};
+  std::array<uint8_t, 3> state{};
+  std::array<int64_t, 3> feedback_stamp_ns{};
+  std::array<SteadyTimePoint, 3> feedback_advanced_at{};
+};
+
+struct SyncReadTiming
+{
+  SteadyTimePoint request_started{};
+  SteadyTimePoint request_sent{};
+  SteadyTimePoint first_response_byte{};
+  SteadyTimePoint responses_complete{};
+};
+
+struct ControlCycleTiming
+{
+  uint64_t sequence{0};
+  SteadyTimePoint scheduled_at{};
+  SteadyTimePoint loop_woke_at{};
+  SyncReadTiming sync_read{};
+  SteadyTimePoint compute_complete{};
+  SteadyTimePoint current_write_started{};
+  SteadyTimePoint current_write_complete{};
+  SteadyTimePoint step_complete{};
+  int64_t target_received_ns{0};
+  bool startup_homing{false};
+  bool success{false};
+  std::string error;
+};
+
+struct EarStatusSnapshot
+{
+  int64_t steady_timestamp_ns{0};
+  std::string mode;
+  std::string last_error;
+  std::array<ServoState, 4> states{};
+  std::array<Setpoint, 4> setpoints{};
+  std::array<int, 4> currents{};
+  std::array<bool, 4> current_limited{};
+  std::array<std::string, 4> protection{};
+  std::array<bool, 4> faulted{};
+  std::array<std::string, 4> fault_reason{};
+  bool armed{false};
+  bool fault_latched{false};
+  bool auto_recovery_pending{false};
+  bool auto_recovery_homing{false};
+  int auto_recovery_attempts{0};
+  bool serial_recovery_hold{false};
+  bool startup_home_complete{false};
+  uint64_t stream_sequence{0};
+  uint64_t source_timestamp_ns{0};
+  std::string action;
+  std::string phase;
+  int frame{0};
+  uint64_t mailbox_commands_applied{0};
+  uint64_t mailbox_commands_dropped{0};
+  uint64_t status_snapshots_dropped{0};
 };
 
 double clamp(double value, double low, double high)
@@ -185,12 +272,12 @@ public:
   }
 
   std::vector<std::vector<uint8_t>> sync_read_register(
-    const std::vector<int> & ids, uint8_t address, uint8_t length)
+    const std::vector<int> & ids, uint8_t address, uint8_t length,
+    SyncReadTiming * timing = nullptr, int timeout_ms_override = -1)
   {
     if (ids.empty()) {
       return {};
     }
-    std::lock_guard<std::mutex> lock(io_mutex_);
     if (fd_ < 0) {
       throw std::runtime_error("servo serial port is closed");
     }
@@ -201,9 +288,17 @@ public:
       }
       parameters.push_back(static_cast<uint8_t>(id));
     }
+    if (timing != nullptr) {
+      timing->request_started = std::chrono::steady_clock::now();
+    }
     send_packet(kBroadcastId, kSyncRead, parameters);
+    if (timing != nullptr) {
+      timing->request_sent = std::chrono::steady_clock::now();
+    }
     try {
-      return receive_sync_packets(ids, address, length);
+      return receive_sync_packets(
+        ids, address, length, timing,
+        timeout_ms_override > 0 ? timeout_ms_override : timeout_ms_);
     } catch (...) {
       recover_input();
       throw;
@@ -216,7 +311,6 @@ public:
     if (values.empty()) {
       return;
     }
-    std::lock_guard<std::mutex> lock(io_mutex_);
     if (fd_ < 0) {
       throw std::runtime_error("servo serial port is closed");
     }
@@ -294,7 +388,8 @@ private:
   }
 
   std::vector<std::vector<uint8_t>> receive_sync_packets(
-    const std::vector<int> & ids, uint8_t address, uint8_t parameter_count)
+    const std::vector<int> & ids, uint8_t address, uint8_t parameter_count,
+    SyncReadTiming * timing, int timeout_ms)
   {
     std::vector<std::vector<uint8_t>> results(ids.size());
     std::vector<bool> received(ids.size(), false);
@@ -302,7 +397,7 @@ private:
     std::size_t discarded_frames = 0;
     std::vector<uint8_t> last_bad_frame;
     const auto deadline = std::chrono::steady_clock::now() +
-      std::chrono::milliseconds(timeout_ms_);
+      std::chrono::milliseconds(timeout_ms);
     while (std::chrono::steady_clock::now() < deadline && received_count < ids.size()) {
       while (received_count < ids.size()) {
         while (rx_buffer_.size() >= 2 &&
@@ -362,6 +457,9 @@ private:
         ++received_count;
       }
       if (received_count == ids.size()) {
+        if (timing != nullptr) {
+          timing->responses_complete = std::chrono::steady_clock::now();
+        }
         return results;
       }
 
@@ -379,6 +477,11 @@ private:
       std::array<uint8_t, 256> chunk{};
       const auto count = ::read(fd_, chunk.data(), chunk.size());
       if (count > 0) {
+        if (timing != nullptr &&
+          timing->first_response_byte == SteadyTimePoint{})
+        {
+          timing->first_response_byte = std::chrono::steady_clock::now();
+        }
         rx_buffer_.insert(rx_buffer_.end(), chunk.begin(), chunk.begin() + count);
       }
     }
@@ -419,7 +522,6 @@ private:
     int id, uint8_t instruction, const std::vector<uint8_t> & parameters,
     std::size_t expected_parameters)
   {
-    std::lock_guard<std::mutex> lock(io_mutex_);
     if (fd_ < 0) {
       throw std::runtime_error("servo serial port is closed");
     }
@@ -508,7 +610,6 @@ private:
   int timeout_ms_{20};
   int fd_{-1};
   std::vector<uint8_t> rx_buffer_;
-  std::mutex io_mutex_;
 };
 }  // namespace
 
@@ -520,10 +621,26 @@ public:
   {
     port_ = declare_parameter<std::string>("port", "auto");
     baud_rate_ = declare_parameter<int>("baud_rate", 1000000);
-    serial_timeout_ms_ = declare_parameter<int>("serial_timeout_ms", 15);
+    serial_timeout_ms_ = static_cast<int>(std::max<int64_t>(
+      1, declare_parameter<int64_t>("serial_timeout_ms", 15)));
+    runtime_feedback_timeout_ms_ = static_cast<int>(std::max<int64_t>(
+      1, declare_parameter<int64_t>("runtime_feedback_timeout_ms", 10)));
+    serial_zero_current_after_failures_ = static_cast<int>(std::max<int64_t>(
+      1, declare_parameter<int64_t>("serial_zero_current_after_failures", 2)));
     serial_loss_disable_seconds_ = std::max(
       0.1, declare_parameter<double>("serial_loss_disable_seconds", 5.0));
+    auto_recovery_enabled_ = declare_parameter<bool>("auto_recovery_enabled", true);
+    auto_recovery_retry_seconds_ = std::max(
+      0.1, declare_parameter<double>("auto_recovery_retry_seconds", 2.0));
+    auto_recovery_home_duration_seconds_ = std::max(
+      0.05, declare_parameter<double>("auto_recovery_home_duration_seconds", 3.0));
+    dm_state_topic_ = declare_parameter<std::string>(
+      "dm_state_topic", "/body_motors/state");
+    dm_feedback_timeout_seconds_ = std::max(
+      0.1, declare_parameter<double>("dm_feedback_timeout_seconds", 1.0));
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 50.0);
+    control_fifo_priority_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("control_fifo_priority", 60), 1, 99));
     transition_seconds_ = declare_parameter<double>("transition_seconds", 0.05);
     agent_target_amplitude_scale_ = std::clamp(declare_parameter<double>(
       "agent_target_amplitude_scale", 1.0), 0.1, 2.0);
@@ -535,6 +652,10 @@ public:
       0.005, declare_parameter<double>("stream_correction_tau_seconds", 0.05));
     limit_margin_deg_ = declare_parameter<double>("limit_margin_deg", 3.0);
     position_slack_ = declare_parameter<int>("position_slack", 0);
+    limit_recovery_margin_deg_ = std::max(0.1,
+      declare_parameter<double>("limit_recovery_margin_deg", 3.0));
+    limit_recovery_timeout_seconds_ = std::max(0.1,
+      declare_parameter<double>("limit_recovery_timeout_seconds", 0.7));
     enable_position_limit_protection_ = declare_parameter<bool>(
       "enable_position_limit_protection", true);
     print_positions_ = declare_parameter<bool>("print_positions", true);
@@ -554,6 +675,34 @@ public:
       0.1, declare_parameter<double>("overcurrent_duration_seconds", 1.0));
     overcurrent_limit_raw_ = static_cast<int>(std::clamp<int64_t>(
       declare_parameter<int64_t>("overcurrent_limit_raw", 350), 1, max_current_raw_));
+    enable_hard_overcurrent_protection_ = declare_parameter<bool>(
+      "enable_hard_overcurrent_protection", true);
+    hard_overcurrent_threshold_raw_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("hard_overcurrent_threshold_raw", 700),
+      overcurrent_threshold_raw_ + 1, 2047));
+    hard_overcurrent_duration_seconds_ = std::max(0.05,
+      declare_parameter<double>("hard_overcurrent_duration_seconds", 0.25));
+    limit_recovery_current_raw_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("limit_recovery_current_raw", 250), 1,
+      max_current_raw_));
+    enable_temperature_protection_ = declare_parameter<bool>(
+      "enable_temperature_protection", true);
+    temperature_derate_c_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("temperature_derate_c", 70), 1, 100));
+    temperature_derate_current_raw_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("temperature_derate_current_raw", 350), 1,
+      max_current_raw_));
+    temperature_hold_c_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("temperature_hold_c", 75), temperature_derate_c_ + 1, 110));
+    temperature_hold_current_raw_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("temperature_hold_current_raw", 200), 1,
+      temperature_derate_current_raw_));
+    temperature_disable_c_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("temperature_disable_c", 78), temperature_hold_c_ + 1, 120));
+    temperature_resume_c_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("temperature_resume_c", 65), 0, temperature_derate_c_ - 1));
+    temperature_resume_hold_seconds_ = std::max(0.0,
+      declare_parameter<double>("temperature_resume_hold_seconds", 30.0));
     startup_home_max_current_raw_ = static_cast<int>(std::clamp<int64_t>(
       declare_parameter<int64_t>("startup_home_max_current_raw", 900), 1,
       max_current_raw_));
@@ -567,6 +716,11 @@ public:
     command_topic_ = declare_parameter<std::string>("command_topic", "ear_servo/keyboard");
     status_topic_ = declare_parameter<std::string>("status_topic", "ear_servo/status");
     status_period_ms_ = declare_parameter<int>("status_period_ms", 200);
+    latency_recording_enabled_ = declare_parameter<bool>("latency_recording_enabled", false);
+    latency_csv_path_ = declare_parameter<std::string>(
+      "latency_csv_path", "/tmp/ear_servo_latency.csv");
+    latency_max_samples_ = static_cast<std::size_t>(std::max<int64_t>(
+      1000, declare_parameter<int64_t>("latency_max_samples", 200000)));
     startup_home_on_start_ = declare_parameter<bool>("startup_home_on_start", false);
     startup_home_duration_seconds_ = std::max(0.05,
       declare_parameter<double>("startup_home_duration_seconds", 1.0));
@@ -584,11 +738,26 @@ public:
       declare_parameter<double>("right_roll.neutral_deg", 0.0),
       declare_parameter<double>("right_pitch.neutral_deg", 0.0)};
     load_axes();
+    axis_protection_status_.fill("NORMAL");
+    if (latency_recording_enabled_) {
+      latency_samples_.reserve(latency_max_samples_);
+      RCLCPP_INFO(
+        get_logger(),
+        "ear latency recording enabled: samples are buffered in memory and will be written "
+        "on normal shutdown; path=%s max_samples=%zu",
+        latency_csv_path_.c_str(), latency_max_samples_);
+    }
 
     port_ = resolve_port(port_);
     bus_ = std::make_unique<HlsSerialBus>(port_, baud_rate_, serial_timeout_ms_);
     bus_->open_port();
     read_initial_states();
+    if (startup_home_on_start_) {
+      // Initialization still runs on the future real-time owner thread. Once
+      // control_thread_ starts, callbacks may only submit mailbox commands.
+      start_startup_home(startup_home_duration_seconds_);
+    }
+    initialize_status_buffers();
 
     target_sub_ = create_subscription<std_msgs::msg::String>(
       target_topic_, rclcpp::QoS(10), [this](const std_msgs::msg::String::SharedPtr message) {
@@ -598,6 +767,9 @@ public:
       command_topic_, rclcpp::QoS(10), [this](const std_msgs::msg::String::SharedPtr message) {
         handle_command(message->data);
       });
+    dm_state_sub_ = create_subscription<msg::BodyMotorState>(
+      dm_state_topic_, rclcpp::SensorDataQoS(),
+      [this](msg::BodyMotorState::ConstSharedPtr message) {handle_dm_state(*message);});
     status_pub_ = create_publisher<std_msgs::msg::String>(status_topic_, rclcpp::QoS(10));
     status_timer_ = create_wall_timer(
       std::chrono::milliseconds(status_period_ms_), [this]() {publish_status();});
@@ -605,9 +777,6 @@ public:
       std::chrono::milliseconds(torque_report_period_ms_),
       [this]() {print_torque_feedback();});
     control_thread_ = std::thread([this]() {control_loop();});
-    if (startup_home_on_start_) {
-      start_startup_home(startup_home_duration_seconds_);
-    }
     if (open_control_terminal_) {
       start_keyboard_fifo();
     }
@@ -619,9 +788,6 @@ public:
   ~EarServoControlNode() override
   {
     running_.store(false);
-    // Disable torque before waiting for worker teardown. A blocked join must not
-    // leave the servos holding their last current command.
-    safe_stop();
     unblock_keyboard_fifo();
     if (keyboard_thread_.joinable()) {
       keyboard_thread_.join();
@@ -629,6 +795,10 @@ public:
     if (control_thread_.joinable()) {
       control_thread_.join();
     }
+    write_latency_csv();
+    // Normal serial ownership belongs exclusively to control_thread_. Shutdown
+    // takes ownership only after that thread has stopped (at most one bounded
+    // feedback timeout/control period), so no operation mutex is needed.
     safe_stop();
     if (!fifo_path_.empty()) {
       unlink(fifo_path_.c_str());
@@ -704,21 +874,15 @@ private:
   }
 
   ServoState decode_servo_state(
-    const AxisConfig & axis, const std::vector<uint8_t> & position_speed,
-    const std::vector<uint8_t> & current_bytes) const
+    const AxisConfig & axis, const std::vector<uint8_t> & telemetry) const
   {
-    const auto position_raw = static_cast<uint16_t>(position_speed[0] | (position_speed[1] << 8));
-    const auto speed_raw = static_cast<uint16_t>(position_speed[2] | (position_speed[3] << 8));
-    const auto current_raw = static_cast<uint16_t>(current_bytes[0] | (current_bytes[1] << 8));
-    const int position = decode_signed_15(position_raw);
-    const int low = std::min(axis.min_position, axis.max_position) - position_slack_;
-    const int high = std::max(axis.min_position, axis.max_position) + position_slack_;
-    if (enable_position_limit_protection_ && (position < low || position > high)) {
-      std::ostringstream message;
-      message << "ID" << axis.servo_id << " " << axis.name << " position " << position <<
-        " outside " << low << ".." << high;
-      throw std::runtime_error(message.str());
+    if (telemetry.size() != 15) {
+      throw std::runtime_error("unexpected HLS telemetry block length");
     }
+    const auto position_raw = static_cast<uint16_t>(telemetry[0] | (telemetry[1] << 8));
+    const auto speed_raw = static_cast<uint16_t>(telemetry[2] | (telemetry[3] << 8));
+    const auto current_raw = static_cast<uint16_t>(telemetry[13] | (telemetry[14] << 8));
+    const int position = decode_signed_15(position_raw);
     // Servo speed is reported in the raw encoder direction. Convert it to the
     // configured logical-angle direction as well. This matters for mirrored
     // axes such as left_pitch, whose raw position decreases as its logical
@@ -728,10 +892,12 @@ private:
       position,
       lerp(position, axis.min_position, axis.max_position, axis.min_deg, axis.max_deg),
       decode_signed_15(speed_raw) * kSpeedUnitDegPerSecond * feedback_direction,
-      decode_signed_15(current_raw)};
+      decode_signed_15(current_raw),
+      static_cast<int>(telemetry[kPresentTemperatureAddress - kPresentPositionAddress])};
   }
 
-  std::array<ServoState, 4> read_all()
+  std::array<ServoState, 4> read_all(
+    SyncReadTiming * timing = nullptr, int timeout_ms_override = -1)
   {
     std::array<ServoState, 4> states{};
     std::vector<std::size_t> enabled_indices;
@@ -746,15 +912,16 @@ private:
       return states;
     }
 
-    const auto position_speed = bus_->sync_read_register(
-      enabled_ids, kPresentPositionAddress, 4);
-    const auto currents = bus_->sync_read_register(enabled_ids, kPresentCurrentAddress, 2);
+    // One HLS block contains position, speed, temperature, and present current.
+    // Reading it atomically avoids using a temperature/current sample from a
+    // different bus cycle than the position safety decision.
+    const auto telemetry = bus_->sync_read_register(
+      enabled_ids, kPresentPositionAddress, 15, timing, timeout_ms_override);
     for (std::size_t response_index = 0; response_index < enabled_indices.size();
       ++response_index)
     {
       const auto axis_index = enabled_indices[response_index];
-      states[axis_index] = decode_servo_state(
-        axes_[axis_index], position_speed[response_index], currents[response_index]);
+      states[axis_index] = decode_servo_state(axes_[axis_index], telemetry[response_index]);
     }
     return states;
   }
@@ -762,7 +929,6 @@ private:
   void read_initial_states()
   {
     const auto states = read_all();
-    std::lock_guard<std::mutex> lock(state_mutex_);
     states_ = states;
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       setpoints_[i].angle_deg = clamp(states[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg);
@@ -771,39 +937,50 @@ private:
     }
   }
 
-  void arm()
+  // Called only by the serial/control owner. A servo power or signal-board reset
+  // clears volatile mode/torque registers even when the port itself recovers.
+  void enable_torque_in_current_mode()
   {
-    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
-    if (armed_.load()) {
-      return;
-    }
-    for (const auto & axis : axes_) {
-      if (!axis.enabled) {
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      const auto & axis = axes_[i];
+      if (!axis.enabled || axis_faulted_[i].load()) {
         continue;
       }
+      // Always start from zero current so recovering hardware cannot apply a
+      // stale goal while its operating mode and torque state are restored.
       bus_->write_byte(axis.servo_id, kTorqueEnableAddress, 0);
       bus_->write_byte(axis.servo_id, kModeAddress, kCurrentMode);
       bus_->write_word(axis.servo_id, kGoalCurrentAddress, encode_signed_15(0));
       bus_->write_byte(axis.servo_id, kTorqueEnableAddress, 1);
     }
+  }
+
+  void arm()
+  {
+    if (armed_.load()) {
+      return;
+    }
+    enable_torque_in_current_mode();
     overcurrent_condition_active_.fill(false);
+    hard_overcurrent_condition_active_.fill(false);
     current_limit_active_.fill(false);
+    overcurrent_hold_active_.fill(false);
+    limit_recovery_active_.fill(false);
     serial_recovery_hold_active_.store(false);
     serial_hold_resume_startup_home_.store(false);
     armed_.store(true);
-    std::lock_guard<std::mutex> lock(state_mutex_);
     current_limit_active_status_.fill(false);
     mode_ = "TRACKING";
   }
 
   void safe_stop()
   {
-    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     armed_.store(false);
     startup_homing_.store(false);
     serial_recovery_hold_active_.store(false);
     serial_hold_resume_startup_home_.store(false);
     overcurrent_condition_active_.fill(false);
+    hard_overcurrent_condition_active_.fill(false);
     current_limit_active_.fill(false);
     if (!bus_) {
       return;
@@ -827,17 +1004,309 @@ private:
         }
       } catch (...) {}
     }
-    std::lock_guard<std::mutex> lock(state_mutex_);
     current_limit_active_status_.fill(false);
+    currents_.fill(0);
     if (mode_ != "ERROR") {mode_ = "IDLE";}
   }
 
-  void latch_fault(const std::string & message)
+  // Called only by the serial/control owner. Unlike safe_stop(), this isolates a
+  // mechanical or thermal failure to one axis and leaves the others tracking.
+  void safe_stop_axis_locked(std::size_t index)
+  {
+    if (!bus_ || !axes_[index].enabled) {
+      return;
+    }
+    const auto & axis = axes_[index];
+    try {
+      bus_->write_word(axis.servo_id, kGoalCurrentAddress, encode_signed_15(0));
+    } catch (...) {}
+    try {
+      bus_->write_byte(axis.servo_id, kTorqueEnableAddress, 0);
+      if (restore_position_mode_) {
+        bus_->write_byte(axis.servo_id, kModeAddress, kPositionMode);
+      }
+    } catch (...) {}
+  }
+
+  void latch_axis_fault_locked(std::size_t index, const std::string & reason)
+  {
+    if (axis_faulted_[index].exchange(true)) {
+      return;
+    }
+    limit_recovery_active_[index] = false;
+    overcurrent_hold_active_[index] = false;
+    thermal_hold_active_[index] = false;
+    thermal_derated_[index] = false;
+    current_limit_active_[index] = false;
+    safe_stop_axis_locked(index);
+    axis_protection_status_[index] = "FAULT";
+    axis_fault_reason_[index] = reason;
+    RCLCPP_ERROR(get_logger(), "ear axis safety disable: axis=%s reason=%s",
+      axes_[index].name.c_str(), reason.c_str());
+  }
+
+  void clear_axis_protections()
+  {
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      axis_faulted_[i].store(false);
+    }
+    limit_recovery_active_.fill(false);
+    overcurrent_hold_active_.fill(false);
+    thermal_hold_active_.fill(false);
+    thermal_derated_.fill(false);
+    overcurrent_condition_active_.fill(false);
+    hard_overcurrent_condition_active_.fill(false);
+    current_limit_active_.fill(false);
+    axis_protection_status_.fill("NORMAL");
+    axis_fault_reason_.fill("");
+    current_limit_active_status_.fill(false);
+  }
+
+  std::string axis_protection_name(std::size_t index) const
+  {
+    if (axis_faulted_[index].load()) {return "FAULT";}
+    if (limit_recovery_active_[index]) {return "LIMIT_RECOVERY";}
+    if (thermal_hold_active_[index]) {return "THERMAL_HOLD";}
+    if (overcurrent_hold_active_[index]) {return "OVERCURRENT_HOLD";}
+    if (thermal_derated_[index]) {return "THERMAL_DERATE";}
+    return "NORMAL";
+  }
+
+  static int64_t steady_time_ns(std::chrono::steady_clock::time_point time)
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      time.time_since_epoch()).count();
+  }
+
+  static int64_t elapsed_us(SteadyTimePoint end, SteadyTimePoint start)
+  {
+    if (end == SteadyTimePoint{} || start == SteadyTimePoint{}) {
+      return -1;
+    }
+    return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+  }
+
+  static std::string csv_quote(const std::string & value)
+  {
+    std::string quoted{"\""};
+    for (const char character : value) {
+      quoted += character == '\"' ? "\"\"" : std::string(1, character);
+    }
+    return quoted + "\"";
+  }
+
+  void record_latency_sample(ControlCycleTiming timing) noexcept
+  {
+    if (!latency_recording_enabled_) {
+      return;
+    }
+    try {
+      if (latency_samples_.size() < latency_max_samples_) {
+        latency_samples_.push_back(std::move(timing));
+      } else {
+        ++latency_dropped_samples_;
+      }
+    } catch (...) {
+      ++latency_dropped_samples_;
+    }
+  }
+
+  void write_latency_csv() noexcept
+  {
+    if (!latency_recording_enabled_ || latency_samples_.empty()) {
+      return;
+    }
+    try {
+      const std::filesystem::path output_path(latency_csv_path_);
+      if (!output_path.parent_path().empty()) {
+        std::filesystem::create_directories(output_path.parent_path());
+      }
+      std::ofstream output(output_path, std::ios::trunc);
+      if (!output) {
+        RCLCPP_ERROR(
+          get_logger(), "cannot write ear latency CSV: %s", latency_csv_path_.c_str());
+        return;
+      }
+      output <<
+        "sequence,success,startup_homing,t0_ns,t1_ns,t2_ns,t3_ns,t4_ns,t5_ns,t6_ns,"
+        "t7_ns,t8_ns,t9_ns,wake_jitter_us,read_tx_us,first_byte_wait_us,"
+        "response_collection_us,feedback_wait_us,read_total_us,compute_us,current_write_us,"
+        "feedback_to_write_us,cycle_us,deadline_slack_us,target_age_at_write_us,error\n";
+      const int64_t period_us = static_cast<int64_t>(
+        std::llround(1000000.0 / std::max(1.0, control_rate_hz_)));
+      for (const auto & sample : latency_samples_) {
+        const auto & read = sample.sync_read;
+        const int64_t cycle_from_schedule_us = elapsed_us(
+          sample.step_complete, sample.scheduled_at);
+        int64_t target_age_us = -1;
+        if (sample.current_write_complete != SteadyTimePoint{} &&
+          sample.target_received_ns > 0)
+        {
+          target_age_us =
+            (steady_time_ns(sample.current_write_complete) - sample.target_received_ns) / 1000;
+        }
+        output << sample.sequence << ',' << (sample.success ? 1 : 0) << ',' <<
+          (sample.startup_homing ? 1 : 0) << ',' <<
+          steady_time_ns(sample.scheduled_at) << ',' <<
+          steady_time_ns(sample.loop_woke_at) << ',' <<
+          steady_time_ns(read.request_started) << ',' <<
+          steady_time_ns(read.request_sent) << ',' <<
+          steady_time_ns(read.first_response_byte) << ',' <<
+          steady_time_ns(read.responses_complete) << ',' <<
+          steady_time_ns(sample.compute_complete) << ',' <<
+          steady_time_ns(sample.current_write_started) << ',' <<
+          steady_time_ns(sample.current_write_complete) << ',' <<
+          steady_time_ns(sample.step_complete) << ',' <<
+          elapsed_us(sample.loop_woke_at, sample.scheduled_at) << ',' <<
+          elapsed_us(read.request_sent, read.request_started) << ',' <<
+          elapsed_us(read.first_response_byte, read.request_sent) << ',' <<
+          elapsed_us(read.responses_complete, read.first_response_byte) << ',' <<
+          elapsed_us(read.responses_complete, read.request_sent) << ',' <<
+          elapsed_us(read.responses_complete, read.request_started) << ',' <<
+          elapsed_us(sample.compute_complete, read.responses_complete) << ',' <<
+          elapsed_us(sample.current_write_complete, sample.current_write_started) << ',' <<
+          elapsed_us(sample.current_write_complete, read.responses_complete) << ',' <<
+          elapsed_us(sample.step_complete, sample.loop_woke_at) << ',' <<
+          (cycle_from_schedule_us < 0 ? -1 : period_us - cycle_from_schedule_us) << ',' <<
+          target_age_us << ',' << csv_quote(sample.error) << '\n';
+      }
+      output.close();
+      RCLCPP_INFO(
+        get_logger(), "ear latency CSV written: path=%s samples=%zu dropped=%zu",
+        latency_csv_path_.c_str(), latency_samples_.size(), latency_dropped_samples_);
+    } catch (const std::exception & error) {
+      RCLCPP_ERROR(get_logger(), "failed to write ear latency CSV: %s", error.what());
+    }
+  }
+
+  static bool is_serial_communication_error(const std::string & message)
+  {
+    return message.find("servo response timeout") != std::string::npos ||
+           message.find("servo response ID mismatch") != std::string::npos ||
+           message.find("servo response checksum mismatch") != std::string::npos ||
+           message.find("servo response length mismatch") != std::string::npos ||
+           message.find("servo serial port is closed") != std::string::npos ||
+           message.find("cannot open ") != std::string::npos;
+  }
+
+  void handle_dm_state(const msg::BodyMotorState & message)
+  {
+    const auto received_at = std::chrono::steady_clock::now();
+    dm_ingress_snapshot_.received = true;
+    dm_ingress_snapshot_.received_at = received_at;
+    for (std::size_t i = 0; i < dm_ingress_snapshot_.online.size(); ++i) {
+      dm_ingress_snapshot_.online[i] = message.online[i];
+      dm_ingress_snapshot_.state[i] = message.state[i];
+      const int64_t stamp_ns =
+        static_cast<int64_t>(message.feedback_stamp[i].sec) * 1000000000LL +
+        static_cast<int64_t>(message.feedback_stamp[i].nanosec);
+      if (stamp_ns > 0 && stamp_ns != dm_ingress_snapshot_.feedback_stamp_ns[i]) {
+        dm_ingress_snapshot_.feedback_stamp_ns[i] = stamp_ns;
+        dm_ingress_snapshot_.feedback_advanced_at[i] = received_at;
+      }
+    }
+    const unsigned int published = published_dm_buffer_.load(std::memory_order_seq_cst);
+    const unsigned int writable = 1U - published;
+    if (dm_buffer_readers_[writable].load(std::memory_order_seq_cst) == 0U) {
+      dm_buffers_[writable] = dm_ingress_snapshot_;
+      published_dm_buffer_.store(writable, std::memory_order_seq_cst);
+    }
+  }
+
+  bool dm_axes_running(std::string * reason = nullptr)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    const unsigned int published = published_dm_buffer_.load(std::memory_order_seq_cst);
+    dm_buffer_readers_[published].fetch_add(1, std::memory_order_seq_cst);
+    if (published == published_dm_buffer_.load(std::memory_order_seq_cst)) {
+      control_dm_snapshot_ = dm_buffers_[published];
+    }
+    dm_buffer_readers_[published].fetch_sub(1, std::memory_order_seq_cst);
+    const auto & dm = control_dm_snapshot_;
+    if (!dm.received) {
+      if (reason) {*reason = "no /body_motors/state message received";}
+      return false;
+    }
+    const double state_age = std::chrono::duration<double>(now - dm.received_at).count();
+    if (state_age > dm_feedback_timeout_seconds_) {
+      if (reason) {
+        std::ostringstream stream;
+        stream << std::fixed << std::setprecision(3) <<
+          "DM state message stale age=" << state_age << "s";
+        *reason = stream.str();
+      }
+      return false;
+    }
+    static constexpr std::array<const char *, 3> names{"yaw", "roll", "pitch"};
+    for (std::size_t i = 0; i < dm.online.size(); ++i) {
+      if (!dm.online[i]) {
+        if (reason) {*reason = std::string("DM axis offline: ") + names[i];}
+        return false;
+      }
+      if (dm.state[i] != 1) {
+        if (reason) {
+          *reason = std::string("DM axis not enabled: ") + names[i] +
+            " state=" + std::to_string(dm.state[i]);
+        }
+        return false;
+      }
+      if (dm.feedback_stamp_ns[i] <= 0) {
+        if (reason) {*reason = std::string("DM axis has no feedback: ") + names[i];}
+        return false;
+      }
+      const double feedback_age = std::chrono::duration<double>(
+        now - dm.feedback_advanced_at[i]).count();
+      if (feedback_age > dm_feedback_timeout_seconds_) {
+        if (reason) {
+          std::ostringstream stream;
+          stream << std::fixed << std::setprecision(3) << "DM axis feedback stale: " <<
+            names[i] << " age=" << feedback_age << "s";
+          *reason = stream.str();
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void schedule_auto_recovery(const std::string & message)
+  {
+    fault_latched_.store(true);
+    auto_recovery_homing_.store(false);
+    auto_recovery_pending_.store(true);
+    startup_home_complete_.store(false);
+    const auto retry_at = std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(auto_recovery_retry_seconds_));
+    next_auto_recovery_attempt_ns_.store(steady_time_ns(retry_at));
+    last_error_ = message;
+    mode_ = "AUTO_RECOVERY_WAIT";
+  }
+
+  void cancel_auto_recovery()
+  {
+    auto_recovery_pending_.store(false);
+    auto_recovery_homing_.store(false);
+    next_auto_recovery_attempt_ns_.store(0);
+  }
+
+  void latch_fault(const std::string & message, bool auto_recoverable = false)
   {
     fault_latched_.store(true);
     startup_homing_.store(false);
+    auto_recovery_homing_.store(false);
     safe_stop();
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (auto_recovery_enabled_ && auto_recoverable) {
+      auto_recovery_attempt_count_.store(0);
+      schedule_auto_recovery(message);
+      RCLCPP_WARN(
+        get_logger(),
+        "ear safety disable is eligible for automatic recovery; checking all three DM "
+        "axes and retrying every %.3fs",
+        auto_recovery_retry_seconds_);
+      return;
+    }
+    cancel_auto_recovery();
     last_error_ = message;
     mode_ = "ERROR";
   }
@@ -878,9 +1347,18 @@ private:
 
   std::array<Setpoint, 4> sample_setpoints(std::chrono::steady_clock::time_point now)
   {
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    // All trajectory state has one writer: control_thread_. ROS callbacks can
+    // only submit immutable mailbox commands, so this path requires no lock.
     const double duration = std::max(0.05, trajectory_duration_);
-    if (startup_homing_.load()) {
+    const bool startup_homing = startup_homing_.load();
+    double dt = 0.0;
+    if (!startup_homing) {
+      dt = clamp(
+        std::chrono::duration<double>(now - last_setpoint_update_at_).count(), 0.0, 0.1);
+      last_setpoint_update_at_ = now;
+    }
+
+    if (startup_homing) {
       const double elapsed = std::chrono::duration<double>(
         now - trajectory_started_at_).count();
       const double u = clamp(elapsed / duration, 0.0, 1.0);
@@ -902,9 +1380,6 @@ private:
       }
       return output;
     }
-    const double dt = clamp(
-      std::chrono::duration<double>(now - last_setpoint_update_at_).count(), 0.0, 0.1);
-    last_setpoint_update_at_ = now;
     std::array<Setpoint, 4> output{};
     for (std::size_t i = 0; i < output.size(); ++i) {
       const double error = trajectory_goal_[i].angle_deg - setpoints_[i].angle_deg;
@@ -948,22 +1423,51 @@ private:
     const std::array<ServoState, 4> & states,
     std::chrono::steady_clock::time_point now)
   {
-    if (!enable_overcurrent_protection_) {
+    if (!enable_overcurrent_protection_ && !enable_hard_overcurrent_protection_) {
       overcurrent_condition_active_.fill(false);
+      hard_overcurrent_condition_active_.fill(false);
       current_limit_active_.fill(false);
       return;
     }
     for (std::size_t i = 0; i < axes_.size(); ++i) {
-      if (!axes_[i].enabled) {
+      if (!axes_[i].enabled || axis_faulted_[i].load()) {
+        overcurrent_condition_active_[i] = false;
+        hard_overcurrent_condition_active_[i] = false;
+        current_limit_active_[i] = false;
+        continue;
+      }
+      const int feedback_current = std::abs(states[i].present_current);
+      if (enable_hard_overcurrent_protection_ &&
+        feedback_current > hard_overcurrent_threshold_raw_)
+      {
+        if (!hard_overcurrent_condition_active_[i]) {
+          hard_overcurrent_condition_active_[i] = true;
+          hard_overcurrent_condition_since_[i] = now;
+        } else {
+          const double duration = std::chrono::duration<double>(
+            now - hard_overcurrent_condition_since_[i]).count();
+          if (duration >= hard_overcurrent_duration_seconds_) {
+            std::ostringstream reason;
+            reason << "hard overcurrent feedback_raw=" << states[i].present_current <<
+              " threshold_raw=" << hard_overcurrent_threshold_raw_ <<
+              " duration=" << std::fixed << std::setprecision(2) << duration << "s";
+            latch_axis_fault_locked(i, reason.str());
+            continue;
+          }
+        }
+      } else {
+        hard_overcurrent_condition_active_[i] = false;
+      }
+      if (!enable_overcurrent_protection_) {
         overcurrent_condition_active_[i] = false;
         current_limit_active_[i] = false;
+        overcurrent_hold_active_[i] = false;
         continue;
       }
       if (current_limit_active_[i]) {
         continue;
       }
-      const bool overcurrent =
-        std::abs(states[i].present_current) > overcurrent_threshold_raw_;
+      const bool overcurrent = feedback_current > overcurrent_threshold_raw_;
       if (!overcurrent) {
         overcurrent_condition_active_[i] = false;
         continue;
@@ -977,63 +1481,285 @@ private:
         now - overcurrent_condition_since_[i]).count();
       if (overcurrent_seconds >= overcurrent_duration_seconds_) {
         current_limit_active_[i] = true;
+        overcurrent_hold_active_[i] = true;
+        overcurrent_hold_setpoints_[i] = {
+          clamp(states[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg), 0.0, 0.0};
         overcurrent_condition_active_[i] = false;
         RCLCPP_WARN(
           get_logger(),
-          "sustained overcurrent protection activated: axis=%s feedback_current=%dmA "
-          "duration=%.2fs command_current_limit=%dmA; torque remains enabled",
+          "sustained overcurrent protection holding one axis: axis=%s feedback_current_raw=%d "
+          "duration=%.2fs command_current_limit_raw=%d",
           axes_[i].name.c_str(), states[i].present_current, overcurrent_seconds,
           overcurrent_limit_raw_);
       }
     }
   }
 
-  bool control_step()
+  void update_temperature_protection(
+    const std::array<ServoState, 4> & states,
+    std::chrono::steady_clock::time_point now)
   {
-    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
-    if (!armed_.load()) {return false;}
-    const auto states = read_all();
-    const auto now = std::chrono::steady_clock::now();
-    const auto setpoints = sample_setpoints(now);
-    update_overcurrent_protection(states, now);
-    std::array<int, 4> currents{};
-    std::vector<std::pair<int, uint16_t>> goal_currents;
-    goal_currents.reserve(axes_.size());
+    if (!enable_temperature_protection_) {
+      thermal_derated_.fill(false);
+      thermal_hold_active_.fill(false);
+      return;
+    }
     for (std::size_t i = 0; i < axes_.size(); ++i) {
-      const auto & axis = axes_[i];
-      if (!axis.enabled) {
+      if (!axes_[i].enabled || axis_faulted_[i].load()) {
         continue;
       }
-      const double effort = axis.kp * (setpoints[i].angle_deg - states[i].angle_deg) +
-        axis.kd * (setpoints[i].speed_deg_s - states[i].speed_deg_s);
-      int current = static_cast<int>(std::lround(effort * axis.current_sign));
-      if (enable_position_limit_protection_) {
-        current = apply_margin(axis, states[i], current);
+      const int temperature = states[i].temperature_c;
+      if (temperature >= temperature_disable_c_) {
+        std::ostringstream reason;
+        reason << "overtemperature=" << temperature << "C disable_threshold=" <<
+          temperature_disable_c_ << "C";
+        latch_axis_fault_locked(i, reason.str());
+        continue;
       }
-      int current_limit = startup_homing_.load() ?
-        (startup_home_retry_active_.load() ? startup_home_retry_max_current_raw_ :
-        startup_home_max_current_raw_) : max_current_raw_;
-      if (current_limit_active_[i]) {
-        current_limit = std::min(current_limit, overcurrent_limit_raw_);
+      thermal_derated_[i] = temperature >= temperature_derate_c_;
+      if (temperature >= temperature_hold_c_) {
+        if (!thermal_hold_active_[i]) {
+          thermal_hold_active_[i] = true;
+          thermal_hold_setpoints_[i] = {
+            clamp(states[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg), 0.0, 0.0};
+          RCLCPP_WARN(get_logger(),
+            "ear thermal hold activated: axis=%s temperature=%dC hold_threshold=%dC",
+            axes_[i].name.c_str(), temperature, temperature_hold_c_);
+        }
+        thermal_below_resume_since_[i] = {};
+        continue;
       }
-      current = std::clamp(current, -current_limit, current_limit);
-      goal_currents.emplace_back(axis.servo_id, encode_signed_15(current));
-      currents[i] = current;
+      if (!thermal_hold_active_[i]) {
+        continue;
+      }
+      if (temperature > temperature_resume_c_) {
+        thermal_below_resume_since_[i] = {};
+        continue;
+      }
+      if (thermal_below_resume_since_[i] == std::chrono::steady_clock::time_point{}) {
+        thermal_below_resume_since_[i] = now;
+        continue;
+      }
+      if (std::chrono::duration<double>(now - thermal_below_resume_since_[i]).count() >=
+        temperature_resume_hold_seconds_)
+      {
+        thermal_hold_active_[i] = false;
+        thermal_below_resume_since_[i] = {};
+        RCLCPP_INFO(get_logger(),
+          "ear thermal hold cleared: axis=%s temperature=%dC below %dC for %.1fs",
+          axes_[i].name.c_str(), temperature, temperature_resume_c_,
+          temperature_resume_hold_seconds_);
+      }
     }
-    bus_->sync_write_words(kGoalCurrentAddress, goal_currents);
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    states_ = states;
-    setpoints_ = setpoints;
-    currents_ = currents;
-    current_limit_active_status_ = current_limit_active_;
-    return true;
+  }
+
+  // The failed SyncRead has already been drained by HlsSerialBus before this is
+  // called. Keep the first missed-feedback cycle continuous by retransmitting
+  // the last command that was computed from a complete, safety-checked sample.
+  // A second consecutive miss (the default) releases current to zero.
+  std::string write_serial_failure_fallback(int failure_number) noexcept
+  {
+    try {
+      const bool hold_last = failure_number < serial_zero_current_after_failures_;
+      std::array<int, 4> fallback_currents{};
+      if (hold_last) {
+        fallback_currents = currents_;
+      }
+
+      std::vector<std::pair<int, uint16_t>> goal_currents;
+      goal_currents.reserve(axes_.size());
+      for (std::size_t i = 0; i < axes_.size(); ++i) {
+        if (!axes_[i].enabled || axis_faulted_[i].load()) {
+          continue;
+        }
+        const int current = hold_last ?
+          std::clamp(fallback_currents[i], -max_current_raw_, max_current_raw_) : 0;
+        goal_currents.emplace_back(axes_[i].servo_id, encode_signed_15(current));
+        fallback_currents[i] = current;
+      }
+      bus_->sync_write_words(kGoalCurrentAddress, goal_currents);
+      if (!hold_last) {
+        currents_.fill(0);
+      }
+      std::ostringstream result;
+      result << "serial_fallback=" << (hold_last ? "hold_last_safe_current" : "zero_current") <<
+        " failure=" << failure_number << "/" << serial_zero_current_after_failures_;
+      return result.str();
+    } catch (const std::exception & error) {
+      return "serial_fallback_write_failed=" + std::string(error.what());
+    } catch (...) {
+      return "serial_fallback_write_failed=unknown_exception";
+    }
+  }
+
+  bool control_step(
+    SteadyTimePoint scheduled_at, SteadyTimePoint loop_woke_at,
+    int preceding_serial_failures)
+  {
+    ControlCycleTiming timing;
+    timing.sequence = ++latency_sequence_;
+    timing.scheduled_at = scheduled_at;
+    timing.loop_woke_at = loop_woke_at;
+    timing.startup_homing = startup_homing_.load();
+    if (!armed_.load()) {return false;}
+    try {
+      const auto states = read_all(&timing.sync_read, runtime_feedback_timeout_ms_);
+      const auto now = std::chrono::steady_clock::now();
+      const auto setpoints = sample_setpoints(now);
+      const bool recovering_from_zero_current =
+        preceding_serial_failures >= serial_zero_current_after_failures_;
+      update_overcurrent_protection(states, now);
+      update_temperature_protection(states, now);
+      std::array<int, 4> currents{};
+      std::vector<std::pair<int, uint16_t>> goal_currents;
+      goal_currents.reserve(axes_.size());
+      for (std::size_t i = 0; i < axes_.size(); ++i) {
+        const auto & axis = axes_[i];
+        if (!axis.enabled || axis_faulted_[i].load()) {
+          continue;
+        }
+        Setpoint effective_setpoint = setpoints[i];
+        if (thermal_hold_active_[i]) {
+          effective_setpoint = thermal_hold_setpoints_[i];
+        }
+        if (overcurrent_hold_active_[i]) {
+          effective_setpoint = overcurrent_hold_setpoints_[i];
+        }
+        if (enable_position_limit_protection_) {
+          const int raw_low = std::min(axis.min_position, axis.max_position);
+          const int raw_high = std::max(axis.min_position, axis.max_position);
+          const bool outside_low = states[i].position < raw_low;
+          const bool outside_high = states[i].position > raw_high;
+          if (states[i].position < raw_low - position_slack_ ||
+            states[i].position > raw_high + position_slack_)
+          {
+            std::ostringstream reason;
+            reason << "position=" << states[i].position << " outside hard range=" <<
+              raw_low - position_slack_ << ".." << raw_high + position_slack_;
+            latch_axis_fault_locked(i, reason.str());
+            continue;
+          }
+          if (outside_low || outside_high) {
+            if (!limit_recovery_active_[i]) {
+              limit_recovery_active_[i] = true;
+              limit_recovery_since_[i] = now;
+              limit_recovery_setpoints_[i] = {
+                outside_low ?
+                clamp(axis.min_deg + limit_recovery_margin_deg_, axis.min_deg, axis.max_deg) :
+                clamp(axis.max_deg - limit_recovery_margin_deg_, axis.min_deg, axis.max_deg),
+                0.0, 0.0};
+              RCLCPP_WARN(get_logger(),
+                "ear soft limit recovery activated: axis=%s raw_position=%d "
+                "recovery_target=%.2fdeg",
+                axis.name.c_str(), states[i].position, limit_recovery_setpoints_[i].angle_deg);
+            }
+            if (std::chrono::duration<double>(now - limit_recovery_since_[i]).count() >=
+              limit_recovery_timeout_seconds_)
+            {
+              std::ostringstream reason;
+              reason << "soft limit recovery timeout raw_position=" << states[i].position <<
+                " timeout=" << std::fixed << std::setprecision(2) <<
+                limit_recovery_timeout_seconds_ << "s";
+              latch_axis_fault_locked(i, reason.str());
+              continue;
+            }
+          }
+          if (limit_recovery_active_[i]) {
+            effective_setpoint = limit_recovery_setpoints_[i];
+            if (std::abs(states[i].angle_deg - effective_setpoint.angle_deg) <= 0.5) {
+              limit_recovery_active_[i] = false;
+            }
+          }
+        }
+        const double effort = axis.kp * (effective_setpoint.angle_deg - states[i].angle_deg) +
+          axis.kd * (effective_setpoint.speed_deg_s - states[i].speed_deg_s);
+        int current = static_cast<int>(std::lround(effort * axis.current_sign));
+        if (enable_position_limit_protection_) {
+          current = apply_margin(axis, states[i], current);
+        }
+        int current_limit = startup_homing_.load() ?
+          (startup_home_retry_active_.load() ? startup_home_retry_max_current_raw_ :
+          startup_home_max_current_raw_) : max_current_raw_;
+        if (current_limit_active_[i]) {
+          current_limit = std::min(current_limit, overcurrent_limit_raw_);
+        }
+        if (thermal_derated_[i]) {
+          current_limit = std::min(current_limit, temperature_derate_current_raw_);
+        }
+        if (thermal_hold_active_[i]) {
+          current_limit = std::min(current_limit, temperature_hold_current_raw_);
+        }
+        if (limit_recovery_active_[i]) {
+          current_limit = std::min(current_limit, limit_recovery_current_raw_);
+        }
+        current = std::clamp(current, -current_limit, current_limit);
+        // Once consecutive read failures have released current, do not insert
+        // one nonzero command between the first recovered read and the mode/
+        // torque reinitialization performed by finish_serial_recovery_hold().
+        if (recovering_from_zero_current) {
+          current = 0;
+        }
+        goal_currents.emplace_back(axis.servo_id, encode_signed_15(current));
+        currents[i] = current;
+      }
+      timing.compute_complete = std::chrono::steady_clock::now();
+      timing.current_write_started = timing.compute_complete;
+      timing.target_received_ns = last_target_received_ns_.load();
+      bus_->sync_write_words(kGoalCurrentAddress, goal_currents);
+      timing.current_write_complete = std::chrono::steady_clock::now();
+      states_ = states;
+      setpoints_ = setpoints;
+      currents_ = currents;
+      current_limit_active_status_ = current_limit_active_;
+      for (std::size_t i = 0; i < axes_.size(); ++i) {
+        axis_protection_status_[i] = axis_protection_name(i);
+      }
+      timing.step_complete = std::chrono::steady_clock::now();
+      timing.success = true;
+      record_latency_sample(std::move(timing));
+      return true;
+    } catch (const std::exception & error) {
+      std::string fallback_result;
+      if (is_serial_communication_error(error.what()) &&
+        timing.sync_read.request_started != SteadyTimePoint{} &&
+        timing.current_write_started == SteadyTimePoint{} && armed_.load())
+      {
+        timing.current_write_started = std::chrono::steady_clock::now();
+        timing.target_received_ns = last_target_received_ns_.load();
+        fallback_result = write_serial_failure_fallback(preceding_serial_failures + 1);
+        timing.current_write_complete = std::chrono::steady_clock::now();
+      }
+      timing.step_complete = std::chrono::steady_clock::now();
+      timing.error = error.what();
+      if (!fallback_result.empty()) {
+        timing.error += "; " + fallback_result;
+      }
+      const bool fallback_write_failed =
+        fallback_result.find("serial_fallback_write_failed=") != std::string::npos;
+      const std::string recorded_error = timing.error;
+      record_latency_sample(std::move(timing));
+      if (fallback_write_failed) {
+        // Do not report continuity when the bus could not accept the fallback
+        // command. Escalate the combined read/write failure to the outer safety
+        // state machine, which will attempt a full safe stop.
+        throw std::runtime_error(recorded_error);
+      }
+      throw;
+    } catch (...) {
+      timing.step_complete = std::chrono::steady_clock::now();
+      timing.error = "unknown control-step exception";
+      record_latency_sample(std::move(timing));
+      throw;
+    }
   }
 
   bool startup_home_settled()
   {
-    std::lock_guard<std::mutex> lock(state_mutex_);
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       if (!axes_[i].enabled) {
+        continue;
+      }
+      if (axis_faulted_[i].load()) {
         continue;
       }
       if (std::abs(states_[i].angle_deg - startup_neutral_targets_[i]) >
@@ -1048,9 +1774,8 @@ private:
 
   void log_startup_home_diagnostics(const char * reason)
   {
-    std::lock_guard<std::mutex> lock(state_mutex_);
     for (std::size_t i = 0; i < axes_.size(); ++i) {
-      if (!axes_[i].enabled) {
+      if (!axes_[i].enabled || axis_faulted_[i].load()) {
         continue;
       }
       const double error_deg = startup_neutral_targets_[i] - states_[i].angle_deg;
@@ -1073,7 +1798,6 @@ private:
 
     serial_hold_resume_startup_home_.store(startup_homing_.exchange(false));
     overcurrent_condition_active_.fill(false);
-    std::lock_guard<std::mutex> lock(state_mutex_);
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       const Setpoint hold{
         clamp(states_[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg), 0.0, 0.0};
@@ -1093,21 +1817,44 @@ private:
   void finish_serial_recovery_hold(int failed_cycles, double outage_seconds)
   {
     const auto now = std::chrono::steady_clock::now();
-    const bool resume_startup_home = serial_hold_resume_startup_home_.exchange(false);
-    {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      last_setpoint_update_at_ = now;
-      last_target_at_ = now;
-      last_error_.clear();
-      mode_ = "TRACKING";
+    const bool recovering_from_zero_current =
+      failed_cycles >= serial_zero_current_after_failures_;
+    bool resume_startup_home = false;
+    if (!running_.load() || !armed_.load()) {
+      return;
     }
+
+    // Preserve continuity after one isolated dropped feedback frame: the
+    // recovered control_step has already sent a command computed from fresh
+    // feedback. After two or more misses, rebuild mode/torque at zero.
+    if (recovering_from_zero_current) {
+      enable_torque_in_current_mode();
+    }
+    resume_startup_home = serial_hold_resume_startup_home_.exchange(false);
+    last_setpoint_update_at_ = now;
+    last_target_at_ = now;
+    last_target_applied_ns_.store(steady_time_ns(now));
+    if (recovering_from_zero_current) {
+      currents_.fill(0);
+    }
+    last_error_.clear();
+    mode_ = "TRACKING";
     overcurrent_condition_active_.fill(false);
     serial_recovery_hold_active_.store(false);
-    RCLCPP_WARN(
-      get_logger(),
-      "servo serial communication recovered after %.3fs and %d failed cycle(s); "
-      "holding the last reliable position until a fresh target arrives",
-      outage_seconds, failed_cycles);
+    if (recovering_from_zero_current) {
+      RCLCPP_WARN(
+        get_logger(),
+        "servo serial communication recovered after %.3fs and %d failed cycle(s); "
+        "current mode and torque re-enabled at zero current; holding the last reliable "
+        "position until a fresh target arrives",
+        outage_seconds, failed_cycles);
+    } else {
+      RCLCPP_WARN(
+        get_logger(),
+        "servo serial communication recovered after one failed cycle (%.3fs); "
+        "continued from fresh feedback without a zero-current discontinuity",
+        outage_seconds);
+    }
     if (resume_startup_home) {
       RCLCPP_WARN(
         get_logger(), "serial recovery interrupted startup_home; restarting homing from hold");
@@ -1116,13 +1863,109 @@ private:
     }
   }
 
+  void attempt_auto_recovery(std::chrono::steady_clock::time_point now)
+  {
+    if (!auto_recovery_pending_.load() ||
+      steady_time_ns(now) < next_auto_recovery_attempt_ns_.load())
+    {
+      return;
+    }
+
+    const auto next_retry = now +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(auto_recovery_retry_seconds_));
+    next_auto_recovery_attempt_ns_.store(steady_time_ns(next_retry));
+    std::string dm_reason;
+    if (!dm_axes_running(&dm_reason)) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "ear auto-recovery waiting: all three DM axes must remain online, enabled, and "
+        "publishing fresh feedback; reason=%s",
+        dm_reason.c_str());
+      return;
+    }
+
+    const int attempt = auto_recovery_attempt_count_.fetch_add(1) + 1;
+    RCLCPP_WARN(
+      get_logger(),
+      "ear auto-recovery attempt=%d: DM yaw/roll/pitch are running; reopen servo bus and "
+      "move smoothly to neutral over %.3fs",
+      attempt, auto_recovery_home_duration_seconds_);
+    try {
+      std::array<ServoState, 4> states{};
+      if (!running_.load()) {
+        return;
+      }
+      armed_.store(false);
+      bus_->close_port();
+      bus_->open_port();
+      states = read_all();
+      states_ = states;
+      currents_.fill(0);
+      current_limit_active_status_.fill(false);
+      for (std::size_t i = 0; i < axes_.size(); ++i) {
+        const Setpoint measured{
+          clamp(states[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg), 0.0, 0.0};
+        setpoints_[i] = measured;
+        trajectory_start_[i] = measured;
+        trajectory_goal_[i] = measured;
+      }
+      last_error_.clear();
+      mode_ = "AUTO_RECOVERY_HOME";
+      startup_home_complete_.store(false);
+      startup_home_retry_count_.store(0);
+      startup_home_retry_active_.store(false);
+      live_agent_target_received_.store(false);
+      fault_latched_.store(false);
+      auto_recovery_pending_.store(false);
+      auto_recovery_homing_.store(true);
+      start_startup_home(auto_recovery_home_duration_seconds_);
+      mode_ = "AUTO_RECOVERY_HOME";
+    } catch (const std::exception & error) {
+      const std::string message = error.what();
+      if (is_serial_communication_error(message)) {
+        safe_stop();
+        schedule_auto_recovery(message);
+        RCLCPP_WARN(
+          get_logger(), "ear auto-recovery attempt=%d failed; retry in %.3fs: %s",
+          attempt, auto_recovery_retry_seconds_, message.c_str());
+      } else {
+        latch_fault(message);
+        RCLCPP_ERROR(
+          get_logger(),
+          "ear auto-recovery stopped by a non-communication safety fault; manual inspection "
+          "and reset required: %s",
+          message.c_str());
+      }
+    }
+  }
+
   void control_loop()
   {
+    pthread_setname_np(pthread_self(), "ear_control");
+    sched_param scheduling{};
+    scheduling.sched_priority = control_fifo_priority_;
+    const int scheduling_error =
+      pthread_setschedparam(pthread_self(), SCHED_FIFO, &scheduling);
+    if (scheduling_error != 0) {
+      RCLCPP_ERROR(
+        get_logger(), "ear control could not enter SCHED_FIFO %d: %s",
+        control_fifo_priority_, std::strerror(scheduling_error));
+    } else {
+      RCLCPP_INFO(
+        get_logger(), "ear 50 Hz control uses SCHED_FIFO priority %d",
+        control_fifo_priority_);
+    }
     const auto period = std::chrono::duration<double>(1.0 / std::max(1.0, control_rate_hz_));
     auto next = std::chrono::steady_clock::now();
     int consecutive_serial_failures = 0;
     auto first_serial_failure_at = std::chrono::steady_clock::now();
     while (running_.load()) {
+      process_mailbox_commands();
+      const auto loop_now = std::chrono::steady_clock::now();
+      if (auto_recovery_pending_.load()) {
+        attempt_auto_recovery(loop_now);
+      }
       if (consecutive_serial_failures > 0 && !serial_recovery_hold_active_.load()) {
         consecutive_serial_failures = 0;
       }
@@ -1137,10 +1980,33 @@ private:
           if (serial_recovery_hold_active_.load()) {
             // Ignore command and homing watchdogs while the bus is unavailable.
             // The frozen setpoints are based on the last complete feedback cycle.
-            serial_exchange_succeeded = control_step();
+            serial_exchange_succeeded = control_step(
+              next, loop_now, consecutive_serial_failures);
           } else if (startup_homing_.load()) {
+            if (auto_recovery_homing_.load()) {
+              std::string dm_reason;
+              if (!dm_axes_running(&dm_reason)) {
+                const std::string message =
+                  "DM health lost during automatic ear homing: " + dm_reason;
+                RCLCPP_ERROR(get_logger(), "%s; stopping ears and waiting to retry",
+                    message.c_str());
+                safe_stop();
+                schedule_auto_recovery(message);
+                continue;
+              }
+            }
             if (now >= startup_home_until_) {
               log_startup_home_diagnostics("timeout");
+              if (auto_recovery_homing_.load()) {
+                const std::string message =
+                  "automatic ear homing did not settle before the safety timeout";
+                RCLCPP_ERROR(
+                  get_logger(), "%s; stopping ears and retrying in %.3fs",
+                  message.c_str(), auto_recovery_retry_seconds_);
+                safe_stop();
+                schedule_auto_recovery(message);
+                continue;
+              }
               if (startup_home_retry_count_.load() == 0) {
                 safe_stop();
                 startup_home_retry_count_.store(1);
@@ -1155,25 +2021,33 @@ private:
               throw std::runtime_error(
                       "synchronized startup homing safety timeout after automatic retry");
             }
-            serial_exchange_succeeded = control_step();
+            serial_exchange_succeeded = control_step(
+              next, loop_now, consecutive_serial_failures);
             if (now >= startup_home_complete_at_ && startup_home_settled()) {
               startup_homing_.store(false);
               startup_home_complete_.store(true);
               startup_home_retry_active_.store(false);
+              const bool recovered_automatically = auto_recovery_homing_.exchange(false);
+              auto_recovery_pending_.store(false);
               last_target_at_ = now;
-              RCLCPP_WARN(get_logger(),
+              last_target_applied_ns_.store(steady_time_ns(now));
+              if (recovered_automatically) {
+                mode_ = "TRACKING";
+                last_error_.clear();
+              }
+              RCLCPP_WARN(
+                get_logger(),
+                recovered_automatically ?
+                "automatic ear recovery complete: neutral settled; resume live Agent commands" :
                 "synchronized ear neutral settled; hold neutral until first Agent target");
             }
           } else if (stream_expired) {
             if (!stream_timeout_decelerating_) {
-              {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                for (std::size_t i = 0; i < axes_.size(); ++i) {
-                  trajectory_goal_[i].angle_deg = setpoints_[i].angle_deg;
-                  trajectory_goal_[i].speed_deg_s = 0.0;
-                }
-                streaming_target_active_ = true;
+              for (std::size_t i = 0; i < axes_.size(); ++i) {
+                trajectory_goal_[i].angle_deg = setpoints_[i].angle_deg;
+                trajectory_goal_[i].speed_deg_s = 0.0;
               }
+              streaming_target_active_ = true;
               stream_timeout_decelerating_ = true;
               stream_timeout_started_at_ = now;
               RCLCPP_ERROR(
@@ -1181,14 +2055,16 @@ private:
                 "ear target watchdog expired after %.3fs; decelerating before torque release",
                 command_age);
             }
-            serial_exchange_succeeded = control_step();
+            serial_exchange_succeeded = control_step(
+              next, loop_now, consecutive_serial_failures);
             if (std::chrono::duration<double>(now - stream_timeout_started_at_).count() >= 0.5) {
               RCLCPP_ERROR(get_logger(), "ear target stream remained stale; disabling all servos");
               safe_stop();
             }
           } else {
             stream_timeout_decelerating_ = false;
-            serial_exchange_succeeded = control_step();
+            serial_exchange_succeeded = control_step(
+              next, loop_now, consecutive_serial_failures);
           }
         }
         if (serial_exchange_succeeded && consecutive_serial_failures > 0) {
@@ -1200,12 +2076,17 @@ private:
         }
       } catch (const std::exception & error) {
         const std::string message = error.what();
-        const bool transient_serial_error =
-          message.find("servo response timeout") != std::string::npos ||
-          message.find("servo response ID mismatch") != std::string::npos ||
-          message.find("servo response checksum mismatch") != std::string::npos ||
-          message.find("servo response length mismatch") != std::string::npos;
-        if (transient_serial_error && armed_.load()) {
+        const bool transient_serial_error = is_serial_communication_error(message);
+        const bool fallback_write_failed =
+          message.find("serial_fallback_write_failed=") != std::string::npos;
+        if (fallback_write_failed) {
+          RCLCPP_ERROR(
+            get_logger(),
+            "servo feedback failed and the continuity/safety current write also failed; "
+            "disabling all servos: %s",
+            message.c_str());
+          latch_fault(message);
+        } else if (transient_serial_error && armed_.load()) {
           const auto failed_at = std::chrono::steady_clock::now();
           if (consecutive_serial_failures == 0) {
             first_serial_failure_at = failed_at;
@@ -1218,9 +2099,16 @@ private:
             if (consecutive_serial_failures == 1) {
               RCLCPP_WARN(
                 get_logger(),
-                "servo communication lost; freeze at the last reliable position and wait "
+                "servo communication lost; froze the trajectory and retransmitted the last "
+                "safe current for continuity; retrying feedback next control cycle and waiting "
                 "up to %.3fs for recovery: %s",
                 serial_loss_disable_seconds_, message.c_str());
+            } else if (consecutive_serial_failures == serial_zero_current_after_failures_) {
+              RCLCPP_WARN(
+                get_logger(),
+                "servo feedback failed for %d consecutive cycles; commanded zero current and "
+                "will keep retrying feedback: %s",
+                consecutive_serial_failures, message.c_str());
             } else {
               RCLCPP_WARN_THROTTLE(
                 get_logger(), *get_clock(), 1000,
@@ -1239,13 +2127,14 @@ private:
               get_logger(),
               "servo communication remained unavailable for %.3fs; disabling all servos",
               failure_age);
-            latch_fault(fault.str());
+            latch_fault(fault.str(), true);
           }
         } else {
           RCLCPP_ERROR(get_logger(), "servo control stopped: %s", message.c_str());
           latch_fault(message);
         }
       }
+      publish_realtime_status_snapshot();
       next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(period);
       std::this_thread::sleep_until(next);
       if (std::chrono::steady_clock::now() > next + period) {
@@ -1344,7 +2233,8 @@ private:
 
   void accept_target(
     const std::array<double, 4> & values, double duration,
-    const std::array<double, 4> & velocities = {}, bool streaming = false)
+    const std::array<double, 4> & velocities = {}, bool streaming = false,
+    SteadyTimePoint received_at = SteadyTimePoint{})
   {
     if (fault_latched_.load()) {
       throw std::runtime_error("ear fault is latched; send reset before enabling torque");
@@ -1352,51 +2242,197 @@ private:
     const bool needs_arm = !armed_.load();
     std::array<ServoState, 4> states{};
     if (needs_arm) {
-      // Streaming Agent targets only replace the goal. The 50 Hz control loop
-      // owns serial feedback and preserves setpoint position and velocity.
-      std::lock_guard<std::mutex> operation_lock(operation_mutex_);
       states = read_all();
     }
-    {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      if (needs_arm) {
-        states_ = states;
-      }
-      for (std::size_t i = 0; i < axes_.size(); ++i) {
-        if (needs_arm) {
-          setpoints_[i] = {
-            clamp(states[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg),
-            0.0,
-            0.0};
-        }
-        if (!streaming || needs_arm || startup_homing_.load()) {
-          trajectory_start_[i] = setpoints_[i];
-        }
-        trajectory_goal_[i].angle_deg =
-          clamp(values[i], axes_[i].min_deg, axes_[i].max_deg);
-        trajectory_goal_[i].speed_deg_s = streaming ? clamp(
-          velocities[i], -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_) : 0.0;
-      }
-      const auto accepted_at = std::chrono::steady_clock::now();
-      if (!streaming || needs_arm || startup_homing_.load()) {
-        trajectory_started_at_ = accepted_at;
-      }
-      last_target_at_ = accepted_at;
-      if (needs_arm) {
-        last_setpoint_update_at_ = accepted_at;
-      }
-      trajectory_duration_ = duration;
-      streaming_target_active_ = streaming;
-      stream_timeout_decelerating_ = false;
-      last_error_.clear();
+    if (needs_arm) {
+      states_ = states;
     }
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      if (needs_arm) {
+        setpoints_[i] = {
+          clamp(states[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg),
+          0.0,
+          0.0};
+      }
+      if (!streaming || needs_arm || startup_homing_.load()) {
+        trajectory_start_[i] = setpoints_[i];
+      }
+      trajectory_goal_[i].angle_deg =
+        clamp(values[i], axes_[i].min_deg, axes_[i].max_deg);
+      trajectory_goal_[i].speed_deg_s = streaming ? clamp(
+        velocities[i], -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_) : 0.0;
+    }
+    const auto accepted_at = std::chrono::steady_clock::now();
+    if (!streaming || needs_arm || startup_homing_.load()) {
+      trajectory_started_at_ = accepted_at;
+    }
+    last_target_at_ = accepted_at;
+    last_target_applied_ns_.store(steady_time_ns(accepted_at));
+    if (received_at == SteadyTimePoint{}) {
+      received_at = accepted_at;
+    }
+    last_target_received_ns_.store(steady_time_ns(received_at));
+    if (needs_arm) {
+      last_setpoint_update_at_ = accepted_at;
+    }
+    trajectory_duration_ = duration;
+    streaming_target_active_ = streaming;
+    stream_timeout_decelerating_ = false;
+    last_error_.clear();
     if (needs_arm) {
       arm();
     }
   }
 
+  bool enqueue_mailbox_command_locked(MailboxCommand command)
+  {
+    const std::size_t head = mailbox_head_.load(std::memory_order_relaxed);
+    const std::size_t next = (head + 1) % kMailboxCapacity;
+    if (next == mailbox_tail_.load(std::memory_order_acquire)) {
+      mailbox_commands_dropped_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    command_mailbox_[head] = std::move(command);
+    mailbox_head_.store(next, std::memory_order_release);
+    return true;
+  }
+
+  bool enqueue_control_command(MailboxCommand command)
+  {
+    std::lock_guard<std::mutex> producer_lock(command_mailbox_producer_mutex_);
+    return enqueue_mailbox_command_locked(std::move(command));
+  }
+
+  bool dequeue_mailbox_command(MailboxCommand & command)
+  {
+    const std::size_t tail = mailbox_tail_.load(std::memory_order_relaxed);
+    if (tail == mailbox_head_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    command = std::move(command_mailbox_[tail]);
+    mailbox_tail_.store((tail + 1) % kMailboxCapacity, std::memory_order_release);
+    return true;
+  }
+
+  void apply_target_command(const MailboxCommand & mailbox_command)
+  {
+    const auto & command = mailbox_command.target;
+    if (auto_recovery_pending_.load() || fault_latched_.load() ||
+      serial_recovery_hold_active_.load() ||
+      (startup_sync_required_ && !startup_home_complete_.load()) ||
+      startup_homing_.load())
+    {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "discard queued ear target because a safety/recovery state currently owns control");
+      return;
+    }
+    accept_target(
+      command.positions, command.duration, command.velocities, command.streaming,
+      mailbox_command.received_at);
+    if (command.streaming) {
+      last_stream_sequence_ = command.sequence;
+      last_stream_source_timestamp_ns_ = command.source_timestamp_ns;
+      stream_sequence_received_ = true;
+      last_stream_action_ = command.action;
+      last_stream_phase_ = command.phase;
+      last_stream_frame_ = command.frame;
+    }
+    const bool first_live_target = !live_agent_target_received_.exchange(true);
+    if (first_live_target) {
+      RCLCPP_WARN(get_logger(), "first live Agent ear target applied; watchdog enabled");
+    }
+  }
+
+  void execute_reset_command()
+  {
+    cancel_auto_recovery();
+    safe_stop();
+    const auto states = read_all();
+    clear_axis_protections();
+    states_ = states;
+    last_error_.clear();
+    mode_ = "IDLE";
+    fault_latched_.store(false);
+    auto_recovery_attempt_count_.store(0);
+    startup_home_complete_.store(!startup_sync_required_);
+    startup_home_retry_count_.store(0);
+    startup_home_retry_active_.store(false);
+    live_agent_target_received_.store(false);
+    RCLCPP_WARN(get_logger(), "ear fault reset; waiting for explicit startup_home");
+  }
+
+  void execute_hold_command()
+  {
+    if (fault_latched_.load() ||
+      (startup_sync_required_ && !startup_home_complete_.load()))
+    {
+      RCLCPP_ERROR(
+        get_logger(), "hold refused until fault is reset and startup_home completes");
+      return;
+    }
+    const auto states = read_all();
+    std::array<double, 4> values{};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      values[i] = states[i].angle_deg;
+    }
+    accept_target(values, 0.05);
+  }
+
+  void process_mailbox_commands()
+  {
+    if (mailbox_overflow_stop_requested_.exchange(false)) {
+      mailbox_tail_.store(
+        mailbox_head_.load(std::memory_order_acquire), std::memory_order_release);
+      cancel_auto_recovery();
+      safe_stop();
+      last_error_ = "control command mailbox overflow; servos stopped";
+      mode_ = "ERROR";
+      fault_latched_.store(true);
+      RCLCPP_ERROR(get_logger(), "%s", last_error_.c_str());
+    }
+
+    MailboxCommand command;
+    std::size_t processed = 0;
+    while (processed < kMailboxCapacity && dequeue_mailbox_command(command)) {
+      try {
+        switch (command.type) {
+          case MailboxCommandType::kTarget:
+            apply_target_command(command);
+            break;
+          case MailboxCommandType::kStop:
+            cancel_auto_recovery();
+            safe_stop();
+            break;
+          case MailboxCommandType::kReset:
+            execute_reset_command();
+            break;
+          case MailboxCommandType::kStartupHome:
+            start_startup_home(command.duration);
+            break;
+          case MailboxCommandType::kHold:
+            execute_hold_command();
+            break;
+        }
+        mailbox_commands_applied_.fetch_add(1, std::memory_order_relaxed);
+      } catch (const std::exception & error) {
+        latch_fault(error.what());
+        RCLCPP_ERROR(
+          get_logger(), "mailbox command failed and fault latched: %s", error.what());
+      }
+      ++processed;
+    }
+  }
+
   void handle_target(const std::string & text)
   {
+    if (auto_recovery_pending_.load()) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "ignore Agent ear targets while automatic recovery is waiting for DM health and "
+        "servo communication");
+      return;
+    }
     if (fault_latched_.load()) {
       RCLCPP_ERROR_THROTTLE(
         get_logger(), *get_clock(), 2000,
@@ -1428,114 +2464,172 @@ private:
       RCLCPP_WARN(get_logger(), "target rejected: %s", error.what());
       return;
     }
-    try {
+    const auto raw_values = command.positions;
+    command.positions = scale_and_limit_agent_target(command.positions);
+    for (double & velocity : command.velocities) {
+      velocity *= agent_target_amplitude_scale_;
+    }
+    const auto received_at = std::chrono::steady_clock::now();
+    bool new_stream_epoch = false;
+    {
+      // Multiple non-real-time producers (ROS executor and optional keyboard)
+      // serialize only with each other. control_thread_ never takes this mutex.
+      std::lock_guard<std::mutex> producer_lock(command_mailbox_producer_mutex_);
       const double previous_target_age = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - last_target_at_).count();
-      const bool new_stream_epoch = command.streaming && stream_sequence_received_ &&
-        command.sequence <= last_stream_sequence_ &&
-        command.source_timestamp_ns > last_stream_source_timestamp_ns_ &&
+        received_at - last_ingress_target_at_).count();
+      new_stream_epoch = command.streaming && ingress_stream_sequence_received_ &&
+        command.sequence <= ingress_stream_sequence_ &&
+        command.source_timestamp_ns > ingress_stream_source_timestamp_ns_ &&
         previous_target_age > 0.1;
-      if (command.streaming && stream_sequence_received_ &&
-        command.sequence <= last_stream_sequence_ && !new_stream_epoch)
+      if (command.streaming && ingress_stream_sequence_received_ &&
+        command.sequence <= ingress_stream_sequence_ && !new_stream_epoch)
       {
         RCLCPP_WARN_STREAM_THROTTLE(
           get_logger(), *get_clock(), 2000,
           "ignore stale ear stream sequence=" << command.sequence <<
-            " last=" << last_stream_sequence_);
+            " last_ingress=" << ingress_stream_sequence_);
         return;
       }
-      if (new_stream_epoch) {
-        RCLCPP_WARN_STREAM(
-          get_logger(), "ear target stream restarted; accepting new sequence epoch=" <<
-            command.sequence);
+      MailboxCommand mailbox_command;
+      mailbox_command.type = MailboxCommandType::kTarget;
+      mailbox_command.target = command;
+      mailbox_command.received_at = received_at;
+      if (!enqueue_mailbox_command_locked(std::move(mailbox_command))) {
+        RCLCPP_ERROR_THROTTLE(
+          get_logger(), *get_clock(), 1000,
+          "ear target mailbox full; newest target dropped without blocking control thread");
+        return;
       }
-      const auto scaled_values = scale_and_limit_agent_target(command.positions);
-      auto scaled_velocities = command.velocities;
-      for (double & velocity : scaled_velocities) {
-        velocity *= agent_target_amplitude_scale_;
-      }
-      accept_target(
-        scaled_values, command.duration, scaled_velocities, command.streaming);
+      last_ingress_target_at_ = received_at;
       if (command.streaming) {
-        last_stream_sequence_ = command.sequence;
-        last_stream_source_timestamp_ns_ = command.source_timestamp_ns;
-        stream_sequence_received_ = true;
-        last_stream_action_ = command.action;
-        last_stream_phase_ = command.phase;
-        last_stream_frame_ = command.frame;
+        ingress_stream_sequence_received_ = true;
+        ingress_stream_sequence_ = command.sequence;
+        ingress_stream_source_timestamp_ns_ = command.source_timestamp_ns;
       }
-      const bool first_live_target = !live_agent_target_received_.exchange(true);
-      if (first_live_target) {
-        RCLCPP_WARN(get_logger(), "first live Agent ear target received; watchdog enabled");
-      }
-      RCLCPP_INFO_THROTTLE(
-        get_logger(), *get_clock(), target_log_period_ms_,
-        "target LRoll=%.2f LPitch=%.2f RRoll=%.2f RPitch=%.2f duration=%.2f "
-        "raw_LRoll=%.2f raw_LPitch=%.2f raw_RRoll=%.2f raw_RPitch=%.2f",
-        scaled_values[0], scaled_values[1], scaled_values[2], scaled_values[3], command.duration,
-        command.positions[0], command.positions[1], command.positions[2], command.positions[3]);
-    } catch (const std::exception & error) {
-      latch_fault(error.what());
-      RCLCPP_ERROR(get_logger(), "target activation failed and fault latched: %s", error.what());
     }
+    if (new_stream_epoch) {
+      RCLCPP_WARN_STREAM(
+        get_logger(), "ear target stream restarted; queued new sequence epoch=" <<
+          command.sequence);
+    }
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), target_log_period_ms_,
+      "queued target LRoll=%.2f LPitch=%.2f RRoll=%.2f RPitch=%.2f duration=%.2f "
+      "raw_LRoll=%.2f raw_LPitch=%.2f raw_RRoll=%.2f raw_RPitch=%.2f",
+      command.positions[0], command.positions[1], command.positions[2], command.positions[3],
+      command.duration, raw_values[0], raw_values[1], raw_values[2], raw_values[3]);
   }
 
   void handle_command(const std::string & text)
   {
+    if (text == "status") {
+      publish_status();
+      return;
+    }
+    if (text != "stop" && text != "off" && text != "reset" &&
+      text.rfind("startup_home", 0) != 0 && text != "hold" && text != "on" &&
+      text != "start")
+    {
+      handle_target(text);
+      return;
+    }
+
+    MailboxCommand command;
+    command.received_at = std::chrono::steady_clock::now();
     if (text == "stop" || text == "off") {
-      safe_stop();
+      command.type = MailboxCommandType::kStop;
     } else if (text == "reset") {
-      safe_stop();
-      try {
-        std::lock_guard<std::mutex> operation_lock(operation_mutex_);
-        const auto states = read_all();
-        {
-          std::lock_guard<std::mutex> state_lock(state_mutex_);
-          states_ = states;
-          last_error_.clear();
-          mode_ = "IDLE";
-        }
-        fault_latched_.store(false);
-        startup_home_complete_.store(!startup_sync_required_);
-        startup_home_retry_count_.store(0);
-        startup_home_retry_active_.store(false);
-        live_agent_target_received_.store(false);
-        RCLCPP_WARN(get_logger(), "ear fault reset; waiting for explicit startup_home");
-      } catch (const std::exception & error) {
-        latch_fault(error.what());
-        RCLCPP_ERROR(get_logger(), "ear fault reset refused: %s", error.what());
-      }
+      command.type = MailboxCommandType::kReset;
     } else if (text.rfind("startup_home", 0) == 0) {
       std::istringstream stream(text);
       std::string operation;
-      double duration = startup_home_duration_seconds_;
-      stream >> operation >> duration;
-      try {
-        start_startup_home(duration);
-      } catch (const std::exception & error) {
-        RCLCPP_ERROR(get_logger(), "startup_home refused: %s", error.what());
-      }
-    } else if (text == "hold" || text == "on" || text == "start") {
-      if (fault_latched_.load() ||
-        (startup_sync_required_ && !startup_home_complete_.load()))
-      {
-        RCLCPP_ERROR(get_logger(),
-          "hold refused until fault is reset and synchronized startup_home completes");
-        return;
-      }
-      try {
-        const auto states = read_all();
-        std::array<double, 4> values{};
-        for (std::size_t i = 0; i < values.size(); ++i) {values[i] = states[i].angle_deg;}
-        accept_target(values, 0.05);
-      } catch (const std::exception & error) {
-        latch_fault(error.what());
-        RCLCPP_ERROR(get_logger(), "hold failed: %s", error.what());
-      }
-    } else if (text == "status") {
-      publish_status();
+      command.duration = startup_home_duration_seconds_;
+      stream >> operation >> command.duration;
+      command.type = MailboxCommandType::kStartupHome;
     } else {
-      handle_target(text);
+      command.type = MailboxCommandType::kHold;
+    }
+    if (!enqueue_control_command(std::move(command))) {
+      // Losing a discrete safety/state transition is unsafe. Request a stop via
+      // an independent atomic path that the control owner checks next cycle.
+      mailbox_overflow_stop_requested_.store(true);
+      RCLCPP_ERROR(
+        get_logger(), "ear control mailbox full; requested fail-safe stop");
+    }
+  }
+
+  EarStatusSnapshot make_realtime_status_snapshot() const
+  {
+    EarStatusSnapshot snapshot;
+    snapshot.steady_timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+    snapshot.mode = mode_;
+    snapshot.last_error = last_error_;
+    snapshot.states = states_;
+    snapshot.setpoints = setpoints_;
+    snapshot.currents = currents_;
+    snapshot.current_limited = current_limit_active_status_;
+    snapshot.protection = axis_protection_status_;
+    snapshot.fault_reason = axis_fault_reason_;
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      snapshot.faulted[i] = axis_faulted_[i].load();
+    }
+    snapshot.armed = armed_.load();
+    snapshot.fault_latched = fault_latched_.load();
+    snapshot.auto_recovery_pending = auto_recovery_pending_.load();
+    snapshot.auto_recovery_homing = auto_recovery_homing_.load();
+    snapshot.auto_recovery_attempts = auto_recovery_attempt_count_.load();
+    snapshot.serial_recovery_hold = serial_recovery_hold_active_.load();
+    snapshot.startup_home_complete = startup_home_complete_.load();
+    snapshot.stream_sequence = last_stream_sequence_;
+    snapshot.source_timestamp_ns = last_stream_source_timestamp_ns_;
+    snapshot.action = last_stream_action_;
+    snapshot.phase = last_stream_phase_;
+    snapshot.frame = last_stream_frame_;
+    snapshot.mailbox_commands_applied =
+      mailbox_commands_applied_.load(std::memory_order_relaxed);
+    snapshot.mailbox_commands_dropped =
+      mailbox_commands_dropped_.load(std::memory_order_relaxed);
+    snapshot.status_snapshots_dropped =
+      status_snapshots_dropped_.load(std::memory_order_relaxed);
+    return snapshot;
+  }
+
+  void initialize_status_buffers()
+  {
+    const auto snapshot = make_realtime_status_snapshot();
+    status_buffers_[0] = snapshot;
+    status_buffers_[1] = snapshot;
+    published_status_buffer_.store(0, std::memory_order_seq_cst);
+  }
+
+  void publish_realtime_status_snapshot()
+  {
+    const unsigned int published =
+      published_status_buffer_.load(std::memory_order_seq_cst);
+    const unsigned int writable = 1U - published;
+    if (status_buffer_readers_[writable].load(std::memory_order_seq_cst) != 0U) {
+      // A non-real-time reader is late. Keep the previous public snapshot and
+      // never wait in the control thread.
+      status_snapshots_dropped_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    status_buffers_[writable] = make_realtime_status_snapshot();
+    published_status_buffer_.store(writable, std::memory_order_seq_cst);
+  }
+
+  EarStatusSnapshot capture_status_snapshot()
+  {
+    for (;;) {
+      const unsigned int published =
+        published_status_buffer_.load(std::memory_order_seq_cst);
+      status_buffer_readers_[published].fetch_add(1, std::memory_order_seq_cst);
+      if (published == published_status_buffer_.load(std::memory_order_seq_cst)) {
+        EarStatusSnapshot snapshot = status_buffers_[published];
+        status_buffer_readers_[published].fetch_sub(1, std::memory_order_seq_cst);
+        return snapshot;
+      }
+      status_buffer_readers_[published].fetch_sub(1, std::memory_order_seq_cst);
     }
   }
 
@@ -1544,16 +2638,16 @@ private:
     if (!print_torque_feedback_) {
       return;
     }
+    const auto snapshot = capture_status_snapshot();
     std::ostringstream stream;
     int feedback_abs_sum = 0;
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    stream << "[servo-torque] mode=" << mode_ << " armed=" <<
-      (armed_.load() ? "true" : "false") << " feedback_current_raw";
+    stream << "[servo-torque] mode=" << snapshot.mode << " armed=" <<
+      (snapshot.armed ? "true" : "false") << " feedback_current_raw";
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       stream << " " << axes_[i].name << "=";
       if (axes_[i].enabled) {
-        stream << states_[i].present_current;
-        feedback_abs_sum += std::abs(states_[i].present_current);
+        stream << snapshot.states[i].present_current;
+        feedback_abs_sum += std::abs(snapshot.states[i].present_current);
       } else {
         stream << "disabled";
       }
@@ -1562,15 +2656,28 @@ private:
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       stream << " " << axes_[i].name << "=";
       if (axes_[i].enabled) {
-        stream << currents_[i];
+        stream << snapshot.currents[i];
       } else {
         stream << "disabled";
       }
     }
+    stream << " temperature_c";
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      stream << " " << axes_[i].name << "=";
+      if (axes_[i].enabled) {
+        stream << snapshot.states[i].temperature_c;
+      } else {
+        stream << "disabled";
+      }
+    }
+    stream << " protection";
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+      stream << " " << axes_[i].name << "=" << snapshot.protection[i];
+    }
     stream << " current_limited";
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       stream << " " << axes_[i].name << "=" <<
-        (current_limit_active_status_[i] ? "true" : "false");
+        (snapshot.current_limited[i] ? "true" : "false");
     }
     stream << " feedback_abs_sum=" << feedback_abs_sum;
     std::cout << stream.str() << std::endl;
@@ -1578,37 +2685,51 @@ private:
 
   void publish_status()
   {
+    const auto snapshot = capture_status_snapshot();
     std_msgs::msg::String message;
     std::ostringstream stream;
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    const auto steady_timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count();
-    stream << std::fixed << std::setprecision(2) << "mode=" << mode_ << " port=" << port_ <<
-      " armed=" << (armed_.load() ? "true" : "false") <<
-      " fault_latched=" << (fault_latched_.load() ? "true" : "false") <<
+    stream << std::fixed << std::setprecision(2) << "mode=" << snapshot.mode <<
+      " port=" << port_ <<
+      " armed=" << (snapshot.armed ? "true" : "false") <<
+      " fault_latched=" << (snapshot.fault_latched ? "true" : "false") <<
+      " auto_recovery_pending=" <<
+      (snapshot.auto_recovery_pending ? "true" : "false") <<
+      " auto_recovery_homing=" <<
+      (snapshot.auto_recovery_homing ? "true" : "false") <<
+      " auto_recovery_attempts=" << snapshot.auto_recovery_attempts <<
       " serial_recovery_hold=" <<
-      (serial_recovery_hold_active_.load() ? "true" : "false") <<
-      " startup_home_complete=" << (startup_home_complete_.load() ? "true" : "false") <<
-      " steady_timestamp_ns=" << steady_timestamp_ns <<
-      " stream_sequence=" << last_stream_sequence_ <<
-      " source_timestamp_ns=" << last_stream_source_timestamp_ns_ <<
-      " action=" << last_stream_action_ << " phase=" << last_stream_phase_ <<
-      " frame=" << last_stream_frame_;
+      (snapshot.serial_recovery_hold ? "true" : "false") <<
+      " startup_home_complete=" << (snapshot.startup_home_complete ? "true" : "false") <<
+      " steady_timestamp_ns=" << snapshot.steady_timestamp_ns <<
+      " stream_sequence=" << snapshot.stream_sequence <<
+      " source_timestamp_ns=" << snapshot.source_timestamp_ns <<
+      " action=" << snapshot.action << " phase=" << snapshot.phase <<
+      " frame=" << snapshot.frame <<
+      " mailbox_applied=" << snapshot.mailbox_commands_applied <<
+      " mailbox_dropped=" << snapshot.mailbox_commands_dropped <<
+      " status_snapshot_dropped=" << snapshot.status_snapshots_dropped;
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       if (axes_[i].enabled) {
-        stream << " " << axes_[i].name << "_target=" << setpoints_[i].angle_deg <<
-          " " << axes_[i].name << "_target_velocity=" << setpoints_[i].speed_deg_s <<
+        stream << " " << axes_[i].name << "_target=" << snapshot.setpoints[i].angle_deg <<
+          " " << axes_[i].name << "_target_velocity=" << snapshot.setpoints[i].speed_deg_s <<
           " " << axes_[i].name << "_target_acceleration=" <<
-          setpoints_[i].acceleration_deg_s2 <<
-          " " << axes_[i].name << "_position=" << states_[i].angle_deg <<
-          " " << axes_[i].name << "_current=" << currents_[i] <<
+          snapshot.setpoints[i].acceleration_deg_s2 <<
+          " " << axes_[i].name << "_position=" << snapshot.states[i].angle_deg <<
+          " " << axes_[i].name << "_current=" << snapshot.currents[i] <<
+          " " << axes_[i].name << "_temperature_c=" << snapshot.states[i].temperature_c <<
           " " << axes_[i].name << "_current_limited=" <<
-          (current_limit_active_status_[i] ? "true" : "false");
+          (snapshot.current_limited[i] ? "true" : "false") <<
+          " " << axes_[i].name << "_protection=" << snapshot.protection[i] <<
+          " " << axes_[i].name << "_faulted=" <<
+          (snapshot.faulted[i] ? "true" : "false");
+        if (!snapshot.fault_reason[i].empty()) {
+          stream << " " << axes_[i].name << "_fault_reason=" << snapshot.fault_reason[i];
+        }
       } else {
         stream << " " << axes_[i].name << "=disabled";
       }
     }
-    if (!last_error_.empty()) {stream << " error=" << last_error_;}
+    if (!snapshot.last_error.empty()) {stream << " error=" << snapshot.last_error;}
     message.data = stream.str();
     status_pub_->publish(message);
     if (print_positions_) {
@@ -1616,8 +2737,10 @@ private:
         get_logger(),
         "positions: LRoll=%.2fdeg(raw=%d) LPitch=%.2fdeg(raw=%d) "
         "RRoll=%.2fdeg(raw=%d) RPitch=%.2fdeg(raw=%d)",
-        states_[0].angle_deg, states_[0].position, states_[1].angle_deg, states_[1].position,
-        states_[2].angle_deg, states_[2].position, states_[3].angle_deg, states_[3].position);
+        snapshot.states[0].angle_deg, snapshot.states[0].position,
+        snapshot.states[1].angle_deg, snapshot.states[1].position,
+        snapshot.states[2].angle_deg, snapshot.states[2].position,
+        snapshot.states[3].angle_deg, snapshot.states[3].position);
     }
   }
 
@@ -1679,8 +2802,16 @@ private:
   std::string port_;
   int baud_rate_{1000000};
   int serial_timeout_ms_{15};
+  int runtime_feedback_timeout_ms_{10};
+  int serial_zero_current_after_failures_{2};
   double serial_loss_disable_seconds_{5.0};
+  bool auto_recovery_enabled_{true};
+  double auto_recovery_retry_seconds_{2.0};
+  double auto_recovery_home_duration_seconds_{3.0};
+  std::string dm_state_topic_{"/body_motors/state"};
+  double dm_feedback_timeout_seconds_{1.0};
   double control_rate_hz_{50.0};
+  int control_fifo_priority_{60};
   double transition_seconds_{0.05};
   double agent_target_amplitude_scale_{1.0};
   double max_setpoint_velocity_deg_s_{120.0};
@@ -1688,6 +2819,9 @@ private:
   double stream_correction_tau_seconds_{0.05};
   double limit_margin_deg_{3.0};
   int position_slack_{0};
+  double limit_recovery_margin_deg_{3.0};
+  double limit_recovery_timeout_seconds_{0.7};
+  int limit_recovery_current_raw_{250};
   bool enable_position_limit_protection_{true};
   bool print_positions_{true};
   bool print_torque_feedback_{true};
@@ -1699,6 +2833,17 @@ private:
   int overcurrent_threshold_raw_{350};
   double overcurrent_duration_seconds_{1.0};
   int overcurrent_limit_raw_{350};
+  bool enable_hard_overcurrent_protection_{true};
+  int hard_overcurrent_threshold_raw_{700};
+  double hard_overcurrent_duration_seconds_{0.25};
+  bool enable_temperature_protection_{true};
+  int temperature_derate_c_{70};
+  int temperature_derate_current_raw_{350};
+  int temperature_hold_c_{75};
+  int temperature_hold_current_raw_{200};
+  int temperature_disable_c_{78};
+  int temperature_resume_c_{65};
+  double temperature_resume_hold_seconds_{30.0};
   int startup_home_max_current_raw_{900};
   int startup_home_retry_max_current_raw_{900};
   double command_timeout_seconds_{1.5};
@@ -1707,6 +2852,13 @@ private:
   std::string command_topic_;
   std::string status_topic_;
   int status_period_ms_{200};
+  bool latency_recording_enabled_{false};
+  std::string latency_csv_path_{"/tmp/ear_servo_latency.csv"};
+  std::size_t latency_max_samples_{200000};
+  std::vector<ControlCycleTiming> latency_samples_;
+  std::size_t latency_dropped_samples_{0};
+  uint64_t latency_sequence_{0};
+  std::atomic<int64_t> last_target_received_ns_{0};
   bool startup_home_on_start_{false};
   double startup_home_duration_seconds_{1.0};
   double startup_home_timeout_seconds_{5.0};
@@ -1718,6 +2870,10 @@ private:
   std::atomic<int> startup_home_retry_count_{0};
   std::atomic<bool> startup_home_retry_active_{false};
   std::atomic<bool> fault_latched_{false};
+  std::atomic<bool> auto_recovery_pending_{false};
+  std::atomic<bool> auto_recovery_homing_{false};
+  std::atomic<int> auto_recovery_attempt_count_{0};
+  std::atomic<int64_t> next_auto_recovery_attempt_ns_{0};
   std::atomic<bool> live_agent_target_received_{false};
   std::atomic<bool> serial_recovery_hold_active_{false};
   std::atomic<bool> serial_hold_resume_startup_home_{false};
@@ -1726,13 +2882,36 @@ private:
   std::chrono::steady_clock::time_point startup_home_until_{std::chrono::steady_clock::now()};
   std::array<double, 4> startup_neutral_targets_{};
   std::unique_ptr<HlsSerialBus> bus_;
+  rclcpp::Subscription<msg::BodyMotorState>::SharedPtr dm_state_sub_;
+  DmHealthSnapshot dm_ingress_snapshot_{};
+  DmHealthSnapshot control_dm_snapshot_{};
+  std::array<DmHealthSnapshot, 2> dm_buffers_{};
+  std::array<std::atomic<unsigned int>, 2> dm_buffer_readers_{};
+  std::atomic<unsigned int> published_dm_buffer_{0};
   std::atomic<bool> running_{true};
   std::atomic<bool> armed_{false};
   std::thread control_thread_;
   std::thread keyboard_thread_;
   std::string fifo_path_;
-  std::mutex operation_mutex_;
-  std::mutex state_mutex_;
+  // ROS/keyboard producers serialize only with each other. The real-time
+  // consumer reads this bounded SPSC view with atomic indices and no mutex.
+  std::mutex command_mailbox_producer_mutex_;
+  std::array<MailboxCommand, kMailboxCapacity> command_mailbox_{};
+  std::atomic<std::size_t> mailbox_head_{0};
+  std::atomic<std::size_t> mailbox_tail_{0};
+  std::atomic<bool> mailbox_overflow_stop_requested_{false};
+  std::atomic<uint64_t> mailbox_commands_applied_{0};
+  std::atomic<uint64_t> mailbox_commands_dropped_{0};
+  bool ingress_stream_sequence_received_{false};
+  uint64_t ingress_stream_sequence_{0};
+  uint64_t ingress_stream_source_timestamp_ns_{0};
+  SteadyTimePoint last_ingress_target_at_{std::chrono::steady_clock::now()};
+  // Real-time writer/non-real-time reader double buffer. A busy old buffer
+  // causes a dropped monitoring snapshot, never a control-thread wait.
+  std::array<EarStatusSnapshot, 2> status_buffers_{};
+  std::array<std::atomic<unsigned int>, 2> status_buffer_readers_{};
+  std::atomic<unsigned int> published_status_buffer_{0};
+  std::atomic<uint64_t> status_snapshots_dropped_{0};
   std::string mode_{"IDLE"};
   std::string last_error_;
   std::array<ServoState, 4> states_{};
@@ -1741,12 +2920,27 @@ private:
   std::array<Setpoint, 4> trajectory_goal_{};
   std::array<bool, 4> overcurrent_condition_active_{};
   std::array<std::chrono::steady_clock::time_point, 4> overcurrent_condition_since_{};
+  std::array<bool, 4> hard_overcurrent_condition_active_{};
+  std::array<std::chrono::steady_clock::time_point, 4> hard_overcurrent_condition_since_{};
   std::array<bool, 4> current_limit_active_{};
   std::array<bool, 4> current_limit_active_status_{};
+  std::array<bool, 4> overcurrent_hold_active_{};
+  std::array<Setpoint, 4> overcurrent_hold_setpoints_{};
+  std::array<bool, 4> limit_recovery_active_{};
+  std::array<std::chrono::steady_clock::time_point, 4> limit_recovery_since_{};
+  std::array<Setpoint, 4> limit_recovery_setpoints_{};
+  std::array<bool, 4> thermal_derated_{};
+  std::array<bool, 4> thermal_hold_active_{};
+  std::array<std::chrono::steady_clock::time_point, 4> thermal_below_resume_since_{};
+  std::array<Setpoint, 4> thermal_hold_setpoints_{};
+  std::array<std::atomic<bool>, 4> axis_faulted_{};
+  std::array<std::string, 4> axis_protection_status_{};
+  std::array<std::string, 4> axis_fault_reason_{};
   std::chrono::steady_clock::time_point trajectory_started_at_{std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point last_setpoint_update_at_{
     std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point last_target_at_{std::chrono::steady_clock::now()};
+  std::atomic<int64_t> last_target_applied_ns_{0};
   double trajectory_duration_{1.0};
   bool streaming_target_active_{false};
   bool stream_timeout_decelerating_{false};

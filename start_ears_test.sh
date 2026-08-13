@@ -19,10 +19,10 @@ if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   exit 1
 fi
 
-echo "三舵机诊断模式：ID0/right_roll 已由 launch 禁用，节点不会读写 ID0。"
-echo "必须先断开舵机电源再拔 ID0；启动节点本身不会自动回中。"
+echo "四舵机完整控制测试：节点将读写 ID3、ID2、ID0、ID1。"
+echo "请确认四个耳朵舵机均已连接；启动节点本身不会自动回中。"
 echo "节点只监听 /ear_servo/test_target，不会接收 Agent 的 /ear_servo/target。"
-echo "启动成功后，向 /ear_servo/test_command 发布 'startup_home 3.0' 执行三轴回中。"
+echo "启动成功后，向 /ear_servo/test_command 发布 'startup_home 3.0' 执行四轴回中。"
 
 nohup setsid ros2 launch bangboo_body ear_servo_control.launch.py >"$LOG_FILE" 2>&1 &
 echo $! > "$PID_FILE"

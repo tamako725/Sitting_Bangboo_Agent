@@ -8,12 +8,24 @@ PID_DIR="$ROOT/runtime/pids"
 
 # Disable and stop the legacy Restart=always user service as well as
 # PID-tracked launcher children, keeping this script as the single shutdown
-# entry point and preventing the Agent from returning at the next login.
+# entry point and preventing the Agent from returning at the next login. Use
+# a bounded wait because the old supervisor may restart children on SIGTERM.
 if systemctl --user is-enabled --quiet bangboo-agent.service 2>/dev/null; then
-  systemctl --user disable --now bangboo-agent.service
-elif systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
-  systemctl --user stop bangboo-agent.service
+  systemctl --user disable bangboo-agent.service
 fi
+if systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+  systemctl --user stop --no-block bangboo-agent.service || true
+  for attempt in {1..50}; do
+    systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null || break
+    sleep 0.1
+  done
+  if systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
+    echo "旧 bangboo-agent.service 在5秒内未停止，正在清理其残留进程。" >&2
+    systemctl --user kill --kill-whom=all --signal=SIGKILL bangboo-agent.service \
+      2>/dev/null || true
+  fi
+fi
+systemctl --user reset-failed bangboo-agent.service 2>/dev/null || true
 
 project_ros_process_pids() {
   local proc pid executable

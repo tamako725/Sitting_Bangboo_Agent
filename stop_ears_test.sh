@@ -33,6 +33,18 @@ fi
 # Clean up instances orphaned by older launch scripts after torque-off was sent.
 pkill -TERM -f "/ear_servo_control_node" 2>/dev/null || true
 pkill -TERM -f "ros2 launch bangboo_body ear_servo_control.launch.py" 2>/dev/null || true
+# The full hardware launcher has no ears-test PID file. Its ear node writes the
+# buffered latency CSV during destruction, so give it enough time to finish on
+# slower SD storage before stop_all proceeds to its final force-cleanup stage.
+for attempt in {1..300}; do
+  if ! pgrep -f "/ear_servo_control_node" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+if pgrep -f "/ear_servo_control_node" >/dev/null 2>&1; then
+  echo "警告：等待耳朵节点写出时延CSV超过30秒；后续清理可能强制结束该节点。" >&2
+fi
 rm -f "$PID_FILE"
 
 echo "耳朵测试节点已发送零电流/失能并停止。"

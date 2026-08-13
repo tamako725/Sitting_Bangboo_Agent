@@ -18,6 +18,12 @@ def generate_launch_description():
             name="ear_servo_control_node",
             output="screen",
             emulate_tty=True,
-            parameters=[config_file],
+            parameters=[
+                config_file,
+                {
+                    "latency_recording_enabled": True,
+                    "latency_csv_path": "/tmp/ear_servo_latency.csv",
+                },
+            ],
         ),
     ])

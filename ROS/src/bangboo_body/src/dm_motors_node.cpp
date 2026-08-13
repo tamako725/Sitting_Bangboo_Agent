@@ -136,6 +136,10 @@ public:
   {
     interface_name_ = declare_parameter<std::string>("can_interface", "can0");
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 150.0);
+    can_rx_fifo_priority_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("can_rx_fifo_priority", 80), 1, 99));
+    control_fifo_priority_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("control_fifo_priority", 70), 1, 99));
     socket_buffer_bytes_ = declare_parameter<int>("socket_buffer_bytes", 1048576);
     command_topic_ = declare_parameter<std::string>("command_topic", "/body_motors/command");
     control_topic_ = declare_parameter<std::string>("control_topic", "/body_motors/control");
@@ -154,10 +158,7 @@ public:
     running_.store(true);
     rx_thread_ = std::thread([this]() {receive_loop();});
     auto_initialize();
-    control_timer_ = create_wall_timer(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::duration<double>(1.0 / std::max(1.0, control_rate_hz_))),
-      [this]() {control_iteration();});
+    control_thread_ = std::thread([this]() {control_loop();});
     RCLCPP_INFO(get_logger(),
       "unified DM motor node ready: interface=%s axes=3 control_rate=%.1fHz direct_socketcan=true",
       interface_name_.c_str(), control_rate_hz_);
@@ -165,8 +166,11 @@ public:
 
   ~DmMotorsNode() override
   {
-    disable_all_motors();
     running_.store(false);
+    if (control_thread_.joinable()) {
+      control_thread_.join();
+    }
+    disable_all_motors();
     if (socket_fd_ >= 0) {
       shutdown(socket_fd_, SHUT_RDWR);
     }
@@ -261,7 +265,9 @@ private:
       throw std::runtime_error("setsockopt CAN buffers: " + std::string(std::strerror(errno)));
     }
     const can_err_mask_t error_mask = CAN_ERR_MASK;
-    if (setsockopt(socket_fd_, SOL_CAN_RAW, CAN_RAW_ERR_FILTER, &error_mask, sizeof(error_mask)) < 0) {
+    if (setsockopt(
+        socket_fd_, SOL_CAN_RAW, CAN_RAW_ERR_FILTER, &error_mask, sizeof(error_mask)) < 0)
+    {
       throw std::runtime_error("setsockopt CAN error filter: " + std::string(std::strerror(errno)));
     }
     std::array<can_filter, 3> filters{};
@@ -281,7 +287,8 @@ private:
     address.can_family = AF_CAN;
     address.can_ifindex = request.ifr_ifindex;
     if (bind(socket_fd_, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
-      throw std::runtime_error("bind " + interface_name_ + ": " + std::string(std::strerror(errno)));
+      throw std::runtime_error(
+              "bind " + interface_name_ + ": " + std::string(std::strerror(errno)));
     }
     const int flags = fcntl(socket_fd_, F_GETFL, 0);
     if (flags < 0 || fcntl(socket_fd_, F_SETFL, flags | O_NONBLOCK) < 0) {
@@ -308,6 +315,42 @@ private:
     publish_state();
   }
 
+  bool configure_realtime_thread(const char * name, int priority)
+  {
+    pthread_setname_np(pthread_self(), name);
+    sched_param parameters{};
+    parameters.sched_priority = priority;
+    const int error = pthread_setschedparam(pthread_self(), SCHED_FIFO, &parameters);
+    if (error != 0) {
+      RCLCPP_ERROR(
+        get_logger(), "%s could not enter SCHED_FIFO %d: %s",
+        name, priority, std::strerror(error));
+      return false;
+    }
+    RCLCPP_INFO(get_logger(), "%s uses SCHED_FIFO priority %d", name, priority);
+    return true;
+  }
+
+  void control_loop()
+  {
+    configure_realtime_thread("dm_control", control_fifo_priority_);
+    const auto period = std::chrono::duration<double>(
+      1.0 / std::max(1.0, control_rate_hz_));
+    auto next = std::chrono::steady_clock::now();
+    while (running_.load()) {
+      try {
+        control_iteration();
+      } catch (const std::exception & error) {
+        RCLCPP_ERROR(get_logger(), "DM control iteration failed: %s", error.what());
+      }
+      next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(period);
+      std::this_thread::sleep_until(next);
+      if (std::chrono::steady_clock::now() > next + period) {
+        next = std::chrono::steady_clock::now();
+      }
+    }
+  }
+
   void transmit(uint32_t can_id, const std::array<uint8_t, 8> & data)
   {
     can_frame frame{};
@@ -331,12 +374,7 @@ private:
 
   void receive_loop()
   {
-    pthread_setname_np(pthread_self(), "dm_can_rx");
-    sched_param priority{};
-    priority.sched_priority = 80;
-    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &priority) != 0) {
-      RCLCPP_WARN(get_logger(), "CAN RX could not enter SCHED_FIFO 80; run with RT privileges");
-    }
+    configure_realtime_thread("dm_can_rx", can_rx_fifo_priority_);
     while (running_.load()) {
       pollfd descriptor{socket_fd_, POLLIN, 0};
       const int ready = poll(&descriptor, 1, 10);
@@ -482,6 +520,8 @@ private:
   std::string interface_name_;
   std::string command_topic_, control_topic_, state_topic_;
   double control_rate_hz_{150.0};
+  int can_rx_fifo_priority_{80};
+  int control_fifo_priority_{70};
   int socket_buffer_bytes_{1048576};
   int feedback_timeout_ms_{1000};
   int startup_probe_wait_ms_{200};
@@ -490,7 +530,7 @@ private:
   std::atomic_uint64_t tx_count_{0}, rx_count_{0}, tx_drop_count_{0}, can_error_count_{0};
   std::atomic_uint64_t last_command_sequence_{0}, state_sequence_{0};
   std::thread rx_thread_;
-  rclcpp::TimerBase::SharedPtr control_timer_;
+  std::thread control_thread_;
   rclcpp::Publisher<msg::BodyMotorState>::SharedPtr state_pub_;
   rclcpp::Subscription<msg::BodyMotorCommand>::SharedPtr command_sub_;
   rclcpp::Subscription<msg::BodyMotorControl>::SharedPtr control_sub_;
@@ -500,9 +540,6 @@ private:
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  sched_param priority{};
-  priority.sched_priority = 70;
-  pthread_setschedparam(pthread_self(), SCHED_FIFO, &priority);
   try {
     auto node = std::make_shared<bangboo_body::DmMotorsNode>();
     rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);

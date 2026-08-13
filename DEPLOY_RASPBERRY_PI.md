@@ -4,6 +4,32 @@
 
 ## 启动
 
+### 开机自动启动
+
+一次性安装系统服务（默认只安装并启用，不会立即驱动实体电机）：
+
+```bash
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
+sudo ./deploy/install_boot_autostart.sh
+```
+
+以后树莓派开机会先通过 `bangboo-can0.service` 配置CANable2和`can0`，然后运行
+无动作预检；预检通过后，`bangboo-autostart.service` 调用
+`./start_all.sh hardware`，由现有启动状态机完成DM三轴、耳朵回中和完整项目自检。
+任何阶段失败都会写入journal；完整启动失败时项目会安全停止并由systemd延时重试。
+
+```bash
+systemctl status bangboo-can0.service bangboo-autostart.service --no-pager
+journalctl -u bangboo-can0.service -u bangboo-autostart.service -b --no-pager
+sudo systemctl stop bangboo-autostart.service
+```
+
+安装后如需不重启而立即运行实体项目，确保机械空间和急停安全，再执行：
+
+```bash
+sudo systemctl start bangboo-autostart.service
+```
+
 安全联调（默认，不启动电机节点）：
 
 ```bash

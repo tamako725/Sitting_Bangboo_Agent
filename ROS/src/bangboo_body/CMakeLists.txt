@@ -34,6 +34,9 @@ target_link_libraries(body_control_node "${cpp_typesupport_target}")
 
 add_executable(ear_servo_control_node src/ear_servo_control_node.cpp)
 ament_target_dependencies(ear_servo_control_node rclcpp std_msgs)
+target_link_libraries(ear_servo_control_node "${cpp_typesupport_target}")
+
+add_executable(ear_servo_timeout_test src/ear_servo_timeout_test.cpp)
 
 add_executable(body_motion_node src/body_motion_node.cpp)
 ament_target_dependencies(body_motion_node rclcpp std_msgs)
@@ -65,6 +68,7 @@ install(TARGETS
   dm_motors_node
   body_control_node
   ear_servo_control_node
+  ear_servo_timeout_test
   body_motion_node
   esp32_serial_node
   raspi_audio_node
