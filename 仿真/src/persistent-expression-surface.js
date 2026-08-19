@@ -29,6 +29,7 @@ export class PersistentExpressionSurface {
   constructor(canvas, {
     validationWidth = DEFAULT_VALIDATION_WIDTH,
     validationHeight = DEFAULT_VALIDATION_HEIGHT,
+    onDiagnostic = null,
   } = {}) {
     this.canvas = canvas;
     this.context = canvas.getContext('2d', { alpha: false });
@@ -60,6 +61,7 @@ export class PersistentExpressionSurface {
     this.contextLost = false;
     this.contextLosses = 0;
     this.contextRestores = 0;
+    this.onDiagnostic = onDiagnostic;
     this._paintBlack(this.stagingContext, this.canvas.width, this.canvas.height);
     this._paintBlack(this.retainedContext, this.canvas.width, this.canvas.height);
     this._paintBlack(this.context, this.canvas.width, this.canvas.height);
@@ -68,6 +70,7 @@ export class PersistentExpressionSurface {
       this.contextLost = true;
       this.contextLosses += 1;
       this.currentKey = null;
+      this._diagnose('canvas_context_lost', this.snapshot());
     });
     this.canvas.addEventListener('contextrestored', () => {
       this.contextRestores += 1;
@@ -75,6 +78,7 @@ export class PersistentExpressionSurface {
       this.context = this.canvas.getContext('2d', { alpha: false });
       this.currentKey = null;
       if (this.hasValidFrame) this._restoreRetainedFrame();
+      this._diagnose('canvas_context_restored', this.snapshot());
     });
   }
 
@@ -118,6 +122,7 @@ export class PersistentExpressionSurface {
       this.rejectedFrames += 1;
       this.lastCommitError = null;
       this._recordCommitDuration(began);
+      this._diagnose('black_frame_rejected', this.snapshot());
       return false;
     }
 
@@ -174,6 +179,10 @@ export class PersistentExpressionSurface {
     if (!this.hasValidFrame) {
       this._paintBlack(this.context, this.canvas.width, this.canvas.height);
     }
+    this._diagnose(
+      'clear_retained',
+      { ...this.snapshot(), retained: this.hasValidFrame },
+    );
   }
 
   snapshot() {
@@ -224,6 +233,15 @@ export class PersistentExpressionSurface {
     this.rejectedFrames += 1;
     this.lastCommitError = `${error.name}: ${error.message}`;
     this._recordCommitDuration(began);
+    this._diagnose('frame_commit_failed', this.snapshot());
+  }
+
+  _diagnose(event, details) {
+    try {
+      this.onDiagnostic?.(event, details);
+    } catch (error) {
+      console.error('Expression diagnostic callback failed', error);
+    }
   }
 
   _recordCommitDuration(began) {

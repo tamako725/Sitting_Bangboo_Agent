@@ -6,26 +6,113 @@ source "$ROOT/ROS/install/setup.bash"
 set -u
 PID_DIR="$ROOT/runtime/pids"
 
-# Disable and stop the legacy Restart=always user service as well as
-# PID-tracked launcher children, keeping this script as the single shutdown
-# entry point and preventing the Agent from returning at the next login. Use
-# a bounded wait because the old supervisor may restart children on SIGTERM.
-if systemctl --user is-enabled --quiet bangboo-agent.service 2>/dev/null; then
-  systemctl --user disable bangboo-agent.service
-fi
-if systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
-  systemctl --user stop --no-block bangboo-agent.service || true
+# Disable and stop all known standalone Agent units as well as PID-tracked launcher
+# children, keeping this script as the single shutdown entry point. The
+# real-hardware unit is commonly transient, so it is stopped when active but
+# only persistent/enabled units are passed to `disable`.
+stop_standalone_agent_units() {
+  local unit unit_file_state active_state attempt
+
+  for unit in bangboo-agent.service bangboo-agent-real.service bangboo-agent-session.service; do
+    unit_file_state="$(systemctl --user is-enabled "$unit" 2>/dev/null || true)"
+    if [[ "$unit_file_state" == "enabled" || "$unit_file_state" == "enabled-runtime" ]]; then
+      systemctl --user disable "$unit"
+    fi
+    active_state="$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null || true)"
+    if [[ "$active_state" == "active" || "$active_state" == "activating" || \
+          "$active_state" == "deactivating" || "$active_state" == "reloading" ]]; then
+      systemctl --user stop --no-block "$unit" || true
+      for attempt in {1..50}; do
+        active_state="$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null || true)"
+        if [[ "$active_state" != "active" && "$active_state" != "activating" && \
+              "$active_state" != "deactivating" && "$active_state" != "reloading" ]]; then
+          break
+        fi
+        sleep 0.1
+      done
+      active_state="$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null || true)"
+      if [[ "$active_state" == "active" || "$active_state" == "activating" || \
+            "$active_state" == "deactivating" || "$active_state" == "reloading" ]]; then
+        echo "$unit 在5秒内未停止，正在清理其残留进程。" >&2
+        systemctl --user kill --kill-whom=all --signal=SIGKILL "$unit" \
+          2>/dev/null || true
+        for attempt in {1..20}; do
+          active_state="$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null || true)"
+          if [[ "$active_state" != "active" && "$active_state" != "activating" && \
+                "$active_state" != "deactivating" && "$active_state" != "reloading" ]]; then
+            break
+          fi
+          sleep 0.1
+        done
+      fi
+    fi
+    systemctl --user reset-failed "$unit" 2>/dev/null || true
+  done
+}
+
+stop_standalone_agent_units
+
+# PID files only cover children created by start_all.sh. A directly launched
+# Agent still publishes a strongly validated instance record; use it as a
+# workspace-scoped fallback instead of a broad process-name kill.
+project_agent_instance_pid() {
+  local state_file="$ROOT/Agent/runtime/agent_instance.json"
+  [[ -r "$state_file" ]] || return 0
+  python3 - "$state_file" "$ROOT/Agent/run_agent.py" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+state_path = Path(sys.argv[1])
+expected_script = str(Path(sys.argv[2]).resolve())
+try:
+    metadata = json.loads(state_path.read_text(encoding="utf-8"))
+    pid = int(metadata["pid"])
+    expected_ticks = int(metadata["process_start_ticks"])
+    expected_boot = metadata.get("boot_id")
+    proc = Path(f"/proc/{pid}")
+    stat_text = (proc / "stat").read_text(encoding="utf-8")
+    actual_ticks = int(stat_text[stat_text.rfind(")") + 2:].split()[19])
+    actual_boot = Path("/proc/sys/kernel/random/boot_id").read_text(
+        encoding="utf-8"
+    ).strip()
+    argv = [
+        value.decode("utf-8", "surrogateescape")
+        for value in (proc / "cmdline").read_bytes().split(b"\0")
+        if value
+    ]
+except (OSError, ValueError, KeyError, json.JSONDecodeError):
+    raise SystemExit(0)
+if (
+    metadata.get("service") == "bangboo-agent"
+    and actual_ticks == expected_ticks
+    and (expected_boot is None or expected_boot == actual_boot)
+    and expected_script in argv
+):
+    print(pid)
+PY
+}
+
+stop_unmanaged_project_agent() {
+  local pid managed_pid attempt
+  pid="$(project_agent_instance_pid)"
+  [[ -n "$pid" ]] || return 0
+  managed_pid=""
+  if [[ -r "$PID_DIR/agent.pid" ]]; then
+    managed_pid="$(sed -n '1p' "$PID_DIR/agent.pid")"
+  fi
+  [[ "$pid" == "$managed_pid" ]] && return 0
+  echo "正在停止未由 PID 文件纳管的项目 Agent pid=$pid。"
+  kill -TERM "$pid" 2>/dev/null || true
   for attempt in {1..50}; do
-    systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null || break
+    kill -0 "$pid" 2>/dev/null || return 0
     sleep 0.1
   done
-  if systemctl --user is-active --quiet bangboo-agent.service 2>/dev/null; then
-    echo "旧 bangboo-agent.service 在5秒内未停止，正在清理其残留进程。" >&2
-    systemctl --user kill --kill-whom=all --signal=SIGKILL bangboo-agent.service \
-      2>/dev/null || true
-  fi
-fi
-systemctl --user reset-failed bangboo-agent.service 2>/dev/null || true
+  echo "项目 Agent pid=$pid 在5秒内未停止，正在强制清理。" >&2
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+stop_unmanaged_project_agent
 
 project_ros_process_pids() {
   local proc pid executable

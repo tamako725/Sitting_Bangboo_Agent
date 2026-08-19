@@ -234,9 +234,25 @@ ear_trajectory_safety_margin_degrees = 2.0
 ear_bridge_min_seconds = 0.12
 ear_bridge_max_seconds = 0.80
 ear_exit_phase_search_seconds = 0.15
+# Keep the numeric limits available for quick rollback, but do not use them to
+# time-scale clips, constrain bridges, or clamp the runtime ear q/v/a filter.
+ear_velocity_limit_enabled = false
+ear_acceleration_limit_enabled = false
+ear_jerk_limit_enabled = false
 ear_max_velocity_deg_s = 120.0
 ear_max_acceleration_deg_s2 = 600.0
 ear_max_jerk_deg_s3 = 4000.0
+# Ease the first and last ear keyframes of every non-repeating clip while
+# preserving the native 24 FPS phase clock. Loop clips use the seam windows.
+ear_endpoint_smoothing_seconds = 0.40
+# Preserve every clip's frame count and native 24 FPS clock. Only pitch
+# intervals whose final shaped trajectory exceeds these values are rebuilt;
+# unaffected keyframes remain byte-for-byte identical in joint space.
+ear_pitch_peak_smoothing_enabled = true
+ear_pitch_peak_velocity_deg_s = 200.0
+ear_pitch_peak_acceleration_deg_s2 = 6000.0
+ear_pitch_peak_jerk_deg_s3 = 150000.0
+ear_pitch_peak_window_seconds = 0.20
 sleep_loop_seam_seconds = 0.40
 loop_position_seam_seconds = 0.40
 # Uniformly enlarge authored head motion. Ear axes override this below.
@@ -280,17 +296,17 @@ pitch = 1.60
 roll = 1.60
 yaw = 1.60
 
-# Absolute ear-motion scales, split by physical axis direction. Values retain
-# 5-10% headroom from the configured safe range across the complete BVH library.
+# Absolute ear-motion scales, split by physical axis direction. Prepared clips
+# still retain the configured position safety margin across the complete library.
 [output.ear_motion_amplitude_scale]
 left_roll_negative = 1.00
 left_roll_positive = 1.20
-left_pitch_negative = 1.40
-left_pitch_positive = 1.40
+left_pitch_negative = 1.50
+left_pitch_positive = 1.50
 right_roll_negative = 1.20
 right_roll_positive = 1.00
-right_pitch_negative = 1.40
-right_pitch_positive = 1.40
+right_pitch_negative = 1.50
+right_pitch_positive = 1.50
 
 [api]
 enabled = true

@@ -63,7 +63,9 @@ const M_REASON_LABELS = {
   "无信号(默认兜底)": "当前没有有效交互信号，进入默认待机",
   M2: "检测到非接触互动信号",
 };
-const STATE_POLL_INTERVAL_MS = 20;
+const STATE_POLL_INTERVAL_MS = 100;
+const EAR_HISTORY_POLL_INTERVAL_MS = 100;
+const VISION_DIRECT_RETRY_MS = 30_000;
 const EAR_AXES = {
   left_roll: '左耳横滚',
   left_pitch: '左耳俯仰',
@@ -463,6 +465,10 @@ let lastAudio = -1;
 let browserAudioEnabled = false;
 let visionReconnectTimer = null;
 let visionReconnectDelayMs = 500;
+let visionDirectStreamUrl = null;
+let visionDirectFailed = false;
+let visionDirectRetryAt = 0;
+let visionStreamMode = 'proxy';
 let activeTouchArea = null;
 let activeTouchForce = 0;
 let touchHeartbeatTimer = null;
@@ -541,6 +547,7 @@ function renderIdentity(identity) {
 }
 
 function renderVision(perception, transport) {
+  updateVisionStreamSource(transport?.upstream);
   const line = perception?.lines?.B;
   const data = lineData(perception, 'B');
   const meta = data.meta ?? {};
@@ -553,7 +560,8 @@ function renderVision(perception, transport) {
   const age = Number.isFinite(Number(transport?.age_seconds))
     ? `${Number(transport.age_seconds).toFixed(2)}s`
     : '—';
-  $('vision-transport').textContent = `上源：${shown(transport?.upstream, '192.168.50.1:8878')} · ${streamSource} · 帧龄 ${age}`;
+  const deliveryMode = visionStreamMode === 'direct' ? '浏览器直连 Orin' : 'Pi 代理回退';
+  $('vision-transport').textContent = `上源：${shown(transport?.upstream, '192.168.50.1:8878')} · ${streamSource} · ${deliveryMode} · 帧龄 ${age}`;
   $('vision-person').textContent = yesNo(data.person_present);
   $('vision-primary').textContent = yesNo(data.primary_user_detected);
   $('vision-eye').textContent = yesNo(data.eye_contact);
@@ -908,15 +916,51 @@ async function pollEarHistory() {
     } catch { /* /api/state still drives connection health and latest values */ }
     await new Promise((resolve) => setTimeout(
       resolve,
-      Math.max(0, 50 - (performance.now() - began)),
+      Math.max(0, EAR_HISTORY_POLL_INTERVAL_MS - (performance.now() - began)),
     ));
+  }
+}
+
+function directVisionUrl(upstream) {
+  if (!upstream) return null;
+  try {
+    const url = new URL('/api/v1/vision-stream', upstream);
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    if (window.location.protocol === 'https:' && url.protocol !== 'https:') return null;
+    url.username = '';
+    url.password = '';
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function updateVisionStreamSource(upstream) {
+  const directUrl = directVisionUrl(upstream);
+  if (directUrl !== visionDirectStreamUrl) {
+    visionDirectStreamUrl = directUrl;
+    visionDirectFailed = false;
+    visionDirectRetryAt = 0;
+    if (directUrl) connectVisionStream();
+    return;
+  }
+  if (directUrl && visionDirectFailed && Date.now() >= visionDirectRetryAt) {
+    visionDirectFailed = false;
+    connectVisionStream();
   }
 }
 
 function connectVisionStream() {
   if (stopped) return;
   const image = $('vision-image');
-  image.src = `/api/vision-stream?t=${Date.now()}`;
+  const useDirect = Boolean(visionDirectStreamUrl && !visionDirectFailed);
+  visionStreamMode = useDirect ? 'direct' : 'proxy';
+  const target = useDirect
+    ? new URL(visionDirectStreamUrl)
+    : new URL('/api/vision-stream', window.location.href);
+  target.searchParams.set('t', String(Date.now()));
+  image.dataset.streamMode = visionStreamMode;
+  image.src = target.toString();
   image.classList.add('visible');
 }
 
@@ -927,12 +971,20 @@ $('vision-image').addEventListener('load', () => {
 
 $('vision-image').addEventListener('error', () => {
   if (stopped) return;
+  const directFailed = visionStreamMode === 'direct';
+  if (directFailed) {
+    visionDirectFailed = true;
+    visionDirectRetryAt = Date.now() + VISION_DIRECT_RETRY_MS;
+  }
   $('vision-image').classList.remove('visible');
   $('vision-placeholder').hidden = false;
-  $('vision-placeholder').textContent = 'B 线标注画面尚未就绪，正在重新连接视频流';
+  $('vision-placeholder').textContent = directFailed
+    ? 'Orin 直连不可用，正在切换 Pi 代理视频流'
+    : 'B 线标注画面尚未就绪，正在重新连接视频流';
   clearTimeout(visionReconnectTimer);
-  visionReconnectTimer = setTimeout(connectVisionStream, visionReconnectDelayMs);
-  visionReconnectDelayMs = Math.min(4000, visionReconnectDelayMs * 2);
+  const retryDelay = directFailed ? 0 : visionReconnectDelayMs;
+  visionReconnectTimer = setTimeout(connectVisionStream, retryDelay);
+  if (!directFailed) visionReconnectDelayMs = Math.min(4000, visionReconnectDelayMs * 2);
 });
 
 $('browser-audio-toggle').addEventListener('click', () => {

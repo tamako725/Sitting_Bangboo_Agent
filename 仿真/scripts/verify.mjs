@@ -7,6 +7,7 @@ import {
   ExpressionDisplay,
   relativeLottieFrame,
 } from '../src/expression-display.js';
+import { PersistentExpressionSurface } from '../src/persistent-expression-surface.js';
 import {
   FACE_TARGET_DISTANCE_METERS,
   FACE_TARGET_LOST_TTL_MS,
@@ -53,8 +54,15 @@ if (!source.includes('TOUCH_AREA_INFO') || !source.includes('Raycaster') || !sou
 if (!source.includes('FaceTargetOverlay') || !source.includes('face_target_screen')) {
   throw new Error('摄像头人脸角度参考球未接入实时B线状态');
 }
-if (!source.includes('STATE_POLL_INTERVAL_MS = 20') || !source.includes('ExpressionDisplay')) {
-  throw new Error('本机高频状态轮询或统一表情渲染器缺失');
+if (!source.includes('STATE_POLL_INTERVAL_MS = 100')
+    || !source.includes('EAR_HISTORY_POLL_INTERVAL_MS = 100')
+    || !source.includes('ExpressionDisplay')) {
+  throw new Error('本机限频状态/耳朵历史轮询或统一表情渲染器缺失');
+}
+if (!source.includes("new URL('/api/v1/vision-stream', upstream)")
+    || !source.includes("visionStreamMode = useDirect ? 'direct' : 'proxy'")
+    || !source.includes('VISION_DIRECT_RETRY_MS = 30_000')) {
+  throw new Error('Orin MJPEG 浏览器直连、Pi代理回退或直连重试逻辑缺失');
 }
 if (!source.includes("state.target_source === 'agent_api_fallback'")) {
   throw new Error('ROS断链时的Agent API目标兜底标记缺失');
@@ -70,6 +78,7 @@ if (!html.includes('<img id="vision-image"')) throw new Error('B线视频流显�
 const expressionPage = await readFile(resolve(root, 'expression.html'), 'utf8');
 if (!expressionPage.includes('id="expression-image"')
     || !expressionPage.includes('id="expression-lottie"')
+    || !expressionPage.includes('id="expression-retained"')
     || !expressionPage.includes('/src/expression-page.js')
     || expressionPage.includes('<button')
     || expressionPage.includes('status')) {
@@ -77,9 +86,11 @@ if (!expressionPage.includes('id="expression-image"')
 }
 const expressionPageSource = await readFile(resolve(root, 'src/expression-page.js'), 'utf8');
 if (!expressionPageSource.includes('new ExpressionDisplay(')
-    || !expressionPageSource.includes("faceProvider: () => null")
+    || !expressionPageSource.includes('new PersistentExpressionSurface(')
+    || !expressionPageSource.includes('faceProvider: () => retainedSurface')
+    || !expressionPageSource.includes("postDiagnostic('page_ready'")
     || !expressionPageSource.includes("fetch('/api/state'")
-    || !expressionPageSource.includes('display.show(state.expression)')
+    || !expressionPageSource.includes('display.show(expression)')
     || !expressionPageSource.includes('STATE_POLL_INTERVAL_MS = 50')) {
   throw new Error('全屏表情页未复用统一渲染器或20 Hz实时后端状态');
 }
@@ -128,6 +139,12 @@ if (!serverSource.includes("argument.rpartition(\" \")")
     || !serverSource.includes('frame < metadata["in_point"]')
     || !serverSource.includes('frame >= metadata["out_point"]')) {
   throw new Error('Lottie路径解析、安全服务或独立资源/帧版本逻辑缺失');
+}
+if (!serverSource.includes('"/api/expression-diagnostics"')
+    || !serverSource.includes('"/api/expression-history"')
+    || !serverSource.includes('[display-event]')
+    || !serverSource.includes('[expression-browser]')) {
+  throw new Error('真机表情命令或浏览器渲染诊断日志缺失');
 }
 const expressionSource = await readFile(resolve(root, 'src/expression-display.js'), 'utf8');
 if (!expressionSource.includes("renderer: 'canvas'")
@@ -186,6 +203,53 @@ const fakeDocument = {
     return element;
   },
 };
+
+const originalDocument = globalThis.document;
+const canvasContexts = [];
+const createDiagnosticCanvas = () => {
+  const listeners = new Map();
+  const context = {
+    fillCount: 0,
+    drawCount: 0,
+    globalAlpha: 1,
+    fillStyle: '#000',
+    globalCompositeOperation: 'source-over',
+    fillRect() { this.fillCount += 1; },
+    drawImage() { this.drawCount += 1; },
+    getImageData() {
+      return { data: new Uint8ClampedArray(8 * 4).fill(255) };
+    },
+    save() {},
+    restore() {},
+    setTransform() {},
+  };
+  canvasContexts.push(context);
+  return {
+    width: 2200,
+    height: 900,
+    getContext: () => context,
+    addEventListener: (name, callback) => listeners.set(name, callback),
+  };
+};
+globalThis.document = { createElement: () => createDiagnosticCanvas() };
+const retainedCanvas = createDiagnosticCanvas();
+const surfaceDiagnostics = [];
+const persistentSurface = new PersistentExpressionSurface(retainedCanvas, {
+  validationWidth: 2,
+  validationHeight: 1,
+  onDiagnostic: (event) => surfaceDiagnostics.push(event),
+});
+assert.equal(persistentSurface.commit(createDiagnosticCanvas(), 'face:1'), true);
+const frontFillsAfterCommit = retainedCanvas.getContext().fillCount;
+persistentSurface.clear();
+assert.equal(
+  retainedCanvas.getContext().fillCount,
+  frontFillsAfterCommit,
+  '收到clear后必须保留最后一帧，不能重画黑屏',
+);
+assert.equal(persistentSurface.snapshot().hasValidFrame, true);
+assert.ok(surfaceDiagnostics.includes('clear_retained'));
+globalThis.document = originalDocument;
 const expressionRoot = fakeDocument.createElement('div');
 const expressionImage = {
   classList: fakeClassList(),

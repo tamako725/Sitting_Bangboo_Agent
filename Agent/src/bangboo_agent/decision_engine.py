@@ -31,7 +31,8 @@
 
     【事件层 impulse】：负责"离散/边沿触发型信号"(巨响、关键词、手势、语义意图、
         表情/语音情绪变化、刚被抱起/刚被晃动等)。新的行为模型是"刺激-习惯化-饱和"：
-        - 刺激第一次出现：给一个明显的瞬间跳变。
+        - 刺激第一次出现：先建立一个明显的刺激目标，再按统一上升半衰期
+          平滑追向目标，避免EUI瞬间跳变。
         - 同一类型的刺激在还没来得及恢复之前反复出现：每一次的跳变幅度依次递减
           (不是每次都跳一样大)。
         - 递减不是无止境地叠加，而是有一个严格的饱和上限(ceiling)：无论同类刺激触发
@@ -39,9 +40,10 @@
           各自独立饱和，互不挤占额度。
         - 刺激停止后，这个饱和状态按真实经过时间指数衰减，衰退到接近0之后再触发，
           又能拿到接近满幅度的响应。
-        实现上，每个刺激类型维护一个"已消耗额度"状态s_c(初始0)：每次触发时
-        `s_c += (ceiling - s_c) * EVENT_STIMULUS_STEP_RATIO`(离ceiling的差距每次
-        缩小固定比例，s_c永远不会越过ceiling，天然满足"递减+有界")；不触发时s_c按
+        实现上，每个刺激类型维护一个"已消耗额度"目标t_c(初始0)：每次触发时
+        `t_c += (ceiling - t_c) * EVENT_STIMULUS_STEP_RATIO`(离ceiling的差距每次
+        缩小固定比例，t_c永远不会越过ceiling，天然满足"递减+有界")。
+        可见贡献s_c按EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS追向t_c；t_c在不触发时按恢复
         半衰期衰减向0。所有刺激类型的s_c直接相加，就是impulse层这一刻对E/U/I的总贡献。
 
     晃动比例检测(原U_shake_bonus)2026-07起归并进上面的事件层：判定为"剧烈晃动"期间，
@@ -86,6 +88,7 @@ C.5语义意图(12类)接入方式(按"这个分组在decision_engine里该怎�
 
 import time
 import random
+import math
 from collections import deque
 
 
@@ -98,21 +101,22 @@ E_BASELINE, U_BASELINE, I_BASELINE = 36.0, 15.0, 40.0
 # 追赶速度用"基于真实经过时间的半衰期"表示(单位:秒)，语义是"离目标值的差距缩小
 # 一半需要多久"，不再是旧版那种"每次update()调用固定衰减一个比例"(那样回落快慢
 # 会跟着主循环调用频率走，同一份参数在不同调用频率下表现不一致)。
-# 上升/下降分别独立，E/U/I三个维度也分别独立，一共6个参数。
-# 2026-07更新：三个FALL半衰期(回落到基线方向)统一翻倍，回基线的速度变成2倍慢；
-# RISE半衰期(被拉离基线方向)不变。
-E_AMBIENT_RISE_HALF_LIFE_SECONDS = 6.0
-E_AMBIENT_FALL_HALF_LIFE_SECONDS = 20.0
-U_AMBIENT_RISE_HALF_LIFE_SECONDS = 5.0
-U_AMBIENT_FALL_HALF_LIFE_SECONDS = 24.0
-I_AMBIENT_RISE_HALF_LIFE_SECONDS = 6.0
-I_AMBIENT_FALL_HALF_LIFE_SECONDS = 32.0  # 2026-07再次翻倍(16.0->32.0)，I回落到基线更慢
+# 上升/下降分别独立。2026-08起所有维度及事件层统一使用1.6秒上升半衰期。
+# 2026-08更新：三个RISE半衰期与事件层上升半衰期统一为1.6秒；
+# 三个FALL半衰期与所有事件恢复半衰期统一为18秒。
+EUI_RISE_HALF_LIFE_SECONDS = 1.6
+EUI_FALL_HALF_LIFE_SECONDS = 18.0
+E_AMBIENT_RISE_HALF_LIFE_SECONDS = EUI_RISE_HALF_LIFE_SECONDS
+E_AMBIENT_FALL_HALF_LIFE_SECONDS = EUI_FALL_HALF_LIFE_SECONDS
+U_AMBIENT_RISE_HALF_LIFE_SECONDS = EUI_RISE_HALF_LIFE_SECONDS
+U_AMBIENT_FALL_HALF_LIFE_SECONDS = EUI_FALL_HALF_LIFE_SECONDS
+I_AMBIENT_RISE_HALF_LIFE_SECONDS = EUI_RISE_HALF_LIFE_SECONDS
+I_AMBIENT_FALL_HALF_LIFE_SECONDS = EUI_FALL_HALF_LIFE_SECONDS
 
 # 氛围层各信号对target的贡献幅度(占位值，未实测校准)：
-# 2026-07更新：eye_contact本身仍然不贡献EUI(纯感知信号，只参与M判定)；
-# primary_user_detected重新加回来，贡献I+5(这次幅度不再改动)。
-AMBIENT_I_PRIMARY_USER = 5.0       # 检测到主要用户
-AMBIENT_I_APPROACHING = 10.0       # 用户正在靠近
+# eye_contact本身仍然不贡献EUI(纯感知信号，只参与M判定)。
+AMBIENT_I_PRIMARY_USER = 10.0      # 检测到主要用户
+AMBIENT_I_APPROACHING = 15.0       # 用户正在靠近
 AMBIENT_U_TOO_CLOSE = 25.0         # 距离过近
 # 2026-07更新：持续被抱着不再影响U，只保留I的贡献；"持续被晃着"这个氛围贡献
 # 整体删除(剧烈晃动改到事件层的shaking_intense，见下方STIMULUS_CEILINGS)。
@@ -143,28 +147,16 @@ COVER_CAMERA_M3_MIN_SECONDS = 0.5
 # ---------- 事件层(impulse)：离散/边沿触发型信号 ----------
 # 行为模型："刺激-习惯化-饱和"，见文件头部说明。每个刺激类型的贡献用一个三元组
 # (E_ceiling, U_ceiling, I_ceiling)描述——这一类刺激在完全饱和(反复触发、来不及恢复)
-# 时，最多能把E/U/I推多远。真正生效的瞬时贡献由EUIEngine按下面的迭代公式算出来，
+# 时，最多能把E/U/I推多远。刺激目标由EUIEngine按下面的迭代公式算出，
+# 可见EUI贡献再按统一的1.6秒上升半衰期平滑追向它，
 # 永远不会超过这个ceiling。
 EVENT_STIMULUS_STEP_RATIO = 0.6   # 每次触发朝ceiling"迈出"的比例：0.6意味着第一次触发
-                                   # 就能跳到ceiling的60%，第二次(还没恢复时)再跳剩余
-                                   # 40%的60%，依次递减，越乘越接近ceiling但不会越过。
-# 2026-07更新：回落到0(基线)的速度统一翻倍(默认值和override都翻倍)。
-STIMULUS_RECOVERY_HALF_LIFE_SECONDS = 40.0   # 停止触发后，饱和额度朝0衰减的半衰期(秒)，
-                                              # 默认值，个别刺激类型可以在下面的
-                                              # STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES里覆盖。
-STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES = {
-    "loud_noise": 24.0,   # 巨响这种强烈但短暂的刺激，余韵不宜拖太久
-    "keyword": 24.0,
-    # 2026-07新增：intent:teasing/gesture:thumbs_down带来的U值上升，回落速度减慢到
-    # 默认值的5倍(40.0*5=200.0)。注意这个半衰期是按刺激类型整体覆盖的，不区分E/U/I——
-    # intent:teasing的E本来就是0，不受影响；gesture:thumbs_down的E(-16)/I(-10)也会
-    # 跟着一起变慢，不是只有U单独变慢。
-    "intent:teasing": 200.0,
-    "gesture:thumbs_down": 200.0,
-    # 2026-07新增：剧烈晃动(shaking_intense)停止后，大约1分钟回到基线附近——
-    # 4个半衰期后剩余约6%，4*15=60秒，取15.0。
-    "shaking_intense": 15.0,
-}
+                                   # 先把刺激目标推到ceiling的60%，第二次(还没恢复时)
+                                   # 再推剩余40%的60%；可见EUI再按1.6秒半衰期追向该目标。
+EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS = EUI_RISE_HALF_LIFE_SECONDS
+STIMULUS_RECOVERY_HALF_LIFE_SECONDS = EUI_FALL_HALF_LIFE_SECONDS
+# 所有事件使用统一的18秒基础恢复半衰期，不再按类型单独覆盖。
+STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES = {}
 
 # 幅度分级，方便统一口径地给每个刺激类型定ceiling，而不是各写各的随意数字：
 CEILING_STRONG = 30.0
@@ -233,18 +225,24 @@ STIMULUS_CEILINGS = {
     # 2026-07新增：剧烈晃动比例检测(原来独立的U_shake_bonus机制)归并进事件层。
     # shake_intensity_active滑窗比例超过SHAKING_RATIO_THRESHOLD期间，每帧都重新
     # 触发一次这个刺激类型，靠"刺激-习惯化-饱和"模型本身的收敛特性维持在接近ceiling
-    # 的水平；条件消失后按STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES里单独设置的
-    # 15秒半衰期衰减(约1分钟回到基线附近)，见EUIEngine.update()。
+    # 的水平；条件消失后统一按18秒恢复半衰期衰减，见EUIEngine.update()。
     "shaking_intense": (-20.0, 80.0, -20.0),
 
     # 2026-07新增：线路D.2触觉信号首次接入EUI。head/hand/belly三个部位、
     # tap/pat/hold三种时序模式，只要touch_detected刚变成True(不区分具体是哪个
     # 部位/哪种模式，统一算一次"被摸了")，就触发这个刺激类型。见EUIEngine.update()
     # 里touch_state的处理。
-    "touch": (20.0, -10.0, 5.0),
+    "touch": (20.0, -10.0, 8.0),
     # 连续触摸超过5秒时，如果当前U仍处于高位，再追加一次明显的安抚效果。
-    # 事件层第一次朝-30 ceiling迈进60%，因此中立好感度下会立即产生约U-18。
+    # 事件层第一次朝-30 ceiling迈进60%，中立好感度下建立U-18目标，
+    # 再按1.6秒上升半衰期平滑产生实际安抚贡献。
     "touch:long_soothing": (0.0, -30.0, 0.0),
+}
+
+# 个别刺激首次出现时可以覆盖默认的ceiling*60%目标。None表示该维度
+# 仍使用EVENT_STIMULUS_STEP_RATIO。触摸的I首次目标为+6，反复触摸后最多饱和到+8。
+STIMULUS_FIRST_TARGET_OVERRIDES = {
+    "touch": (None, None, 6.0),
 }
 
 # ---------- B.13(可选)：好感度对事件层刺激响应的调制 ----------
@@ -502,6 +500,44 @@ def _pursue_half_life(current, target, rise_half_life, fall_half_life, dt):
     return target + (current - target) * decay_factor
 
 
+def _pursue_decaying_target(current, target, rise_half_life, recovery_half_life, dt):
+    """让可见贡献追向一个同时按recovery_half_life衰减的刺激目标。
+
+    使用两个一阶指数过程的解析解，而不是按每次update()做一步近似；
+    因此同样经过dt秒，无论中间被分成多少次调用，结果都一致。当可见
+    贡献追上已经开始回落的目标时，直接跟随目标，不再额外叠加一层回落延迟。
+    返回(new_visible, new_target)。
+    """
+    if dt <= 0:
+        return current, target
+    if recovery_half_life <= 0:
+        return 0.0, 0.0
+
+    recovery_rate = math.log(2.0) / recovery_half_life
+    recovery_factor = math.exp(-recovery_rate * dt)
+    new_target = target * recovery_factor
+    if rise_half_life <= 0:
+        return new_target, new_target
+    if target == 0.0 or (current != 0.0 and current * target < 0.0):
+        return new_target, new_target
+
+    rise_rate = math.log(2.0) / rise_half_life
+    rise_factor = math.exp(-rise_rate * dt)
+    if abs(rise_rate - recovery_rate) < 1e-12:
+        candidate = rise_factor * (current + rise_rate * target * dt)
+    else:
+        candidate = (
+            current * rise_factor
+            + rise_rate * target * (recovery_factor - rise_factor)
+            / (rise_rate - recovery_rate)
+        )
+
+    # 追上目标后就跟随目标的恢复半衰期，避免可见值超过刺激目标。
+    if candidate * new_target < 0.0 or abs(candidate) > abs(new_target):
+        candidate = new_target
+    return candidate, new_target
+
+
 def _format_deltas(dE, dU, dI):
     """把(dE,dU,dI)格式化成"E+10 U-5 I+15"这样的简短字符串，0贡献的维度不显示"""
     parts = []
@@ -613,8 +649,9 @@ class EUIEngine:
       朝自己的目标慢速追赶，速度用真实时间半衰期表示，不受调用频率影响。
       见_ambient_contributions() / _update_ambient_signal_states() / _pursue_half_life()。
     - impulse：离散/边沿触发型信号(巨响、关键词、手势、语义意图、情绪变化、
-      刚被抱起/刚被晃动、剧烈晃动、触觉touch等)，"刺激-习惯化-饱和"模型：第一次触发给明显跳变，
-      同类刺激反复触发跳变依次递减且严格不超过各自的ceiling，停止触发后按真实
+      刚被抱起/刚被晃动、剧烈晃动、触觉touch等)，"刺激-习惯化-饱和"模型：第一次触发建立
+      明显目标，可见EUI按1.6秒半衰期追向目标；同类刺激反复触发的目标增量依次递减
+      且严格不超过各自的ceiling，停止触发后按真实
       时间半衰期衰减、下次触发又能拿回接近满幅度的响应。见_fire_stimulus() /
       _decay_impulse_categories()。剧烈晃动比例检测(原独立的U_shake_bonus分量)
       2026-07起归并进这一层，见update()里的说明。
@@ -636,8 +673,9 @@ class EUIEngine:
         # ("持续被晃着"这个氛围信号2026-07已删除，剧烈晃动改走事件层的shaking_intense)
         self._ambient_signal_states = {}  # {signal_label: {"E": float, "U": float, "I": float}}
 
-        # impulse层：{stimulus_key: {"E": float, "U": float, "I": float}}，
-        # 只有触发过的刺激类型才会出现在这个dict里，衰减到可忽略之后会被清理掉。
+        # impulse层：每类刺激同时保存对外可见的E/U/I贡献和_target_E/U/I
+        # 刺激目标。目标承载"习惯化+饱和+回落"，可见贡献以1.6秒半衰期平滑
+        # 追向目标。只有触发过的刺激类型才会出现，两者都衰减到可忽略后清理。
         self._impulse_categories = {}
 
         # 2026-07新增：记录"这一帧究竟触发了哪些事件层刺激"，供update()返回值里的
@@ -720,7 +758,7 @@ class EUIEngine:
         contributions = []
 
         # --- I：社交互动兴趣 ---
-        # 2026-07更新：primary_user_detected重新贡献I(+5)；eye_contact仍然不贡献
+        # primary_user_detected贡献I(+10)；eye_contact仍然不贡献
         # 任何EUI(纯感知信号)。
         if vision_state.get("primary_user_detected"):
             contributions.append(("primary_user_detected", 0.0, 0.0, AMBIENT_I_PRIMARY_USER))
@@ -796,9 +834,10 @@ class EUIEngine:
 
     def _fire_stimulus(self, key, friendliness_score=None):
         """
-        触发一次key对应的刺激：已消耗额度s_c朝ceiling迈出EVENT_STIMULUS_STEP_RATIO
-        比例的一步。s_c离ceiling的差距每次触发都缩小固定比例，永远不会越过ceiling，
-        天然满足"第一次跳变最大、同类刺激反复触发递减、且有严格上限"。
+        触发一次key对应的刺激：已消耗额度目标t_c朝ceiling迈出
+        EVENT_STIMULUS_STEP_RATIO比例的一步。t_c离ceiling的差距每次触发都缩小
+        固定比例，永远不会越过ceiling；对外可见的s_c再用统一的1.6秒
+        上升半衰期追向t_c，避免瞬时跳变。
         key不在STIMULUS_CEILINGS表里时直接忽略(容错，不报错)。
 
         friendliness_score：B.13(可选)——触发这个刺激的人当前的好感度分数
@@ -817,17 +856,29 @@ class EUIEngine:
         ceiling = STIMULUS_CEILINGS.get(key)
         if ceiling is None:
             return
-        state = self._impulse_categories.setdefault(key, {"E": 0.0, "U": 0.0, "I": 0.0})
-        for dim, base_ceiling in zip(("E", "U", "I"), ceiling):
+        is_first_trigger = key not in self._impulse_categories
+        state = self._impulse_categories.setdefault(key, {
+            "E": 0.0, "U": 0.0, "I": 0.0,
+            "_target_E": 0.0, "_target_U": 0.0, "_target_I": 0.0,
+        })
+        first_targets = STIMULUS_FIRST_TARGET_OVERRIDES.get(key, (None, None, None))
+        for dim, base_ceiling, first_target in zip(("E", "U", "I"), ceiling, first_targets):
             amp_rising, amp_falling, _, _ = _friendliness_scale_factors(friendliness_score, dim)
             scale = amp_rising if base_ceiling >= 0 else amp_falling
             effective_ceiling = base_ceiling * scale
-            state[dim] += (effective_ceiling - state[dim]) * EVENT_STIMULUS_STEP_RATIO
+            target_key = f"_target_{dim}"
+            if is_first_trigger and first_target is not None:
+                state[target_key] = first_target * scale
+            else:
+                state[target_key] += (
+                    effective_ceiling - state[target_key]
+                ) * EVENT_STIMULUS_STEP_RATIO
 
     def _decay_impulse_categories(self, dt, friendliness_score=None):
         """
-        每个已触发过的刺激类型，按自己的恢复半衰期朝0衰减(基于真实经过时间dt，
-        不受调用频率影响)。衰减到可忽略的条目直接从dict里清理掉。
+        每个已触发过的刺激类型，先让刺激目标按自己的恢复半衰期朝0衰减，
+        再让对外可见贡献以EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS追向目标。全部基于
+        真实经过时间dt，不受调用频率影响。目标和可见贡献都衰减到可忽略后清理。
 
         friendliness_score：B.13(可选)，跟_fire_stimulus()同一个参数，语义见那里
         的文档。这里用来缩放"回归基准值的速度"——每个维度按自己在STIMULUS_CEILINGS
@@ -845,9 +896,17 @@ class EUIEngine:
                 _, _, hl_rising, hl_falling = _friendliness_scale_factors(friendliness_score, dim)
                 hl_scale = hl_rising if base_ceiling >= 0 else hl_falling
                 effective_half_life = base_half_life * hl_scale
-                decay_factor = 0.5 ** (dt / effective_half_life) if effective_half_life > 0 else 0.0
-                state[dim] *= decay_factor
-            if abs(state["E"]) < 0.05 and abs(state["U"]) < 0.05 and abs(state["I"]) < 0.05:
+                target_key = f"_target_{dim}"
+                state[dim], state[target_key] = _pursue_decaying_target(
+                    state[dim],
+                    state[target_key],
+                    EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS,
+                    effective_half_life,
+                    dt,
+                )
+            visible_small = all(abs(state[dim]) < 0.05 for dim in ("E", "U", "I"))
+            targets_small = all(abs(state[f"_target_{dim}"]) < 0.05 for dim in ("E", "U", "I"))
+            if visible_small and targets_small:
                 stale_keys.append(key)
         for key in stale_keys:
             del self._impulse_categories[key]
@@ -988,9 +1047,9 @@ class EUIEngine:
 
         # ---- 剧烈晃动比例检测：2026-07归并进事件层，条件持续成立期间每帧都重新
         # 触发一次"shaking_intense"，享受"刺激-习惯化-饱和"模型本身的收敛行为——
-        # 上升速度跟其他事件一致(EVENT_STIMULUS_STEP_RATIO)，条件消失后按
-        # STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES里单独设置的15秒半衰期衰减
-        # (约1分钟回到基线附近)，不再是独立维护的U_shake_bonus分量。 ----
+        # 饱和目标更新比例跟其他事件一致(EVENT_STIMULUS_STEP_RATIO)，可见贡献
+        # 按EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS上升；条件消失后按
+        # 统一的18秒恢复半衰期衰减，不再是独立维护的U_shake_bonus分量。 ----
         shake_intensity_active = physical_state.get("shake_intensity_active") if physical_state else None
         is_shaking_intensely = self._check_shaking_ratio(shake_intensity_active, now)
         if is_shaking_intensely:

@@ -84,6 +84,13 @@ Agent 目标不会缩短尚未完成的启动轨迹。同步完成前会忽略 A
 尝试关闭全部耳朵力矩。其他舵机状态或安全保护错误仍立即锁存；检查硬件后必须显式发送
 `reset`，再由 `startup_home` 重新进入控制，流式 Agent 目标不会自动复位故障。
 
+耳朵各轴可通过 `current_feedforward_raw` 配置沿标定轴正方向的恒定电流前馈；控制器先将其
+与 PD 输出相加，再通过 `current_sign` 映射为硬件电流方向，并继续执行全部电流和安全限幅。
+`setpoint_velocity_limit_enabled` 和 `setpoint_acceleration_limit_enabled` 分别控制耳朵设定值的
+速度、加速度限制；关闭它们不会关闭位置软限位、电流限幅、过流或温度保护。
+Agent 端的对应开关为 `ear_velocity_limit_enabled`、`ear_acceleration_limit_enabled` 和
+`ear_jerk_limit_enabled`；三者关闭后不再按动力学峰值缩放动作片段或过渡桥接时间。
+
 Agent流式协议为 `stream sequence steady_timestamp_ns action phase frame q[4] v[4] a[4] raw_q[4]`；
 控制器仍兼容只含 `q/v` 的旧流式消息。`a` 和 `raw_q` 用于诊断，控制使用发布后的目标位置与速度。
 节点拒绝过期序号，但允许发送进程重启后建立新序号周期。每条流式消息只更新移动目标，

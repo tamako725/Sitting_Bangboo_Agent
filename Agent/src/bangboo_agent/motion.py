@@ -582,7 +582,13 @@ def _close_sleep_loop_seam(
     if len(result) < 4:
         return result
     count = min(len(result) // 2, max(2, int(math.ceil(seam_seconds * fps))))
-    seam = 0.5 * (result[0] + result[-1])
+    # Keep immutable boundary snapshots while editing the leading and trailing
+    # windows.  Reading result[0] after the first iteration would read the
+    # already-replaced seam pose and leave frames 1..N untouched, creating a
+    # new one-frame jump at the beginning of every non-closed loop.
+    first = result[0].copy()
+    last = result[-1].copy()
+    seam = 0.5 * (first + last)
     axes = np.asarray(tuple(index for index, _ in EAR_AMPLITUDE_AXES.values()), dtype=int)
     for offset in range(count):
         u = offset / max(1, count - 1)
@@ -590,15 +596,343 @@ def _close_sleep_loop_seam(
         first_weight = 1.0 - smooth
         last_weight = smooth
         result[offset, axes] += (
-            seam[axes] - result[0, axes]
+            seam[axes] - first[axes]
         ) * first_weight
         last_index = len(result) - count + offset
         result[last_index, axes] += (
-            seam[axes] - result[-1, axes]
+            seam[axes] - last[axes]
         ) * last_weight
     result[0, axes] = seam[axes]
     result[-1, axes] = seam[axes]
     return result
+
+
+def _smooth_noncyclic_ear_endpoints(
+    targets: np.ndarray, fps: float, smoothing_seconds: float
+) -> np.ndarray:
+    """Ease authored ear positions into and out of a non-repeating clip."""
+    source = np.asarray(targets, dtype=np.float64)
+    result = source.copy()
+    if len(result) < 3 or fps <= 0.0 or smoothing_seconds <= 0.0:
+        return result
+    count = min(
+        len(result), max(3, int(math.ceil(float(smoothing_seconds) * fps)) + 1)
+    )
+    axes = np.asarray(tuple(index for index, _ in EAR_AMPLITUDE_AXES.values()), dtype=int)
+    first = source[0, axes].copy()
+    last = source[-1, axes].copy()
+    tail_start = len(result) - count
+    for frame in range(len(result)):
+        start_weight = 0.0
+        end_weight = 0.0
+        if frame < count:
+            u = frame / max(1, count - 1)
+            smooth = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+            start_weight = 1.0 - smooth
+        if frame >= tail_start:
+            u = (frame - tail_start) / max(1, count - 1)
+            end_weight = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+        total = start_weight + end_weight
+        if total > 1.0:
+            start_weight /= total
+            end_weight /= total
+            source_weight = 0.0
+        else:
+            source_weight = 1.0 - total
+        result[frame, axes] = (
+            source_weight * source[frame, axes]
+            + start_weight * first
+            + end_weight * last
+        )
+    result[0, axes] = first
+    result[-1, axes] = last
+    return result
+
+
+def _expanded_peak_runs(
+    flagged_segments: np.ndarray, padding_frames: int, cyclic: bool
+) -> list[tuple[int, int]]:
+    """Return inclusive, possibly unwrapped segment runs around peak segments."""
+    flagged = np.asarray(flagged_segments, dtype=bool)
+    if not len(flagged) or not np.any(flagged):
+        return []
+    expanded = flagged.copy()
+    padding = max(0, int(padding_frames))
+    for distance in range(1, padding + 1):
+        if cyclic:
+            expanded |= np.roll(flagged, distance) | np.roll(flagged, -distance)
+        else:
+            expanded[distance:] |= flagged[:-distance]
+            expanded[:-distance] |= flagged[distance:]
+    if cyclic:
+        if np.all(expanded):
+            return []
+        pivot = int(np.flatnonzero(~expanded)[0])
+        order = np.concatenate((
+            np.arange(pivot + 1, len(expanded)),
+            np.arange(0, pivot + 1),
+        ))
+        linear = expanded[order]
+        result: list[tuple[int, int]] = []
+        start = None
+        for offset, active in enumerate(linear):
+            if active and start is None:
+                start = offset
+            if start is not None and (not active or offset == len(linear) - 1):
+                stop = offset if active and offset == len(linear) - 1 else offset - 1
+                unwrapped_start = int(order[start])
+                result.append((unwrapped_start, unwrapped_start + stop - start))
+                start = None
+        return result
+    result = []
+    start = None
+    for index, active in enumerate(expanded):
+        if active and start is None:
+            start = index
+        if start is not None and (not active or index == len(expanded) - 1):
+            stop = index if active and index == len(expanded) - 1 else index - 1
+            result.append((start, stop))
+            start = None
+    return result
+
+
+def _minimum_jerk_regularizer(values: np.ndarray, periodic: bool):
+    """Factor one discrete minimum-jerk fit for fast strength searches."""
+    source = np.asarray(values, dtype=np.float64)
+    vector_input = source.ndim == 1
+    source_matrix = source[:, None] if vector_input else source
+    count = len(source)
+    if count < 5:
+        return lambda _smoothing: source.copy()
+    row_count = count if periodic else count - 3
+    third_difference = np.zeros((row_count, count), dtype=np.float64)
+    stencil = (-1.0, 3.0, -3.0, 1.0)
+    for row in range(row_count):
+        for offset, coefficient in enumerate(stencil):
+            column = (row + offset) % count if periodic else row + offset
+            third_difference[row, column] += coefficient
+    penalty = third_difference.T @ third_difference
+    if periodic:
+        eigenvalues, eigenvectors = np.linalg.eigh(penalty)
+        eigenvalues = np.maximum(eigenvalues, 0.0)
+        projected = eigenvectors.T @ source_matrix
+
+        def solve_periodic(smoothing: float) -> np.ndarray:
+            if smoothing <= 0.0:
+                return source.copy()
+            result = eigenvectors @ (
+                projected / (1.0 + smoothing * eigenvalues)[:, None]
+            )
+            return result[:, 0] if vector_input else result
+
+        return solve_periodic
+    # Two unchanged samples at each side preserve boundary position and the
+    # one-frame boundary velocity while the interior is free to minimize jerk.
+    fixed = np.asarray((0, 1, count - 2, count - 1), dtype=int)
+    fixed_set = set(map(int, fixed))
+    unknown = np.asarray(
+        tuple(index for index in range(count) if index not in fixed_set), dtype=int
+    )
+    if not len(unknown):
+        return lambda _smoothing: source.copy()
+    unknown_penalty = penalty[np.ix_(unknown, unknown)]
+    boundary_penalty = penalty[np.ix_(unknown, fixed)] @ source_matrix[fixed]
+    eigenvalues, eigenvectors = np.linalg.eigh(unknown_penalty)
+    eigenvalues = np.maximum(eigenvalues, 0.0)
+    projected_source = eigenvectors.T @ source_matrix[unknown]
+    projected_boundary = eigenvectors.T @ boundary_penalty
+
+    def solve_bounded(smoothing: float) -> np.ndarray:
+        if smoothing <= 0.0:
+            return source.copy()
+        result = source_matrix.copy()
+        result[unknown] = eigenvectors @ (
+            (projected_source - smoothing * projected_boundary)
+            / (1.0 + smoothing * eigenvalues)[:, None]
+        )
+        return result[:, 0] if vector_input else result
+
+    return solve_bounded
+
+
+def _minimum_jerk_regularized_values(
+    values: np.ndarray, smoothing: float, periodic: bool
+) -> np.ndarray:
+    """Solve a discrete minimum-jerk fit while retaining local keyframe fidelity."""
+    return _minimum_jerk_regularizer(values, periodic)(smoothing)
+
+
+def _pitch_dynamic_ratio(
+    targets: np.ndarray,
+    fps: float,
+    cyclic: bool,
+    pitch_axes: np.ndarray,
+    limits: np.ndarray,
+) -> float:
+    tangents = _limited_tangents(targets, cyclic)
+    velocity, acceleration, jerk = _curve_peak_dynamics(
+        targets, tangents, fps, cyclic
+    )
+    return max(
+        float(np.max(velocity[pitch_axes]) / limits[0]),
+        float(np.max(acceleration[pitch_axes]) / limits[1]),
+        float(np.max(jerk[pitch_axes]) / limits[2]),
+    )
+
+
+def _smooth_pitch_dynamic_peaks(
+    targets: np.ndarray,
+    fps: float,
+    cyclic: bool,
+    *,
+    velocity_limit_deg_s: float,
+    acceleration_limit_deg_s2: float,
+    jerk_limit_deg_s3: float,
+    window_seconds: float,
+) -> tuple[np.ndarray, dict]:
+    """Locally replace only excessive pitch windows with fixed-time quintics."""
+    source = np.asarray(targets, dtype=np.float64)
+    result = source.copy()
+    pitch_axes = np.asarray((
+        EAR_AMPLITUDE_AXES["left_pitch"][0],
+        EAR_AMPLITUDE_AXES["right_pitch"][0],
+    ), dtype=int)
+    empty = {
+        "windows": (),
+        "smoothed_frames": 0,
+        "maximum_adjustment_degrees": 0.0,
+    }
+    if len(source) < 3 or fps <= 0.0:
+        return result, empty
+    limits = np.radians(np.asarray((
+        velocity_limit_deg_s,
+        acceleration_limit_deg_s2,
+        jerk_limit_deg_s3,
+    ), dtype=np.float64))
+    if np.any(~np.isfinite(limits)) or np.any(limits <= 0.0):
+        return result, empty
+    # Leave a small numerical margin for the final global PCHIP tangent pass,
+    # especially where a local window wraps across a duplicated loop seam.
+    smoothing_limits = limits * 0.90
+
+    tangents = _limited_tangents(source, cyclic)
+    segment_count = len(source) if cyclic else len(source) - 1
+    flagged = np.zeros(segment_count, dtype=bool)
+    for segment in range(segment_count):
+        peak_velocity = peak_acceleration = peak_jerk = 0.0
+        for fraction in np.linspace(0.0, 1.0, 17):
+            _, velocity, acceleration, jerk = _hermite_state(
+                source, tangents, segment + float(fraction), cyclic
+            )
+            peak_velocity = max(
+                peak_velocity,
+                float(np.max(np.abs(velocity[pitch_axes]) * fps)),
+            )
+            peak_acceleration = max(
+                peak_acceleration,
+                float(np.max(np.abs(acceleration[pitch_axes]) * fps * fps)),
+            )
+            peak_jerk = max(
+                peak_jerk,
+                float(np.max(np.abs(jerk[pitch_axes]) * fps * fps * fps)),
+            )
+        flagged[segment] = (
+            peak_velocity > limits[0]
+            or peak_acceleration > limits[1]
+            or peak_jerk > limits[2]
+        )
+    padding_frames = max(1, int(math.ceil(max(0.0, window_seconds) * fps)))
+    runs = _expanded_peak_runs(flagged, padding_frames, cyclic)
+    whole_period = cyclic and np.any(flagged) and not runs
+    if not runs and not whole_period:
+        return result, empty
+
+    windows = []
+    specifications: list[tuple[np.ndarray, str]] = []
+    if whole_period:
+        specifications.append((np.arange(len(source)), "whole_period"))
+    else:
+        for first_segment, last_segment in runs:
+            if cyclic:
+                frames = np.arange(first_segment - 1, last_segment + 3)
+            else:
+                frames = np.arange(
+                    max(0, first_segment - 1),
+                    min(len(source) - 1, last_segment + 2) + 1,
+                )
+            if len(frames) >= 5:
+                specifications.append((frames, "local"))
+
+    evaluate_global_cycle = cyclic and len(specifications) == 1
+    for frames, mode in specifications:
+        destinations = frames % len(source)
+        local_source = result[destinations].copy()
+        evaluation_is_cyclic = mode == "whole_period"
+        initial_evaluation = result if evaluate_global_cycle else local_source
+        if _pitch_dynamic_ratio(
+            initial_evaluation,
+            fps,
+            evaluate_global_cycle or evaluation_is_cyclic,
+            pitch_axes,
+            limits,
+        ) <= 1.0:
+            continue
+        best = local_source.copy()
+        lower_power = -8.0
+        upper_power = 12.0
+        regularize = _minimum_jerk_regularizer(
+            local_source[:-1, pitch_axes]
+            if mode == "whole_period" else local_source[:, pitch_axes],
+            mode == "whole_period",
+        )
+        for _ in range(16):
+            middle_power = 0.5 * (lower_power + upper_power)
+            candidate = local_source.copy()
+            if mode == "whole_period":
+                candidate[:-1, pitch_axes] = regularize(10.0 ** middle_power)
+                candidate[-1, pitch_axes] = candidate[0, pitch_axes]
+            else:
+                candidate[:, pitch_axes] = regularize(10.0 ** middle_power)
+                seam_samples = np.flatnonzero(
+                    (destinations == 0) | (destinations == len(source) - 1)
+                )
+                if len(seam_samples) >= 2:
+                    seam_value = np.mean(
+                        candidate[seam_samples[:, None], pitch_axes], axis=0
+                    )
+                    candidate[seam_samples[:, None], pitch_axes] = seam_value
+            evaluation = candidate
+            if evaluate_global_cycle:
+                evaluation = result.copy()
+                evaluation[destinations[:, None], pitch_axes] = candidate[:, pitch_axes]
+                evaluation[-1, pitch_axes] = evaluation[0, pitch_axes]
+            if _pitch_dynamic_ratio(
+                evaluation,
+                fps,
+                evaluate_global_cycle or evaluation_is_cyclic,
+                pitch_axes,
+                limits if evaluate_global_cycle else smoothing_limits,
+            ) <= 1.0:
+                best = candidate
+                upper_power = middle_power
+            else:
+                lower_power = middle_power
+        result[destinations[:, None], pitch_axes] = best[:, pitch_axes]
+        windows.append((int(destinations[0]), int(destinations[-1])))
+    if cyclic:
+        result[-1, pitch_axes] = result[0, pitch_axes]
+    changed = np.any(
+        np.abs(result[:, pitch_axes] - source[:, pitch_axes]) > 1e-12, axis=1
+    )
+    adjustment = (
+        math.degrees(float(np.max(np.abs(result[:, pitch_axes] - source[:, pitch_axes]))))
+        if np.any(changed) else 0.0
+    )
+    return result, {
+        "windows": tuple(windows),
+        "smoothed_frames": int(np.count_nonzero(changed)),
+        "maximum_adjustment_degrees": adjustment,
+    }
 
 
 def _bounded_uniform_scales(
@@ -709,14 +1043,54 @@ def _shape_motion(
                 0.4,
             )),
         )
+    if not cyclic:
+        targets = _smooth_noncyclic_ear_endpoints(
+            targets,
+            float(motion["fps"]),
+            float(config.get("ear_endpoint_smoothing_seconds", 0.0)),
+        )
+    pitch_peak_smoothing = {
+        "windows": (),
+        "smoothed_frames": 0,
+        "maximum_adjustment_degrees": 0.0,
+    }
+    if bool(config.get("ear_pitch_peak_smoothing_enabled", False)):
+        targets, pitch_peak_smoothing = _smooth_pitch_dynamic_peaks(
+            targets,
+            float(motion["fps"]),
+            cyclic,
+            velocity_limit_deg_s=float(
+                config.get("ear_pitch_peak_velocity_deg_s", 200.0)
+            ),
+            acceleration_limit_deg_s2=float(
+                config.get("ear_pitch_peak_acceleration_deg_s2", 6000.0)
+            ),
+            jerk_limit_deg_s3=float(
+                config.get("ear_pitch_peak_jerk_deg_s3", 150000.0)
+            ),
+            window_seconds=float(
+                config.get("ear_pitch_peak_window_seconds", 0.2)
+            ),
+        )
     unclipped_targets = targets.copy()
     targets = np.clip(targets, JOINT_LIMITS[:, 0] + margin, JOINT_LIMITS[:, 1] - margin)
     tangents = _limited_tangents(targets, cyclic)
+    if not cyclic and len(tangents):
+        # A clip boundary is a planned rest state. Runtime quintic bridges then
+        # connect the previous/next state without feeding a non-zero boundary
+        # speed into the ear controller while the endpoint pose is held.
+        tangents[0, ear_indices] = 0.0
+        tangents[-1, ear_indices] = 0.0
 
     source_fps = float(motion["fps"])
     velocity, acceleration, jerk = _curve_peak_dynamics(
         targets, tangents, source_fps, cyclic
     )
+    velocity_limit_enabled = bool(config.get("ear_velocity_limit_enabled", True))
+    acceleration_limit_enabled = bool(
+        config.get("ear_acceleration_limit_enabled", True)
+    )
+    jerk_limit_enabled = bool(config.get("ear_jerk_limit_enabled", True))
     velocity_limit = math.radians(max(
         1.0, float(config.get("ear_max_velocity_deg_s", 90.0))
     ))
@@ -728,9 +1102,12 @@ def _shape_motion(
     ))
     time_scale = max(
         1.0,
-        float(np.max(velocity[ear_indices]) / velocity_limit),
-        math.sqrt(float(np.max(acceleration[ear_indices]) / acceleration_limit)),
-        float(np.max(jerk[ear_indices]) / jerk_limit) ** (1.0 / 3.0),
+        (float(np.max(velocity[ear_indices]) / velocity_limit)
+         if velocity_limit_enabled else 1.0),
+        (math.sqrt(float(np.max(acceleration[ear_indices]) / acceleration_limit))
+         if acceleration_limit_enabled else 1.0),
+        (float(np.max(jerk[ear_indices]) / jerk_limit) ** (1.0 / 3.0)
+         if jerk_limit_enabled else 1.0),
     )
     fps = source_fps / time_scale
     clipped_frames = int(np.any(np.abs(targets - unclipped_targets) > 1e-8, axis=1).sum())
@@ -747,6 +1124,7 @@ def _shape_motion(
         "peak_acceleration_rad_s2": acceleration / (time_scale * time_scale),
         "peak_jerk_rad_s3": jerk / (time_scale * time_scale * time_scale),
         "clipped_frames": clipped_frames,
+        "pitch_peak_smoothing": pitch_peak_smoothing,
     })
     return result
 
@@ -757,17 +1135,53 @@ def audit_ear_trajectories(library: ActionLibrary) -> dict:
     ear_indices = np.asarray(
         tuple(index for index, _ in EAR_AMPLITUDE_AXES.values()), dtype=int
     )
-    velocity_limit = math.radians(float(config.get("ear_max_velocity_deg_s", 90.0)))
-    acceleration_limit = math.radians(
+    pitch_indices = np.asarray((
+        EAR_AMPLITUDE_AXES["left_pitch"][0],
+        EAR_AMPLITUDE_AXES["right_pitch"][0],
+    ), dtype=int)
+    pitch_peak_smoothing_enabled = bool(
+        config.get("ear_pitch_peak_smoothing_enabled", False)
+    )
+    pitch_peak_limits = np.radians(np.asarray((
+        float(config.get("ear_pitch_peak_velocity_deg_s", 200.0)),
+        float(config.get("ear_pitch_peak_acceleration_deg_s2", 6000.0)),
+        float(config.get("ear_pitch_peak_jerk_deg_s3", 150000.0)),
+    )))
+    velocity_limit_enabled = bool(config.get("ear_velocity_limit_enabled", True))
+    acceleration_limit_enabled = bool(
+        config.get("ear_acceleration_limit_enabled", True)
+    )
+    jerk_limit_enabled = bool(config.get("ear_jerk_limit_enabled", True))
+    configured_velocity_limit = math.radians(
+        float(config.get("ear_max_velocity_deg_s", 90.0))
+    )
+    configured_acceleration_limit = math.radians(
         float(config.get("ear_max_acceleration_deg_s2", 500.0))
     )
-    jerk_limit = math.radians(float(config.get("ear_max_jerk_deg_s3", 4000.0)))
-    minimum = float(config.get("ear_bridge_min_seconds", 0.12))
+    velocity_limit = configured_velocity_limit if velocity_limit_enabled else math.inf
+    acceleration_limit = (
+        configured_acceleration_limit if acceleration_limit_enabled else math.inf
+    )
+    configured_jerk_limit = math.radians(
+        float(config.get("ear_max_jerk_deg_s3", 4000.0))
+    )
+    jerk_limit = configured_jerk_limit if jerk_limit_enabled else math.inf
+    # MotionPlayer applies the visual/action blend duration as the minimum for
+    # every non-emergency ear bridge. Audit the same runtime trajectory rather
+    # than a shorter bridge that is never emitted in production.
+    minimum = max(
+        float(config.get("ear_bridge_min_seconds", 0.12)),
+        float(config.get("motion_blend_seconds", 0.0)),
+    )
     maximum = float(config.get("ear_bridge_max_seconds", 0.8))
     errors = []
     clips = {}
     maximum_bridge_step = 0.0
     maximum_direct_exit_jump = 0.0
+    pitch_smoothed_clips = 0
+    pitch_smoothed_frames = 0
+    pitch_smoothing_windows = 0
+    maximum_pitch_adjustment = 0.0
     for code, assets in library.actions.items():
         for index, path in enumerate(assets.motions):
             phase = assets.phases[index]
@@ -793,12 +1207,42 @@ def audit_ear_trajectories(library: ActionLibrary) -> dict:
                     errors.append(f"{code}/{path.name}: loop velocity seam")
             if motion.get("clipped_frames", 0):
                 errors.append(f"{code}/{path.name}: hard-clipped frames")
-            if float(np.max(velocity[ear_indices])) > velocity_limit * 1.001:
+            if (velocity_limit_enabled and
+                    float(np.max(velocity[ear_indices])) > velocity_limit * 1.001):
                 errors.append(f"{code}/{path.name}: velocity limit")
-            if float(np.max(acceleration[ear_indices])) > acceleration_limit * 1.001:
+            if (acceleration_limit_enabled and
+                    float(np.max(acceleration[ear_indices])) > acceleration_limit * 1.001):
                 errors.append(f"{code}/{path.name}: acceleration limit")
-            if float(np.max(jerk[ear_indices])) > jerk_limit * 1.001:
+            if (jerk_limit_enabled and
+                    float(np.max(jerk[ear_indices])) > jerk_limit * 1.001):
                 errors.append(f"{code}/{path.name}: jerk limit")
+            if pitch_peak_smoothing_enabled:
+                pitch_peaks = (
+                    float(np.max(velocity[pitch_indices])),
+                    float(np.max(acceleration[pitch_indices])),
+                    float(np.max(jerk[pitch_indices])),
+                )
+                pitch_labels = ("velocity", "acceleration", "jerk")
+                for label, peak, limit in zip(
+                    pitch_labels, pitch_peaks, pitch_peak_limits
+                ):
+                    if peak > limit * 1.001:
+                        errors.append(
+                            f"{code}/{path.name}: pitch peak {label} limit"
+                        )
+            pitch_report = motion.get("pitch_peak_smoothing", {
+                "windows": (),
+                "smoothed_frames": 0,
+                "maximum_adjustment_degrees": 0.0,
+            })
+            if int(pitch_report.get("smoothed_frames", 0)) > 0:
+                pitch_smoothed_clips += 1
+            pitch_smoothed_frames += int(pitch_report.get("smoothed_frames", 0))
+            pitch_smoothing_windows += len(pitch_report.get("windows", ()))
+            maximum_pitch_adjustment = max(
+                maximum_pitch_adjustment,
+                float(pitch_report.get("maximum_adjustment_degrees", 0.0)),
+            )
             clips[str(path)] = {
                 "code": code,
                 "phase": phase,
@@ -822,6 +1266,7 @@ def audit_ear_trajectories(library: ActionLibrary) -> dict:
                     axis: float(motion.get("uniform_scales", np.ones(7))[axis_index])
                     for axis, (axis_index, _) in EAR_AMPLITUDE_AXES.items()
                 },
+                "pitch_peak_smoothing": pitch_report,
             }
 
         loop_index = next(
@@ -871,10 +1316,23 @@ def audit_ear_trajectories(library: ActionLibrary) -> dict:
         "clips": clips,
         "maximum_direct_loop_exit_jump_degrees": maximum_direct_exit_jump,
         "maximum_bridged_20ms_step_degrees": maximum_bridge_step,
+        "pitch_peak_smoothing": {
+            "enabled": pitch_peak_smoothing_enabled,
+            "velocity_limit_deg_s": math.degrees(pitch_peak_limits[0]),
+            "acceleration_limit_deg_s2": math.degrees(pitch_peak_limits[1]),
+            "jerk_limit_deg_s3": math.degrees(pitch_peak_limits[2]),
+            "smoothed_clips": pitch_smoothed_clips,
+            "smoothed_frames": pitch_smoothed_frames,
+            "windows": pitch_smoothing_windows,
+            "maximum_adjustment_degrees": maximum_pitch_adjustment,
+        },
         "limits": {
-            "velocity_deg_s": math.degrees(velocity_limit),
-            "acceleration_deg_s2": math.degrees(acceleration_limit),
-            "jerk_deg_s3": math.degrees(jerk_limit),
+            "velocity_enabled": velocity_limit_enabled,
+            "velocity_deg_s": math.degrees(configured_velocity_limit),
+            "acceleration_enabled": acceleration_limit_enabled,
+            "acceleration_deg_s2": math.degrees(configured_acceleration_limit),
+            "jerk_enabled": jerk_limit_enabled,
+            "jerk_deg_s3": math.degrees(configured_jerk_limit),
         },
     }
 
@@ -1405,6 +1863,9 @@ class MotionPlayer:
         ear_bridge_min_seconds: float = 0.12,
         ear_bridge_max_seconds: float = 0.8,
         ear_exit_phase_search_seconds: float = 0.15,
+        ear_velocity_limit_enabled: bool = True,
+        ear_acceleration_limit_enabled: bool = True,
+        ear_jerk_limit_enabled: bool = True,
         ear_max_velocity_deg_s: float = 90.0,
         ear_max_acceleration_deg_s2: float = 500.0,
         ear_max_jerk_deg_s3: float = 4000.0,
@@ -1487,11 +1948,18 @@ class MotionPlayer:
         self.ear_exit_phase_search_seconds = max(
             0.0, min(0.2, float(ear_exit_phase_search_seconds))
         )
-        self.ear_velocity_limit = math.radians(max(1.0, float(ear_max_velocity_deg_s)))
-        self.ear_acceleration_limit = math.radians(
-            max(1.0, float(ear_max_acceleration_deg_s2))
+        self.ear_velocity_limit = (
+            math.radians(max(1.0, float(ear_max_velocity_deg_s)))
+            if ear_velocity_limit_enabled else math.inf
         )
-        self.ear_jerk_limit = math.radians(max(1.0, float(ear_max_jerk_deg_s3)))
+        self.ear_acceleration_limit = (
+            math.radians(max(1.0, float(ear_max_acceleration_deg_s2)))
+            if ear_acceleration_limit_enabled else math.inf
+        )
+        self.ear_jerk_limit = (
+            math.radians(max(1.0, float(ear_max_jerk_deg_s3)))
+            if ear_jerk_limit_enabled else math.inf
+        )
         self._rng = np.random.default_rng(random_seed)
         self._environment_instance_id = 0
         self._last_environment_direction: dict[str, int] = {}
@@ -1566,7 +2034,6 @@ class MotionPlayer:
         return result
 
     def _activate(self, code: str, now: float, variant: str | None = None) -> None:
-        previous_code = self.code
         self._begin_motion_instance(code)
         self.code = code
         _, self.variant = self.library.variant_motion(code, variant)
@@ -1577,7 +2044,7 @@ class MotionPlayer:
         self.started_at = now
         self.blend_from = self.last_pose.copy()
         self.blend_at = now
-        if previous_code is not None and self.ear_trajectory_enabled:
+        if self.ear_trajectory_enabled:
             self._start_bridge(now, emergency=code in {"SAFETY_OVERRIDE", "COMMAND_STOP"})
 
     def _start_bridge(self, now: float, emergency: bool = False) -> None:

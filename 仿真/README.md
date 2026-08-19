@@ -124,7 +124,7 @@ B线画面在 Agent 中完成处理，仿真只转发，不会再次打开摄像
 - 人脸关键点、DeepFace、头部方向和Pose的处理顺序与旧 `bombu_live_demo.py` 对齐。
 - JPEG质量由 Agent `camera.jpeg_quality` 控制；设 `camera.share_annotated_frames=false` 会停止共享视频。
 
-后端通过 `--vision-api` 使用独立的视觉上源，不会把Orin误当作本机的决策/输出Agent API。它优先建立唯一的 `/api/v1/vision-stream` MJPEG连接并缓存帧，再分发给所有浏览器；MJPEG不可用时自动轮询 `/api/v1/vision-frame`。它们都不可用时，页面保留其他仿真功能并明确显示Orin视觉API离线。
+后端通过 `--vision-api` 使用独立的视觉上源，不会把Orin误当作本机的决策/输出Agent API。它优先建立唯一的 `/api/v1/vision-stream` MJPEG连接并缓存帧，MJPEG不可用时自动轮询 `/api/v1/vision-frame`。浏览器会优先直连Orin的MJPEG端点，避免将画面再经Pi的Python仿真服务转发；直连不可达时自动回退到Pi `/api/vision-stream` 代理，并每30秒重试直连。它们都不可用时，页面保留其他仿真功能并明确显示Orin视觉API离线。主状态和耳朵历史均以100 ms周期拉取，降低DOM渲染和Python JSON服务压力，不改变实体耳朵的控制频率。
 
 Orin端必须去掉启动参数 `--no-api`，并确保 `[api]` 中 `enabled=true`、`host="0.0.0.0"`、`port=8878`。重启Orin Agent后，先在树莓派验证 `curl http://192.168.50.1:8878/healthz`，再启动仿真。`start_all.sh` 默认使用该Orin地址，也可通过 `BANGBOO_VISION_API` 覆盖。
 

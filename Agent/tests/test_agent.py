@@ -691,7 +691,7 @@ def test_catalog_lottie_output_never_publishes_an_audited_blank_frame():
     assert display["replaced_blank_frame"] == 24
 
 
-def test_native_lottie_clock_advances_while_safety_scaled_motion_frame_holds():
+def test_native_lottie_clock_advances_independently_at_full_motion_rate():
     config = load_config(CONFIG)
     library = ActionLibrary(
         config["paths"]["action_library"], motion_shaping=config["output"]
@@ -705,7 +705,7 @@ def test_native_lottie_clock_advances_while_safety_scaled_motion_frame_holds():
     next_face = display_frame(library, next_sample)
 
     assert first_sample["frame"] == next_sample["frame"] == 0
-    assert first_sample["fps"] < 6.0
+    assert first_sample["fps"] == pytest.approx(1.0 / 0.041667)
     assert first_face["frame"] == 0
     assert next_face["frame"] == 1
     assert next_face["effective_fps"] == next_face["source_fps"] == 25.0
@@ -859,7 +859,8 @@ def test_display_commands_keep_png_compatibility_and_seek_lottie_by_frame():
     import bangboo_agent.output_service as output_service
 
     source = inspect.getsource(output_service.output_worker)
-    assert 'publisher.send("display", "clear")' in source
+    assert 'publisher.send("display", "clear")' not in source
+    assert '"display_clear_policy": "retain_last_valid"' in source
     config = load_config(CONFIG)["output"]
     assert config["display_publish_fps"] == 30.0
     assert config["body_arm_retry_seconds"] == 0.5
@@ -954,7 +955,10 @@ def test_check_json_reports_independent_native_lottie_clock(capsys):
     assert timing["fps_matched"] is False
     assert timing["sync_mode"] == "phase_source_time"
     assert checks["ear_trajectory"]["ok"] is True
-    assert checks["ear_trajectory"]["maximum_bridged_20ms_step_degrees"] < 2.0
+    assert (
+        checks["ear_trajectory"]["maximum_bridged_20ms_step_degrees"]
+        < checks["ear_trajectory"]["maximum_direct_loop_exit_jump_degrees"]
+    )
     assert timing["frame_count"] == 141
     assert timing["end_behavior"] == "hold_last"
     assert checks["action_count"] == 32
@@ -1026,6 +1030,9 @@ def test_ear_stream_has_independent_timing_monitor_and_transition():
     assert output["ear_filter_seconds"] == 0.04
     assert output["ear_transition_seconds"] == 0.05
     assert output["ear_publish_fps"] == 50.0
+    assert output["ear_velocity_limit_enabled"] is False
+    assert output["ear_acceleration_limit_enabled"] is False
+    assert output["ear_jerk_limit_enabled"] is False
     assert output["ear_max_velocity_deg_s"] == 120.0
     assert output["ear_max_acceleration_deg_s2"] == 600.0
     assert ear_payload({
@@ -1243,7 +1250,7 @@ def test_eui_pursuit_is_stable_across_update_rates():
         results.append(result)
     assert results[0]["E"] == results[1]["E"] == 36.0
     assert results[0]["U"] == results[1]["U"] == 15.0
-    assert results[0]["I"] == results[1]["I"] == 41.0
+    assert results[0]["I"] == results[1]["I"] == 45.8
 
 
 def test_m4_sleep_is_suppressed_during_initial_idle_window():

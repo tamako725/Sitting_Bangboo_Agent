@@ -322,6 +322,32 @@ class SimulationTests(unittest.TestCase):
             self.assertFalse(cleared["active"])
             self.assertEqual(cleared["asset_version"], 2)
             self.assertEqual(cleared["frame_sequence"], 3)
+            self.assertEqual(cleared["clear_count"], 1)
+            history = state.expression_history()
+            self.assertEqual(
+                [item["command"] for item in history["display_events"]],
+                ["lottie", "clear"],
+            )
+            self.assertEqual(history["asset_switch_count"], 1)
+
+    def test_expression_browser_diagnostics_are_retained_for_live_debugging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False)
+            )
+            sequence = state.record_expression_diagnostic({
+                "event": "black_frame_rejected",
+                "client_time": "2026-08-14T12:00:00.000Z",
+                "performance_ms": 1234,
+                "details": {"asset_key": "lottie:7", "rejectedFrames": 1},
+            })
+            self.assertEqual(sequence, 1)
+            history = state.expression_history(since_browser=0)
+            self.assertEqual(
+                history["browser_diagnostics"][0]["event"],
+                "black_frame_rejected",
+            )
+            self.assertEqual(history["latest_browser_sequence"], 1)
 
     def test_shared_lottie_root_nonzero_ip_and_source_switch_use_absolute_frames(self):
         with tempfile.TemporaryDirectory() as directory:

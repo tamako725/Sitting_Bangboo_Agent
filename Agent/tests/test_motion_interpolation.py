@@ -8,9 +8,12 @@ from bangboo_agent.motion import (
     MotionPlayer,
     _adaptive_quintic_bridge,
     _close_sleep_loop_seam,
+    _curve_peak_dynamics,
     _hermite_state,
     _interpolate,
     _limited_tangents,
+    _smooth_noncyclic_ear_endpoints,
+    _smooth_pitch_dynamic_peaks,
 )
 
 
@@ -156,6 +159,96 @@ def test_periodic_seam_shaping_closes_position_and_velocity():
     np.testing.assert_allclose(tangents[0, 3:], tangents[-1, 3:], atol=1e-12)
 
 
+def test_periodic_seam_shaping_distributes_both_boundary_corrections():
+    targets = np.zeros((30, 7), dtype=np.float64)
+    targets[:, 4] = np.linspace(np.deg2rad(12.0), np.deg2rad(-8.0), len(targets))
+
+    shaped = _close_sleep_loop_seam(targets, fps=24.0, seam_seconds=0.4)
+    seam = 0.5 * (targets[0, 4] + targets[-1, 4])
+
+    np.testing.assert_allclose(shaped[[0, -1], 4], seam, atol=1e-12)
+    # Both windows must be progressively corrected. This specifically catches
+    # an in-place alias bug that used to change frame zero and leave frame one
+    # at its original value, producing a large artificial velocity spike.
+    assert shaped[1, 4] != targets[1, 4]
+    assert shaped[-2, 4] != targets[-2, 4]
+    assert abs(shaped[1, 4] - shaped[0, 4]) < abs(targets[1, 4] - seam)
+    assert abs(shaped[-1, 4] - shaped[-2, 4]) < abs(seam - targets[-2, 4])
+
+
+def test_noncyclic_endpoint_smoothing_eases_ears_and_preserves_boundaries():
+    targets = np.zeros((12, 7), dtype=np.float64)
+    targets[:, 0] = np.linspace(0.0, 1.0, len(targets))
+    targets[:, 3:] = np.linspace(0.0, 1.0, len(targets))[:, None]
+
+    shaped = _smooth_noncyclic_ear_endpoints(
+        targets, fps=24.0, smoothing_seconds=0.12
+    )
+
+    np.testing.assert_allclose(shaped[[0, -1], 3:], targets[[0, -1], 3:])
+    np.testing.assert_allclose(shaped[:, :3], targets[:, :3])
+    assert np.max(np.abs(shaped[1, 3:] - shaped[0, 3:])) < np.max(
+        np.abs(targets[1, 3:] - targets[0, 3:])
+    )
+    assert np.max(np.abs(shaped[-1, 3:] - shaped[-2, 3:])) < np.max(
+        np.abs(targets[-1, 3:] - targets[-2, 3:])
+    )
+
+
+def test_pitch_peak_smoothing_is_local_fixed_time_and_bounded():
+    targets = np.zeros((41, 7), dtype=np.float64)
+    baseline = np.linspace(0.0, np.deg2rad(10.0), len(targets))
+    targets[:, 3] = baseline
+    targets[:, 5] = baseline
+    targets[20, 3] += np.deg2rad(18.0)
+    targets[20, 5] -= np.deg2rad(18.0)
+
+    shaped, report = _smooth_pitch_dynamic_peaks(
+        targets,
+        fps=24.0,
+        cyclic=False,
+        velocity_limit_deg_s=200.0,
+        acceleration_limit_deg_s2=6000.0,
+        jerk_limit_deg_s3=150000.0,
+        window_seconds=0.2,
+    )
+
+    assert shaped.shape == targets.shape
+    assert report["windows"] == ((12, 27),)
+    np.testing.assert_array_equal(shaped[:12], targets[:12])
+    np.testing.assert_array_equal(shaped[28:], targets[28:])
+    np.testing.assert_array_equal(shaped[:, [0, 1, 2, 4, 6]], targets[:, [0, 1, 2, 4, 6]])
+    # Two fixed samples on both sides retain boundary position and velocity.
+    np.testing.assert_array_equal(shaped[[12, 13, 26, 27]], targets[[12, 13, 26, 27]])
+    velocity, acceleration, jerk = _curve_peak_dynamics(
+        shaped, _limited_tangents(shaped, cyclic=False), 24.0, cyclic=False
+    )
+    pitch = np.asarray((3, 5))
+    assert np.rad2deg(np.max(velocity[pitch])) <= 200.0
+    assert np.rad2deg(np.max(acceleration[pitch])) <= 6000.0
+    assert np.rad2deg(np.max(jerk[pitch])) <= 150000.0
+
+
+def test_pitch_peak_smoothing_leaves_normal_trajectory_unchanged():
+    targets = np.zeros((41, 7), dtype=np.float64)
+    targets[:, 3] = np.linspace(0.0, np.deg2rad(5.0), len(targets))
+    targets[:, 5] = np.linspace(0.0, np.deg2rad(-5.0), len(targets))
+
+    shaped, report = _smooth_pitch_dynamic_peaks(
+        targets,
+        fps=24.0,
+        cyclic=False,
+        velocity_limit_deg_s=200.0,
+        acceleration_limit_deg_s2=6000.0,
+        jerk_limit_deg_s3=150000.0,
+        window_seconds=0.2,
+    )
+
+    np.testing.assert_array_equal(shaped, targets)
+    assert report["windows"] == ()
+    assert report["smoothed_frames"] == 0
+
+
 def test_adaptive_minimum_jerk_bridge_preserves_q_v_a_and_limits():
     q0 = np.zeros(7)
     q1 = np.zeros(7)
@@ -196,17 +289,21 @@ def test_entry_to_loop_transition_uses_state_continuous_bridge():
         ear_bridge_max_seconds=0.8,
     )
     player.request("M1U0I0E0", now=0.0)
-    entry_last = player.sample(0.19)
-    player.commit_output_pose(entry_last["joints"], now=0.19)
+    initial = player.sample(0.0)
+    action_started_at = initial["bridge_duration_seconds"]
+    entry_last_at = action_started_at + 0.19
+    entry_last = player.sample(entry_last_at)
+    player.commit_output_pose(entry_last["joints"], now=entry_last_at)
 
-    boundary = player.sample(0.2)
+    boundary_at = action_started_at + 0.2
+    boundary = player.sample(boundary_at)
 
     assert boundary["phase"] == "bridge"
     assert boundary["bridge_active"] is True
     assert boundary["motion_path"] == str(library.loop_path)
     np.testing.assert_allclose(boundary["joints"], entry_last["joints"], atol=1e-12)
 
-    bridge_end = 0.2 + boundary["bridge_duration_seconds"]
+    bridge_end = boundary_at + boundary["bridge_duration_seconds"]
     before_loop = player.sample(bridge_end - 1e-6)
     loop_first = player.sample(bridge_end)
 
@@ -217,6 +314,23 @@ def test_entry_to_loop_transition_uses_state_continuous_bridge():
         atol=1e-12,
     )
     np.testing.assert_allclose(before_loop["joints"], loop_first["joints"], atol=1e-4)
+
+
+def test_initial_action_uses_state_continuous_bridge_to_first_frame():
+    player = MotionPlayer(
+        _SegmentedLibrary(),
+        blend_seconds=0.0,
+        ear_trajectory_enabled=True,
+        ear_bridge_min_seconds=0.12,
+        ear_bridge_max_seconds=0.8,
+    )
+
+    player.request("M1U0I0E0", now=0.0)
+    first = player.sample(0.0)
+
+    assert first["phase"] == "bridge"
+    assert first["bridge_active"] is True
+    np.testing.assert_allclose(first["joints"], np.zeros(7), atol=1e-12)
 
 
 def test_committed_acceleration_uses_previous_final_output_velocity():

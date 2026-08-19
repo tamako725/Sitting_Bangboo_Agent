@@ -8,7 +8,20 @@ import time
 import pytest
 
 from bangboo_agent.decision import RuleEngine
-from bangboo_agent.decision_engine import EUIEngine
+from bangboo_agent.decision_engine import (
+    E_AMBIENT_RISE_HALF_LIFE_SECONDS,
+    E_AMBIENT_FALL_HALF_LIFE_SECONDS,
+    EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS,
+    EUI_FALL_HALF_LIFE_SECONDS,
+    EUI_RISE_HALF_LIFE_SECONDS,
+    I_AMBIENT_FALL_HALF_LIFE_SECONDS,
+    I_AMBIENT_RISE_HALF_LIFE_SECONDS,
+    STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES,
+    STIMULUS_RECOVERY_HALF_LIFE_SECONDS,
+    U_AMBIENT_FALL_HALF_LIFE_SECONDS,
+    U_AMBIENT_RISE_HALF_LIFE_SECONDS,
+    EUIEngine,
+)
 from bangboo_agent.decision_service import decision_worker
 
 
@@ -59,7 +72,7 @@ def test_long_touch_significantly_reduces_high_u_once_after_five_seconds():
     teasing = {"semantic_intent": "teasing"}
 
     high = engine.update({}, teasing, {}, now=0.0, touch_state={})
-    assert high["U"] >= 35.0
+    assert high["U"] == 15.0
 
     at_boundary = engine.update(
         {},
@@ -79,7 +92,16 @@ def test_long_touch_significantly_reduces_high_u_once_after_five_seconds():
         touch_state={"touch_detected": True, "duration_ms": 5001},
     )
     assert "touch:long_soothing" in soothed["fired_stimuli"]
-    assert at_boundary["U"] - soothed["U"] == pytest.approx(18.0, abs=0.2)
+    assert soothed["U"] == at_boundary["U"]
+
+    after_rise = engine.update(
+        {},
+        teasing,
+        {},
+        now=6.601,
+        touch_state={"touch_detected": True, "duration_ms": 6601},
+    )
+    assert at_boundary["U"] - after_rise["U"] >= 8.0
 
     held = engine.update(
         {},
@@ -107,7 +129,116 @@ def test_long_touch_waits_for_high_u_and_can_fire_later_during_the_same_touch():
         touch_state={**long_touch, "duration_ms": 6001},
     )
     assert "intent:teasing" in raised_while_held["fired_stimuli"]
+    assert "touch:long_soothing" not in raised_while_held["fired_stimuli"]
+
+    raised_while_held = engine.update(
+        {},
+        {"semantic_intent": "unknown"},
+        {},
+        now=5.8,
+        touch_state={**long_touch, "duration_ms": 10801},
+    )
+    assert raised_while_held["U"] < 35.0
+    assert "touch:long_soothing" not in raised_while_held["fired_stimuli"]
+
+    engine.update(
+        {},
+        {"semantic_intent": "teasing"},
+        {},
+        now=5.9,
+        touch_state={**long_touch, "duration_ms": 10901},
+    )
+    raised_while_held = engine.update(
+        {},
+        {"semantic_intent": "teasing"},
+        {},
+        now=7.5,
+        touch_state={**long_touch, "duration_ms": 12501},
+    )
+    assert raised_while_held["U"] >= 35.0
     assert "touch:long_soothing" in raised_while_held["fired_stimuli"]
+
+
+def test_all_ambient_and_event_rise_half_lives_are_unified_at_1_6_seconds():
+    assert EUI_RISE_HALF_LIFE_SECONDS == 1.6
+    assert E_AMBIENT_RISE_HALF_LIFE_SECONDS == EUI_RISE_HALF_LIFE_SECONDS
+    assert U_AMBIENT_RISE_HALF_LIFE_SECONDS == EUI_RISE_HALF_LIFE_SECONDS
+    assert I_AMBIENT_RISE_HALF_LIFE_SECONDS == EUI_RISE_HALF_LIFE_SECONDS
+    assert EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS == EUI_RISE_HALF_LIFE_SECONDS
+
+
+def test_all_ambient_and_event_fall_half_lives_are_unified_at_18_seconds():
+    assert EUI_FALL_HALF_LIFE_SECONDS == 18.0
+    assert E_AMBIENT_FALL_HALF_LIFE_SECONDS == EUI_FALL_HALF_LIFE_SECONDS
+    assert U_AMBIENT_FALL_HALF_LIFE_SECONDS == EUI_FALL_HALF_LIFE_SECONDS
+    assert I_AMBIENT_FALL_HALF_LIFE_SECONDS == EUI_FALL_HALF_LIFE_SECONDS
+    assert STIMULUS_RECOVERY_HALF_LIFE_SECONDS == EUI_FALL_HALF_LIFE_SECONDS
+    assert STIMULUS_RECOVERY_HALF_LIFE_OVERRIDES == {}
+
+
+def test_ambient_signals_cover_half_the_target_gap_after_1_6_seconds():
+    engine = EUIEngine()
+    vision = {"distance_level": "too_close", "distance_trend": "approaching"}
+
+    initial = engine.update(vision, {}, {}, now=0.0, touch_state={})
+    halfway = engine.update(vision, {}, {}, now=1.6, touch_state={})
+
+    assert initial["U"] == 15.0
+    assert initial["I"] == 40.0
+    assert halfway["U"] == pytest.approx(27.5, abs=0.1)
+    assert halfway["I"] == pytest.approx(47.5, abs=0.1)
+
+
+def test_primary_user_interest_target_is_ten():
+    engine = EUIEngine()
+    vision = {"primary_user_detected": True}
+
+    engine.update(vision, {}, {}, now=0.0, touch_state={})
+    halfway = engine.update(vision, {}, {}, now=1.6, touch_state={})
+
+    assert halfway["I"] == pytest.approx(45.0, abs=0.1)
+
+
+def test_touch_interest_starts_at_six_and_saturates_at_eight():
+    engine = EUIEngine()
+
+    engine._fire_stimulus("touch")
+    state = engine._impulse_categories["touch"]
+    assert state["_target_I"] == 6.0
+
+    for _ in range(20):
+        engine._fire_stimulus("touch")
+    assert state["_target_I"] == pytest.approx(8.0, abs=0.001)
+
+
+def test_event_response_covers_half_the_live_target_gap_after_1_6_seconds():
+    engine = EUIEngine()
+
+    initial = engine.update({}, {}, {"loud_noise": True}, now=0.0, touch_state={})
+    halfway = engine.update({}, {}, {}, now=1.6, touch_state={})
+    state = engine._impulse_categories["loud_noise"]
+
+    assert initial["U"] == 15.0
+    assert state["U"] == pytest.approx(state["_target_U"] * 0.514, rel=1e-3)
+    assert halfway["U"] == pytest.approx(15.0 + state["U"], abs=0.1)
+
+
+def test_event_rise_is_independent_of_decision_update_frequency():
+    one_step = EUIEngine()
+    many_steps = EUIEngine()
+    one_step.update({}, {}, {"loud_noise": True}, now=0.0, touch_state={})
+    many_steps.update({}, {}, {"loud_noise": True}, now=0.0, touch_state={})
+
+    one_step_result = one_step.update({}, {}, {}, now=1.6, touch_state={})
+    for index in range(1, 17):
+        many_steps_result = many_steps.update(
+            {}, {}, {}, now=index * 0.1, touch_state={}
+        )
+
+    assert many_steps_result["U"] == pytest.approx(one_step_result["U"], abs=0.1)
+    assert many_steps._impulse_categories["loud_noise"]["U"] == pytest.approx(
+        one_step._impulse_categories["loud_noise"]["U"], rel=1e-9
+    )
 
 
 def test_legacy_wave_gesture_reaches_updated_hand_gesture_path():

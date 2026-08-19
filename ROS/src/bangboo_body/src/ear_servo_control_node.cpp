@@ -65,6 +65,7 @@ struct AxisConfig
   int max_position{0};
   double kp{0.0};
   double kd{0.0};
+  double current_feedforward_raw{0.0};
   int current_sign{-1};
 };
 
@@ -644,6 +645,10 @@ public:
     transition_seconds_ = declare_parameter<double>("transition_seconds", 0.05);
     agent_target_amplitude_scale_ = std::clamp(declare_parameter<double>(
       "agent_target_amplitude_scale", 1.0), 0.1, 2.0);
+    setpoint_velocity_limit_enabled_ = declare_parameter<bool>(
+      "setpoint_velocity_limit_enabled", true);
+    setpoint_acceleration_limit_enabled_ = declare_parameter<bool>(
+      "setpoint_acceleration_limit_enabled", true);
     max_setpoint_velocity_deg_s_ = std::max(1.0,
       declare_parameter<double>("max_setpoint_velocity_deg_s", 120.0));
     max_setpoint_acceleration_deg_s2_ = std::max(1.0,
@@ -837,6 +842,12 @@ private:
     axis.max_position = declare_parameter<int>(prefix + "max_position", max_position);
     axis.kp = declare_parameter<double>(prefix + "kp", kp);
     axis.kd = declare_parameter<double>(prefix + "kd", kd);
+    // This signed feedforward is expressed in the calibrated axis direction.
+    // Apply current_sign only when converting the logical effort to the servo's
+    // electrical current direction.
+    axis.current_feedforward_raw = std::clamp(
+      declare_parameter<double>(prefix + "current_feedforward_raw", 0.0),
+      -static_cast<double>(max_current_raw_), static_cast<double>(max_current_raw_));
     axis.current_sign = declare_parameter<int>(prefix + "current_sign", current_sign);
     if (axis.current_sign != -1 && axis.current_sign != 1) {
       throw std::runtime_error(prefix + "current_sign must be -1 or 1");
@@ -1383,15 +1394,20 @@ private:
     std::array<Setpoint, 4> output{};
     for (std::size_t i = 0; i < output.size(); ++i) {
       const double error = trajectory_goal_[i].angle_deg - setpoints_[i].angle_deg;
-      const double desired_velocity = clamp(
+      double desired_velocity =
         streaming_target_active_ ?
         trajectory_goal_[i].speed_deg_s + error / stream_correction_tau_seconds_ :
-        error / duration,
-        -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_);
+        error / duration;
+      if (setpoint_velocity_limit_enabled_) {
+        desired_velocity = clamp(
+          desired_velocity, -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_);
+      }
       const double maximum_velocity_change = max_setpoint_acceleration_deg_s2_ * dt;
-      const double velocity_change = clamp(
-        desired_velocity - setpoints_[i].speed_deg_s,
-        -maximum_velocity_change, maximum_velocity_change);
+      const double requested_velocity_change =
+        desired_velocity - setpoints_[i].speed_deg_s;
+      const double velocity_change = setpoint_acceleration_limit_enabled_ ? clamp(
+        requested_velocity_change, -maximum_velocity_change, maximum_velocity_change) :
+        requested_velocity_change;
       double velocity = setpoints_[i].speed_deg_s + velocity_change;
       double position = setpoints_[i].angle_deg + velocity * dt;
       if (!streaming_target_active_ &&
@@ -1672,7 +1688,8 @@ private:
           }
         }
         const double effort = axis.kp * (effective_setpoint.angle_deg - states[i].angle_deg) +
-          axis.kd * (effective_setpoint.speed_deg_s - states[i].speed_deg_s);
+          axis.kd * (effective_setpoint.speed_deg_s - states[i].speed_deg_s) +
+          axis.current_feedforward_raw;
         int current = static_cast<int>(std::lround(effort * axis.current_sign));
         if (enable_position_limit_protection_) {
           current = apply_margin(axis, states[i], current);
@@ -2259,8 +2276,10 @@ private:
       }
       trajectory_goal_[i].angle_deg =
         clamp(values[i], axes_[i].min_deg, axes_[i].max_deg);
-      trajectory_goal_[i].speed_deg_s = streaming ? clamp(
-        velocities[i], -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_) : 0.0;
+      trajectory_goal_[i].speed_deg_s = streaming ?
+        (setpoint_velocity_limit_enabled_ ? clamp(
+          velocities[i], -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_) :
+        velocities[i]) : 0.0;
     }
     const auto accepted_at = std::chrono::steady_clock::now();
     if (!streaming || needs_arm || startup_homing_.load()) {
@@ -2816,6 +2835,8 @@ private:
   double agent_target_amplitude_scale_{1.0};
   double max_setpoint_velocity_deg_s_{120.0};
   double max_setpoint_acceleration_deg_s2_{600.0};
+  bool setpoint_velocity_limit_enabled_{true};
+  bool setpoint_acceleration_limit_enabled_{true};
   double stream_correction_tau_seconds_{0.05};
   double limit_margin_deg_{3.0};
   int position_slack_{0};

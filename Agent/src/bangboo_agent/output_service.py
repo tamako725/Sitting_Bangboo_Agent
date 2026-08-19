@@ -834,6 +834,15 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
         ear_exit_phase_search_seconds=float(
             output_config.get("ear_exit_phase_search_seconds", 0.15)
         ),
+        ear_velocity_limit_enabled=bool(
+            output_config.get("ear_velocity_limit_enabled", True)
+        ),
+        ear_acceleration_limit_enabled=bool(
+            output_config.get("ear_acceleration_limit_enabled", True)
+        ),
+        ear_jerk_limit_enabled=bool(
+            output_config.get("ear_jerk_limit_enabled", True)
+        ),
         ear_max_velocity_deg_s=float(
             output_config.get("ear_max_velocity_deg_s", 90.0)
         ),
@@ -880,13 +889,16 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     ear_snapshot_reader = _AsyncJsonReader(ear_output_path, 0.2)
     ear_filter = EarTrajectoryLowPass(
         float(output_config.get("ear_filter_seconds", 0.04)),
-        float(output_config.get("ear_max_velocity_deg_s", 120.0)),
-        float(output_config.get("ear_max_acceleration_deg_s2", 600.0)),
+        (float(output_config.get("ear_max_velocity_deg_s", 120.0))
+         if output_config.get("ear_velocity_limit_enabled", True) else None),
+        (float(output_config.get("ear_max_acceleration_deg_s2", 600.0))
+         if output_config.get("ear_acceleration_limit_enabled", True) else None),
     )
     display_period = 1.0 / float(output_config["display_publish_fps"])
     gaze_period = 1.0 / float(output_config.get("gaze_publish_fps", 30.0))
     next_display = next_gaze = 0.0
-    last_action = last_display = None
+    last_display = None
+    last_display_snapshot = None
     next_body_arm_retry = 0.0
     next_snapshot = 0.0
     next_deadline = time.monotonic()
@@ -984,6 +996,7 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                 if command and started >= next_display and command != last_display:
                     publisher.send("display", command)
                     last_display = command
+                    last_display_snapshot = display_snapshot(display)
                     next_display = started + display_period
                 if started >= next_gaze:
                     # The gaze stream intentionally includes repeated zeroes so
@@ -992,11 +1005,6 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                     next_gaze = started + gaze_period
                 if audio_command:
                     publisher.send("speaker", audio_command)
-                if sample.get("code") != last_action:
-                    if not display and last_display:
-                        publisher.send("display", "clear")
-                        last_display = None
-                    last_action = sample.get("code")
                 publisher.spin()
 
             display_value = display_snapshot(display)
@@ -1011,6 +1019,14 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                 "phase": sample["phase"], "frame": sample["frame"], "fps": sample["fps"],
                 "motion_path": sample["motion_path"], "expression_path": legacy_expression,
                 "display": display_value,
+                # A missing display frame must not erase the physical face.  Keep
+                # the last successfully published expression until another valid
+                # expression replaces it; motor safety remains independent.
+                "effective_display": (
+                    last_display_snapshot if display is None else display_value
+                ),
+                "display_retained": bool(display is None and last_display_snapshot),
+                "display_clear_policy": "retain_last_valid",
                 "audio_path": str(audio) if audio else None,
                 "audio_timing": audio_timing,
                 "environment_motion": sample["environment_motion"],

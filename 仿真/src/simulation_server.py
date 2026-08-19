@@ -63,6 +63,7 @@ AGENT_API_FRESH_SECONDS = 1.5
 MAX_LOTTIE_BYTES = 2_000_000
 SHARED_LOTTIE_DIRECTORY = "邦布面部表情Lottie动画"
 EXPRESSION_ASSET_HISTORY_SIZE = 16
+EXPRESSION_EVENT_HISTORY_SIZE = 256
 EXPRESSION_TRANSITION_RELATIVE_PATH = Path(
     "4. 眨眼切换、睡觉/犯困睡觉.json"
 )
@@ -375,6 +376,14 @@ class SimulationState:
         self.expression_metadata: dict | None = None
         self.expression_asset_version = 0
         self.expression_frame_sequence = 0
+        self.expression_event_sequence = 0
+        self.expression_clear_count = 0
+        self.expression_asset_switch_count = 0
+        self.expression_event_history = deque(maxlen=EXPRESSION_EVENT_HISTORY_SIZE)
+        self.expression_browser_diagnostic_sequence = 0
+        self.expression_browser_diagnostics = deque(
+            maxlen=EXPRESSION_EVENT_HISTORY_SIZE
+        )
         self.expression_gaze = {name: 0.0 for name in GAZE_LIMITS}
         self.expression_gaze_sequence = 0
         # A browser can observe state version N immediately before the Agent
@@ -589,6 +598,7 @@ class SimulationState:
             }
 
     def update_display(self, payload: str) -> None:
+        event = None
         try:
             command, _, argument = payload.strip().partition(" ")
             command = command.lower()
@@ -621,6 +631,8 @@ class SimulationState:
             else:
                 raise ValueError("expected 'image <png>', 'lottie <json> <frame>', or 'clear'")
             with self.lock:
+                previous_path = self.expression_path
+                previous_type = self.expression_type
                 asset_changed = (self.expression_path != path
                                  or self.expression_type != expression_type)
                 self.expression_path = path
@@ -629,6 +641,11 @@ class SimulationState:
                 self.expression_metadata = metadata
                 if asset_changed:
                     self.expression_asset_version += 1
+                    self.expression_event_sequence += 1
+                    if path is None:
+                        self.expression_clear_count += 1
+                    else:
+                        self.expression_asset_switch_count += 1
                     if path is not None and expression_type is not None:
                         self.expression_assets_by_version[
                             self.expression_asset_version
@@ -637,11 +654,77 @@ class SimulationState:
                                > EXPRESSION_ASSET_HISTORY_SIZE):
                             oldest = next(iter(self.expression_assets_by_version))
                             del self.expression_assets_by_version[oldest]
+                    event = {
+                        "sequence": self.expression_event_sequence,
+                        "captured_at": time.time(),
+                        "monotonic_at": time.monotonic(),
+                        "command": command,
+                        "asset_version": self.expression_asset_version,
+                        "active": path is not None,
+                        "type": expression_type,
+                        "name": path.name if path else None,
+                        "previous_type": previous_type,
+                        "previous_name": previous_path.name if previous_path else None,
+                    }
+                    self.expression_event_history.append(event)
                 self.expression_frame_sequence += 1
                 self._channel("display", payload)
+            if event is not None:
+                print(
+                    "[display-event] "
+                    + json.dumps(event, ensure_ascii=False, separators=(",", ":")),
+                    flush=True,
+                )
         except Exception as error:
             with self.lock:
                 self._channel("display", payload, f"{type(error).__name__}: {error}")
+
+    def record_expression_diagnostic(self, value: dict) -> int:
+        event_name = value.get("event")
+        if not isinstance(event_name, str) or not event_name.strip():
+            raise ValueError("event must be a non-empty string")
+        event_name = event_name.strip()[:80]
+        details = value.get("details", {})
+        if not isinstance(details, dict):
+            raise ValueError("details must be an object")
+        with self.lock:
+            self.expression_browser_diagnostic_sequence += 1
+            record = {
+                "sequence": self.expression_browser_diagnostic_sequence,
+                "captured_at": time.time(),
+                "event": event_name,
+                "client_time": value.get("client_time"),
+                "performance_ms": value.get("performance_ms"),
+                "details": details,
+            }
+            self.expression_browser_diagnostics.append(record)
+        print(
+            "[expression-browser] "
+            + json.dumps(record, ensure_ascii=False, separators=(",", ":")),
+            flush=True,
+        )
+        return record["sequence"]
+
+    def expression_history(self, since_event: int = 0,
+                           since_browser: int = 0) -> dict:
+        with self.lock:
+            return {
+                "schema_version": 1,
+                "display_events": [
+                    dict(item) for item in self.expression_event_history
+                    if item["sequence"] > since_event
+                ],
+                "browser_diagnostics": [
+                    dict(item) for item in self.expression_browser_diagnostics
+                    if item["sequence"] > since_browser
+                ],
+                "latest_event_sequence": self.expression_event_sequence,
+                "latest_browser_sequence": (
+                    self.expression_browser_diagnostic_sequence
+                ),
+                "clear_count": self.expression_clear_count,
+                "asset_switch_count": self.expression_asset_switch_count,
+            }
 
     def update_speaker(self, payload: str) -> None:
         try:
@@ -807,6 +890,20 @@ class SimulationState:
                     "asset_version": self.expression_asset_version,
                     "frame_sequence": self.expression_frame_sequence,
                     "frame": self.expression_frame,
+                    "event_sequence": self.expression_event_sequence,
+                    "clear_count": self.expression_clear_count,
+                    "asset_switch_count": self.expression_asset_switch_count,
+                    "last_event": (
+                        dict(self.expression_event_history[-1])
+                        if self.expression_event_history else None
+                    ),
+                    "browser_diagnostics": {
+                        "count": self.expression_browser_diagnostic_sequence,
+                        "last": (
+                            dict(self.expression_browser_diagnostics[-1])
+                            if self.expression_browser_diagnostics else None
+                        ),
+                    },
                     "gaze": {
                         **effective_gaze,
                         "sequence": self.expression_gaze_sequence,
@@ -1192,7 +1289,10 @@ class SimulationHandler(SimpleHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/state", "/api/ear-history", "/api/vision-stream"}:
+        if path not in {
+            "/api/state", "/api/ear-history", "/api/expression-history",
+            "/api/expression-diagnostics", "/api/vision-stream",
+        }:
             super().log_message(format, *args)
 
     @property
@@ -1305,6 +1405,17 @@ class SimulationHandler(SimpleHTTPRequestHandler):
                 HTTPStatus.OK,
                 self.context.state.ear_history(since_target, since_status),
             ); return
+        if path == "/api/expression-history":
+            query = parse_qs(parsed.query)
+            try:
+                since_event = max(0, int(query.get("since_event", ["0"])[0]))
+                since_browser = max(0, int(query.get("since_browser", ["0"])[0]))
+            except ValueError:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_since_sequence"}); return
+            self._json(
+                HTTPStatus.OK,
+                self.context.state.expression_history(since_event, since_browser),
+            ); return
         if path == "/healthz":
             state = self.context.state.snapshot()
             fresh = state["channels"]["body"]["fresh"] and state["channels"]["ears"]["fresh"]
@@ -1366,6 +1477,16 @@ class SimulationHandler(SimpleHTTPRequestHandler):
                            {"ok": False, "error": f"{type(error).__name__}: {error}"})
                 return
             self._json(HTTPStatus.OK, {"ok": True}); return
+        if path == "/api/expression-diagnostics":
+            try:
+                sequence = self.context.state.record_expression_diagnostic(
+                    self._request_json(limit=8192)
+                )
+            except (ValueError, json.JSONDecodeError) as error:
+                self._json(HTTPStatus.BAD_REQUEST,
+                           {"ok": False, "error": f"{type(error).__name__}: {error}"})
+                return
+            self._json(HTTPStatus.OK, {"ok": True, "sequence": sequence}); return
         if path == "/api/shutdown":
             self.context.state.update_touch_input({"active": False})
             self._json(HTTPStatus.ACCEPTED, {"ok": True, "message": "simulation stopping"})

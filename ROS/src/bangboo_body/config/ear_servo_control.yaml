@@ -51,6 +51,9 @@ ear_servo_control_node:
     agent_target_amplitude_scale: 1.0
     # Agent q/v stream and the hardware loop both run at 50 Hz. New messages
     # update a moving target without resetting setpoint velocity.
+    # Keep the numeric limits below for quick rollback while both checks are disabled.
+    setpoint_velocity_limit_enabled: false
+    setpoint_acceleration_limit_enabled: false
     max_setpoint_velocity_deg_s: 120.0
     max_setpoint_acceleration_deg_s2: 600.0
     stream_correction_tau_seconds: 0.05
@@ -126,6 +129,8 @@ ear_servo_control_node:
     left_pitch.max_position: 2051
     left_pitch.kp: 31.0
     left_pitch.kd: 0.40
+    # Positive calibrated pitch direction; current_sign maps this to hardware current.
+    left_pitch.current_feedforward_raw: 50.0
     left_pitch.current_sign: 1
     right_roll.servo_id: 0
     right_roll.enabled: true
@@ -151,4 +156,6 @@ ear_servo_control_node:
     right_pitch.max_position: 2051
     right_pitch.kp: 31.0
     right_pitch.kd: 0.40
+    # Positive calibrated pitch direction; current_sign maps this to hardware current.
+    right_pitch.current_feedforward_raw: 50.0
     right_pitch.current_sign: -1
