@@ -274,3 +274,13 @@ remote_audio_max_body_bytes = 65536
 restart_min_seconds = 0.5
 restart_max_seconds = 8.0
 shutdown_timeout_seconds = 3.0
+
+[experience]
+# The original response path remains authoritative until shadow comparison
+# and hardware acceptance are complete.
+mode = "shadow"
+commit_actions = false
+llm_enabled = false
+llm_endpoint = "http://127.0.0.1:8001/v1"
+llm_model = "qwen3.8-27b"
+llm_timeout_seconds = 2.5

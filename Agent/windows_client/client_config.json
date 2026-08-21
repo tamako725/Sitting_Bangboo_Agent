@@ -1,0 +1,5 @@
+{
+  "audio_ws_url": "ws://127.0.0.1:18879/ws/audio",
+  "microphone_device": null,
+  "web_url": "http://127.0.0.1:18879/"
+}

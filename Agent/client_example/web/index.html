@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bangboo Agent 测试</title>
+<style>
+body{font:15px system-ui;margin:0;background:#10131a;color:#e9edf5}main{max-width:1050px;margin:auto;padding:24px}section{background:#191e29;border:1px solid #303849;border-radius:12px;padding:18px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}label{display:flex;gap:8px;align-items:center}input,select,button{font:inherit;padding:8px;border-radius:7px;border:1px solid #465066;background:#111722;color:inherit}button{background:#506cf0;border:0;cursor:pointer}pre{white-space:pre-wrap;word-break:break-word;color:#bfe0ff}.action{font-size:28px;color:#83f1b5}
+</style>
+<main><h1>Bangboo Agent C/S 测试</h1>
+<section class="grid">
+<label><input id="face" type="checkbox">检测到来客</label><label><input id="eye" type="checkbox">对视</label>
+<label><input id="speech" type="checkbox">正在说话</label><label><input id="final" type="checkbox">ASR 终稿</label>
+<label>ASR <input id="text" value="伊埃斯你好可爱"></label>
+<label>意图 <select id="intent"><option>praise</option><option>greeting</option><option>command</option><option>command_stop</option><option>unknown</option></select></label>
+<label>触摸 <input id="touch" type="checkbox"></label><label>粗暴触摸 <input id="rough" type="checkbox"></label>
+<label>辱骂等级 <input id="abuse" type="number" min="0" max="4" value="0"></label><label>急停 <input id="stop" type="checkbox"></label>
+<label><input id="commit" type="checkbox">提交动作历史</label><button id="send">发送测试状态</button>
+</section>
+<section><div>最终候选动作</div><div class="action" id="action">—</div><div id="phase"></div></section>
+<section><pre id="output">等待发送</pre></section></main>
+<script>
+const $=id=>document.getElementById(id);$('send').onclick=async()=>{const controls={face_present:$('face').checked,eye_contact:$('eye').checked,speech_detected:$('speech').checked,asr_is_final:$('final').checked,asr_text:$('text').value,intent:$('intent').value,confidence:.9,touch_active:$('touch').checked,touch_area:$('touch').checked?'head_top':'none',rough_touch:$('rough').checked,abuse_level:+$('abuse').value,emergency_stop:$('stop').checked};try{const r=await fetch('http://127.0.0.1:18879/api/v1/test/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({controls,commit:$('commit').checked})});const v=await r.json();if(!r.ok)throw Error(JSON.stringify(v));$('action').textContent=v.result.selected_action;$('phase').textContent='阶段：'+v.result.session.phase+' ｜ 候选：'+v.result.allowed_actions.join(', ');$('output').textContent=JSON.stringify(v,null,2)}catch(e){$('output').textContent='连接失败：'+e}};
+</script>
+</html>
