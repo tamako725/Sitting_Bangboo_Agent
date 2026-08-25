@@ -25,6 +25,7 @@ def neutral_state(status: str = "disabled", error: str | None = None, counters: 
             "semantic_intent_confidence": 0.0, "rms": 0.0,
             "asr_status": "disabled", "asr_error": None,
             "asr_latency_seconds": None, "asr_audio_seconds": None,
+            "asr_rtf": None,
         },
         "event_counters": counters or {
             "loud_noise": 0, "keyword_just_detected": 0,
@@ -136,6 +137,10 @@ def _legacy_state(status: str, error: str | None, counters: dict, continuous: di
             "asr_status": asr_info["status"],
             "asr_error": asr_info["error"],
             "asr_dropped_utterances": asr_info["dropped"],
+            "asr_online_device": asr_info.get("online_device"),
+            "asr_hotword_device": asr_info.get("hotword_device"),
+            "asr_intent_device": asr_info.get("intent_device"),
+            "asr_hotword_precision": asr_info.get("hotword_precision"),
         })
     return {
         "state": state,
@@ -170,6 +175,9 @@ def _apply_asr_results(
             "speech_directed_to_robot": "unknown",
             "asr_latency_seconds": result["latency_seconds"],
             "asr_audio_seconds": result["audio_seconds"],
+            "asr_rtf": round(
+                result["latency_seconds"] / max(result["audio_seconds"], 1e-6), 4
+            ),
         })
         if result["keyword"] != "none":
             counters["keyword_just_detected"] += 1
@@ -233,6 +241,7 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
         "asr_error": None,
         "asr_latency_seconds": None,
         "asr_audio_seconds": None,
+        "asr_rtf": None,
     }
     last_result_at: float | None = None
     frame_bytes = legacy.FRAME_SIZE * 2
@@ -320,6 +329,7 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                                     "semantic_intent_confidence": 0.0,
                                     "asr_latency_seconds": None,
                                     "asr_audio_seconds": None,
+                                    "asr_rtf": None,
                                 })
                             elif (
                                 transition_kind == "feed"

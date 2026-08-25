@@ -188,6 +188,34 @@ def classify_intent(text: str, keyword: str | None = None) -> tuple[str, float]:
     return "none", 0.0
 
 
+def _align_floating_module_inputs(model, dtype):
+    """Align SeACo intermediates with reduced-precision parameters."""
+    import torch
+
+    def cast(value):
+        if torch.is_tensor(value) and value.is_floating_point():
+            return value.to(dtype=dtype)
+        if isinstance(value, tuple) and hasattr(value, "_fields"):
+            return type(value)(*(cast(item) for item in value))
+        if isinstance(value, tuple):
+            return tuple(cast(item) for item in value)
+        if isinstance(value, list):
+            return [cast(item) for item in value]
+        if isinstance(value, dict):
+            return {key: cast(item) for key, item in value.items()}
+        return value
+
+    def hook(_module, args, kwargs):
+        return cast(args), cast(kwargs)
+
+    handles = []
+    for module in model.modules():
+        state = (*module.parameters(recurse=False), *module.buffers(recurse=False))
+        if any(tensor.is_floating_point() for tensor in state):
+            handles.append(module.register_forward_pre_hook(hook, with_kwargs=True))
+    return handles
+
+
 class UtteranceSegmenter:
     """Turns the existing low-cost VAD state into bounded ASR utterances."""
 
@@ -299,6 +327,11 @@ class AsyncParaformerASR:
         self._model_factory = model_factory
         self._intent_factory = intent_factory
         self._intent_classifier_factory = intent_classifier_factory
+        fallback_device = str(config.get("asr_device", "cpu"))
+        self.online_device = str(config.get("asr_online_device", fallback_device))
+        self.hotword_device = str(config.get("asr_hotword_device", fallback_device))
+        self.intent_device = str(config.get("asr_intent_device", fallback_device))
+        self.hotword_precision = str(config.get("asr_hotword_precision", "fp32")).lower()
         self.thread = threading.Thread(
             target=self._run, name="paraformer-asr", daemon=True
         )
@@ -310,7 +343,13 @@ class AsyncParaformerASR:
 
     def info(self) -> dict:
         with self.lock:
-            return {"status": self.status, "error": self.error, "dropped": self.dropped}
+            return {
+                "status": self.status, "error": self.error, "dropped": self.dropped,
+                "online_device": self.online_device,
+                "hotword_device": self.hotword_device,
+                "intent_device": self.intent_device,
+                "hotword_precision": self.hotword_precision,
+            }
 
     def _enqueue(self, command: _ASRCommand, *, final: bool = False) -> bool:
         try:
@@ -409,9 +448,21 @@ class AsyncParaformerASR:
                 torch.set_num_interop_threads(1)
             except RuntimeError:
                 pass
-            device = str(self.config.get("asr_device", "cpu"))
-            if device.startswith("cuda") and not torch.cuda.is_available():
-                raise RuntimeError(f"configured ASR device {device!r} is unavailable")
+            if self.hotword_precision not in {"fp32", "bf16"}:
+                raise ValueError("asr_hotword_precision must be fp32 or bf16")
+            for role, device in (
+                ("online ASR", self.online_device),
+                ("SeACo ASR", self.hotword_device),
+                ("intent model", self.intent_device),
+            ):
+                if device.startswith("cuda") and not torch.cuda.is_available():
+                    raise RuntimeError(f"configured {role} device {device!r} is unavailable")
+            if self.hotword_precision == "bf16":
+                if not self.hotword_device.startswith("cuda"):
+                    raise ValueError("SeACo BF16 requires asr_hotword_device=cuda")
+                bf16_supported = getattr(torch.cuda, "is_bf16_supported", None)
+                if bf16_supported is None or not bf16_supported():
+                    raise RuntimeError("configured CUDA device does not support BF16")
             if self._model_factory is None:
                 from funasr import AutoModel
 
@@ -419,22 +470,33 @@ class AsyncParaformerASR:
             else:
                 model_factory = self._model_factory
             common = {
-                "device": device,
                 "disable_update": True,
                 "disable_log": True,
                 "disable_pbar": True,
             }
-            online_model = model_factory(model=str(online_path), **common)
-            hotword_model = model_factory(model=str(hotword_path), **common)
+            online_model = model_factory(
+                model=str(online_path), device=self.online_device, **common
+            )
+            hotword_model = model_factory(
+                model=str(hotword_path), device=self.hotword_device,
+                bf16=self.hotword_precision == "bf16", **common
+            )
+            precision_handles = []
+            if self.hotword_precision == "bf16":
+                precision_handles = _align_floating_module_inputs(
+                    hotword_model.model, torch.bfloat16
+                )
 
             if self._intent_factory is None:
                 from sentence_transformers import SentenceTransformer
 
                 intent_model = SentenceTransformer(
-                    str(intent_path), device=device, local_files_only=True
+                    str(intent_path), device=self.intent_device, local_files_only=True
                 )
             else:
-                intent_model = self._intent_factory(str(intent_path), device=device)
+                intent_model = self._intent_factory(
+                    str(intent_path), device=self.intent_device
+                )
             if self._intent_classifier_factory is None:
                 from .legacy_audio import IntentClassifier
 

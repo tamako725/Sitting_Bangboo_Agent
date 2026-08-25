@@ -1366,9 +1366,9 @@ def test_local_asr_models_are_independent_and_complete():
     ]
     assert [model.name for model in models] == [
         "paraformer-online",
-        "seaco-paraformer-hotword",
+        "seaco-paraformer-hotword-bf16",
     ]
-    minimum_model_sizes = (800_000_000, 900_000_000)
+    minimum_model_sizes = (800_000_000, 450_000_000)
     required = (
         "model.pt",
         "config.yaml",

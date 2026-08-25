@@ -60,16 +60,22 @@ asr_model = "models/SenseVoiceSmall"
 # Keep the MrMytheo branch's local two-stage Paraformer paths available. They
 # are used when ASR is enabled; remote_http deployments may leave ASR disabled.
 asr_online_model = "models/paraformer-online"
-asr_hotword_model = "models/seaco-paraformer-hotword"
+asr_hotword_model = "models/seaco-paraformer-hotword-bf16"
 intent_model = "models/bge-small-zh-v1.5"
+# asr_device remains the backward-compatible fallback for deployments that do
+# not set per-model devices.
 asr_device = "cpu"
+asr_online_device = "cpu"
+asr_hotword_device = "cuda"
+asr_intent_device = "cpu"
+asr_hotword_precision = "bf16"
 asr_threads = 4
 vad_threads = 1
 asr_language = "auto"
 asr_hotwords = "邦布 伊埃斯"
 asr_min_audio_seconds = 0.35
 asr_max_audio_seconds = 10.0
-asr_pre_roll_ms = 200
+asr_pre_roll_ms = 500
 asr_result_ttl_seconds = 5.0
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
