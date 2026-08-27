@@ -19,7 +19,11 @@ BUILD_INPUTS=(
 [[ -f "$ROOT/package-lock.json" ]] && BUILD_INPUTS+=("$ROOT/package-lock.json")
 while IFS= read -r -d '' source_file; do
   BUILD_INPUTS+=("$source_file")
-done < <(find "$ROOT/src" -type f -print0)
+done < <(
+  find "$ROOT/src" \
+    -type d -name '__pycache__' -prune -o \
+    -type f ! -name '*.pyc' ! -name '*.pyo' -print0
+)
 for source_file in "${BUILD_INPUTS[@]}"; do
   if [[ "$source_file" -nt "$ROOT/dist/index.html" ||
         "$source_file" -nt "$ROOT/dist/expression.html" ]]; then

@@ -46,7 +46,7 @@
         可见贡献s_c按EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS追向t_c；t_c在不触发时按恢复
         半衰期衰减向0。所有刺激类型的s_c直接相加，就是impulse层这一刻对E/U/I的总贡献。
 
-    晃动比例检测(原U_shake_bonus)2026-07起归并进上面的事件层：判定为"剧烈晃动"期间，
+    剧烈晃动判定(原U_shake_bonus)2026-07起归并进上面的事件层：判定成立期间，
     每帧都重新触发一次shaking_intense这个刺激类型，靠"刺激-习惯化-饱和"模型本身的
     收敛特性维持在接近ceiling的水平，不再是独立维护一个"快升/慢降"分量。
 
@@ -85,7 +85,6 @@ C.5语义意图(11类)接入方式(按"这个分组在decision_engine里该怎�
 import time
 import random
 import math
-from collections import deque
 
 
 # ========== 配置常量 ==========
@@ -227,11 +226,11 @@ STIMULUS_CEILINGS = {
     "physical_edge:being_carried": (8.0, 0.0, 10.0),
     "physical_edge:shaking": (0.0, 0.0, 10.0),
 
-    # 2026-07新增：剧烈晃动比例检测(原来独立的U_shake_bonus机制)归并进事件层。
-    # shake_intensity_active滑窗比例超过SHAKING_RATIO_THRESHOLD期间，每帧都重新
+    # 2026-07新增：剧烈晃动判定(原来独立的U_shake_bonus机制)归并进事件层。
+    # D线的shake_intensity_active成立期间，每帧都重新
     # 触发一次这个刺激类型，靠"刺激-习惯化-饱和"模型本身的收敛特性维持在接近ceiling
     # 的水平；条件消失后统一按18秒恢复半衰期衰减，见EUIEngine.update()。
-    "shaking_intense": (-20.0, 80.0, -20.0),
+    "shaking_intense": (-30.0, 80.0, -30.0),
 
     # 2026-07新增：线路D.2触觉信号首次接入EUI。head/hand/belly三个部位、
     # tap/pat/hold三种时序模式，只要touch_detected刚变成True(不区分具体是哪个
@@ -256,6 +255,11 @@ STIMULUS_FIRST_TARGET_OVERRIDES = {
 STIMULUS_INSTANT_RESPONSE_OVERRIDES = {
     "gesture:thumbs_down": (-18.0, 32.0, -20.0),
 }
+
+# 剧烈摇晃一旦由D线确认，就必须先把本次EUI影响应用到可见值，再采样动作，
+# 不能等通用1.6秒上升过程，否则第一帧会错误采到未受惊状态的M3动作。这里仍按
+# 好感度缩放幅度，且停止后继续使用相应的恢复半衰期；只覆盖“立即生效”这一点。
+STIMULUS_SCALED_INSTANT_RESPONSE_KEYS = {"shaking_intense"}
 
 # ---------- B.13(可选)：好感度对事件层刺激响应的调制 ----------
 # 用户设计：好感度(user_library.py的friendliness_score，1.0~5.0，3.0中立)偏离
@@ -359,13 +363,9 @@ I_HYSTERESIS_DOWN = 45.0
 LONG_TOUCH_SOOTHING_MIN_DURATION_MS = 5000
 LONG_TOUCH_SOOTHING_HIGH_U_THRESHOLD = U_HYSTERESIS_UP
 
-# ---------- 剧烈晃动比例检测：2026-07归并进事件层(原来独立的U_shake_bonus机制) ----------
-# 以前这是U维度独有的第三个分量，跟氛围层/事件层并行独立(U = U_ambient + U_impulse +
-# U_shake_bonus)；现在改成检测到"剧烈晃动"就反复触发事件层的shaking_intense刺激
-# (见STIMULUS_CEILINGS)，复用同一套"刺激-习惯化-饱和"收敛行为，不再单独维护一个
-# 分量。比例检测本身(滑窗+阈值)保留不变。
-SHAKING_RATIO_WINDOW_SECONDS = 2.0     # 统计晃动比例用的滑动窗口时长(秒)
-SHAKING_RATIO_THRESHOLD = 0.6          # 窗口内"命中晃动"的拍数占比超过这个值，判定为剧烈晃动
+# ---------- 剧烈晃动：D线完成持续时间与迟滞判定，EUI直接消费结果 ----------
+# 以前这是U维度独有的第三个分量。现在D线以pitch实际位置与同周期控制目标的
+# 误差完成唯一判定，成立期间反复触发事件层的shaking_intense刺激。
 
 # 动作切换保护参数
 ACTION_SWITCH_CONFIRM_SECONDS = 0.6   # 同/低优先级动作，duration播完之后，新状态还要再稳定这么久才确认切换
@@ -667,8 +667,8 @@ class EUIEngine:
       明显目标，可见EUI按1.6秒半衰期追向目标；同类刺激反复触发的目标增量依次递减
       且严格不超过各自的ceiling，停止触发后按真实
       时间半衰期衰减、下次触发又能拿回接近满幅度的响应。见_fire_stimulus() /
-      _decay_impulse_categories()。剧烈晃动比例检测(原独立的U_shake_bonus分量)
-      2026-07起归并进这一层，见update()里的说明。
+      _decay_impulse_categories()。剧烈晃动(原独立的U_shake_bonus分量)
+      由D线判定后归并进这一层，见update()里的说明。
 
     最后离散化成0/1，用双阈值迟滞防抖(逻辑未变)。
     """
@@ -709,10 +709,6 @@ class EUIEngine:
         self.U_bit = 1 if U0 >= U_HYSTERESIS_UP else 0
         self.I_bit = 1 if I0 >= I_HYSTERESIS_UP else 0
 
-        # 晃动比例检测用：滑窗里存(时间戳, 这一拍是否命中晃动)。2026-07起，判定为
-        # 剧烈晃动时不再单独追一个U_shake_bonus分量，而是反复触发事件层的
-        # shaking_intense刺激(见update())。
-        self._shaking_ratio_samples = deque()
         self._last_update_now = None  # 统一的dt来源，ambient追赶/impulse衰减共用
 
         # 各类"刚出现"边沿检测用的上一帧记录
@@ -1004,6 +1000,17 @@ class EUIEngine:
                 state[f"_target_{dim}"] = value
             return
 
+        if key in STIMULUS_SCALED_INSTANT_RESPONSE_KEYS:
+            for dim, base_ceiling in zip(("E", "U", "I"), ceiling):
+                amp_rising, amp_falling, _, _ = _friendliness_scale_factors(
+                    friendliness_score, dim
+                )
+                scale = amp_rising if base_ceiling >= 0 else amp_falling
+                value = base_ceiling * scale
+                state[dim] = value
+                state[f"_target_{dim}"] = value
+            return
+
         first_targets = STIMULUS_FIRST_TARGET_OVERRIDES.get(key, (None, None, None))
         for dim, base_ceiling, first_target in zip(("E", "U", "I"), ceiling, first_targets):
             amp_rising, amp_falling, _, _ = _friendliness_scale_factors(friendliness_score, dim)
@@ -1057,28 +1064,6 @@ class EUIEngine:
                 stale_keys.append(key)
         for key in stale_keys:
             del self._impulse_categories[key]
-
-    def _check_shaking_ratio(self, shake_intensity_active, now):
-        """
-        检测"过去SHAKING_RATIO_WINDOW_SECONDS秒窗口内，shaking在所有物理状态采样中的
-        占比"，比例检测本身逻辑原样保留自旧版。2026-07更新：判定为剧烈晃动后不再
-        单独追一个U_shake_bonus分量，而是由update()反复触发事件层的shaking_intense
-        刺激(见STIMULUS_CEILINGS)。
-        """
-        hit = bool(shake_intensity_active)
-
-        self._shaking_ratio_samples.append((now, hit))
-
-        while (self._shaking_ratio_samples
-               and now - self._shaking_ratio_samples[0][0] > SHAKING_RATIO_WINDOW_SECONDS):
-            self._shaking_ratio_samples.popleft()
-
-        total = len(self._shaking_ratio_samples)
-        if total == 0:
-            return False
-        hit_count = sum(1 for _, h in self._shaking_ratio_samples if h)
-        ratio = hit_count / total
-        return ratio > SHAKING_RATIO_THRESHOLD
 
     def update(self, vision_state, audio_state, events, physical_state=None, now=None, speech_counts=True,
                touch_state=None, friendliness_score=None):
@@ -1201,13 +1186,14 @@ class EUIEngine:
             self._fire_stimulus(f"physical_edge:{physical_label}", friendliness_score)
         self._prev_physical_label = physical_label
 
-        # ---- 剧烈晃动比例检测：2026-07归并进事件层，条件持续成立期间每帧都重新
+        # ---- D线已经按pitch平均误差、1秒窗口和迟滞完成剧烈摇晃判定；
+        # 条件持续成立期间每帧都重新
         # 触发一次"shaking_intense"，享受"刺激-习惯化-饱和"模型本身的收敛行为——
         # 饱和目标更新比例跟其他事件一致(EVENT_STIMULUS_STEP_RATIO)，可见贡献
         # 按EVENT_STIMULUS_RISE_HALF_LIFE_SECONDS上升；条件消失后按
         # 统一的18秒恢复半衰期衰减，不再是独立维护的U_shake_bonus分量。 ----
         shake_intensity_active = physical_state.get("shake_intensity_active") if physical_state else None
-        is_shaking_intensely = self._check_shaking_ratio(shake_intensity_active, now)
+        is_shaking_intensely = bool(shake_intensity_active)
         if is_shaking_intensely:
             self._fire_stimulus("shaking_intense", friendliness_score)
 
@@ -1379,7 +1365,7 @@ class EUIEngine:
 class MResolver:
     """
     M行为通道判断。
-    优先级：SAFETY_OVERRIDE > M3(接触反馈) > M2(非接触反馈)
+    优先级：SAFETY_OVERRIDE > 剧烈摇晃M3 > 触摸/其他物理M3 > M2(非接触反馈)
            > M1(主动注意) > M4(休息，默认兜底)
     M3由touch_state(D.2手指触摸) 或 physical_state(D.3抱起/晃动) 或 vision_state
     (持续遮挡摄像头够久)任一触发。
@@ -1418,8 +1404,16 @@ class MResolver:
             and now - self.cover_camera_since >= COVER_CAMERA_M3_MIN_SECONDS
         )
 
-        # M3：手指触摸(D.2) 或 D.3判定为"正在被抱起/搬动"或"正在被晃动" 或 持续遮挡摄像头
-        # 够久，三者任一满足即可。
+        # 剧烈摇晃是高于普通触摸的M3来源。两者同时出现时必须保留摇晃理由，
+        # 让后续触摸长按编排知道不能覆盖这一物理事件。
+        intense_shaking = bool(
+            physical_state and physical_state.get("shake_intensity_active")
+        )
+        if intense_shaking:
+            return "M3", "neck_tracking_error=intense_shaking"
+
+        # 其他M3：手指触摸(D.2)、D.3判定为"正在被抱起/搬动"或"正在被晃动"，
+        # 或持续遮挡摄像头够久，任一满足即可。
         touch_active = touch_state and touch_state.get("touch_detected")
         physical_label = physical_state.get("physical_state") if physical_state else None
         physical_active = physical_label in ("being_carried", "shaking")
@@ -1940,6 +1934,7 @@ class RuleBasedDecisionEngine:
         self.hold_touch_sequencer = HoldTouchActionSequencer()
         self.speech_attention_gate = SpeechAttentionGate()
         self._prev_eye_contact = False
+        self._prev_intense_shaking = False
 
     def update(self, vision_state, audio_state, touch_state=None, safety_state=None,
                physical_state=None, events=None, now=None, friendliness_score=None):
@@ -1961,6 +1956,14 @@ class RuleBasedDecisionEngine:
         if sleeping:
             decision_events["gesture_just_detected"] = False
             friendliness_score = None
+        intense_shaking = bool(
+            physical_state and physical_state.get("shake_intensity_active")
+        )
+        intense_shaking_just_started = (
+            intense_shaking and not self._prev_intense_shaking
+        )
+        self._prev_intense_shaking = intense_shaking
+        effective_touch_state = None if intense_shaking else touch_state
 
         # "用户没面对机器人时，speech全部不算数"：先算出这一帧的speech_counts，
         # 再统一传给EUIEngine和MResolver，两边判定标准保持一致。见SpeechAttentionGate。
@@ -1972,11 +1975,14 @@ class RuleBasedDecisionEngine:
 
         eui_bits = self.eui_engine.update(decision_vision_state, audio_state, decision_events,
                                            physical_state, now,
-                                           speech_counts=speech_counts, touch_state=touch_state,
+                                           speech_counts=speech_counts,
+                                           touch_state=effective_touch_state,
                                            friendliness_score=friendliness_score)
         if sleeping:
             if safety_state and safety_state.get("is_triggered"):
                 m, m_reason = "SAFETY_OVERRIDE", "safety_state.is_triggered"
+            elif intense_shaking:
+                m, m_reason = "M3", "neck_tracking_error=intense_shaking(sleep_wake)"
             elif touch_state and touch_state.get("touch_detected"):
                 m = "M3"
                 m_reason = f"touch_detected({touch_state.get('touch_type', '?')};sleep_wake)"
@@ -2013,15 +2019,21 @@ class RuleBasedDecisionEngine:
             active_started_at=self.action_selector.action_started_at,
         )
 
-        final_code = self.semantic_transition_guard.update(
-            current_code=self.action_selector.current_action_code,
-            desired_code=final_code,
-            current_started_at=self.action_selector.action_started_at,
-            now=now,
-        )
+        if intense_shaking_just_started and final_code not in URGENT_ACTION_CODES:
+            # Physical shaking is already confirmed upstream. Apply the EUI
+            # result above and interrupt directly, including from sleep or an
+            # in-progress same-priority M3 action; do not insert a wake bridge.
+            self.semantic_transition_guard.reset()
+        else:
+            final_code = self.semantic_transition_guard.update(
+                current_code=self.action_selector.current_action_code,
+                desired_code=final_code,
+                current_started_at=self.action_selector.action_started_at,
+                now=now,
+            )
 
         final_code, hold_force_switch = self.hold_touch_sequencer.update(
-            touch_state=touch_state,
+            touch_state=effective_touch_state,
             eui_bits=eui_bits,
             desired_code=final_code,
             current_code=self.action_selector.current_action_code,
@@ -2036,6 +2048,7 @@ class RuleBasedDecisionEngine:
                 force_action_switch
                 or hold_force_switch
                 or thumbs_down_feedback
+                or intense_shaking_just_started
             ),
         )
 
@@ -2052,6 +2065,7 @@ class RuleBasedDecisionEngine:
             "fired_stimuli": eui_bits["fired_stimuli"],
             "hold_touch_phase": self.hold_touch_sequencer.phase,
             "hold_touch_action_code": self.hold_touch_sequencer.hold_code,
+            "touch_input_suppressed_by_intense_shaking": intense_shaking,
             "vision_input_suppressed": sleeping,
             **action,
         }

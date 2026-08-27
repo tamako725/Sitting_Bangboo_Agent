@@ -49,13 +49,16 @@ ear_servo_control_node:
     transition_seconds: 0.05
     # Keep Agent and isolated test targets at their commanded amplitude.
     agent_target_amplitude_scale: 1.0
-    # Agent q/v stream and the hardware loop both run at 50 Hz. New messages
-    # update a moving target without resetting setpoint velocity.
+    # Agent q/v/a stream and the hardware loop both run at 50 Hz. The controller
+    # consumes the Agent's constant-jerk state directly instead of rebuilding a
+    # second position-error trajectory that resets velocity.
     # Keep the numeric limits below for quick rollback while both checks are disabled.
     setpoint_velocity_limit_enabled: false
     setpoint_acceleration_limit_enabled: false
     max_setpoint_velocity_deg_s: 120.0
     max_setpoint_acceleration_deg_s2: 600.0
+    # Maximum age used to extrapolate one in-flight q/v/a sample is also capped
+    # to one 50 Hz control period in code.
     stream_correction_tau_seconds: 0.05
     # Wait for body_control to finish its measured-position hold, then move the
     # ears and DM axes to neutral over the same transition duration.

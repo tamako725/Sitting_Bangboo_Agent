@@ -55,6 +55,7 @@ class Supervisor:
         self.relationship_queue = self.context.Queue(maxsize=256)
         self.profile_result_queue = self.context.Queue(maxsize=1)
         self.ear_target_queue = self.context.Queue(maxsize=1)
+        self.neck_feedback_queue = self.context.Queue(maxsize=1)
         self.specs = [
             ProcessSpec(
                 "user-profile-service",
@@ -86,7 +87,8 @@ class Supervisor:
             ))
         self.specs.extend([
             ProcessSpec("line-d-physical", physical_worker,
-                        (config["physical_input"], self.physical_queue, self.stop_event)),
+                        (config["physical_input"], self.physical_queue,
+                         self.neck_feedback_queue, self.stop_event)),
             ProcessSpec("perception-coordinator", coordinator_worker,
                         (config, self.camera_queue, self.audio_queue, self.physical_queue,
                          self.decision_queue, self.stop_event)),
@@ -96,7 +98,8 @@ class Supervisor:
             ProcessSpec("ear-output", ear_output_worker,
                         (config, self.ear_target_queue, self.stop_event)),
             ProcessSpec("physical-output", output_worker,
-                        (config, self.ear_target_queue, self.stop_event)),
+                        (config, self.ear_target_queue, self.neck_feedback_queue,
+                         self.stop_event)),
         ])
         if config["api"]["enabled"]:
             self.specs.append(ProcessSpec("state-api", api_worker,
@@ -168,6 +171,7 @@ class Supervisor:
             for queue in (self.camera_queue, self.video_queue, self.audio_queue,
                           self.physical_queue, self.decision_queue,
                           self.identity_queue, self.relationship_queue,
-                          self.profile_result_queue, self.ear_target_queue):
+                          self.profile_result_queue, self.ear_target_queue,
+                          self.neck_feedback_queue):
                 queue.close(); queue.join_thread()
         return 0

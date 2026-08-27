@@ -7,6 +7,26 @@ if [[ "$MODE" != "safe" && "$MODE" != "hardware" ]]; then
   exit 2
 fi
 
+CAN_RT_CPU="${BANGBOO_CAN_RT_CPU:-0}"
+CAN_RT_STATUS_FILE="/run/bangboo-can-realtime.status"
+if [[ "$MODE" == "hardware" ]]; then
+  CPU_COUNT="$(nproc)"
+  if [[ ! "$CAN_RT_CPU" =~ ^[0-9]+$ ]] || \
+     (( CPU_COUNT < 2 || CAN_RT_CPU >= CPU_COUNT )); then
+    echo "CAN实时CPU无效: cpu=$CAN_RT_CPU online=$CPU_COUNT" >&2
+    exit 1
+  fi
+  HOUSEKEEPING_CPUS=""
+  for ((cpu_index = 0; cpu_index < CPU_COUNT; ++cpu_index)); do
+    [[ "$cpu_index" == "$CAN_RT_CPU" ]] && continue
+    HOUSEKEEPING_CPUS+="${HOUSEKEEPING_CPUS:+,}$cpu_index"
+  done
+  # All ordinary children inherit the housekeeping mask. Only the two DM CAN
+  # worker threads explicitly move back to the protected CAN CPU.
+  taskset -pc "$HOUSEKEEPING_CPUS" "$$" >/dev/null
+  echo "CAN实时保护: CPU$CAN_RT_CPU专用；普通启动负载限制在CPU $HOUSEKEEPING_CPUS。"
+fi
+
 # The complete launcher is the only owner of the Agent process. Retire all
 # known standalone/transient Agent units before
 # checking the project lock, so Agent/start.sh cannot reuse a process that is
@@ -200,6 +220,7 @@ BODY_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/body_control_node"
 EAR_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/ear_servo_control_node"
 MOTOR_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/dm_motors_node"
 AUDIO_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/raspi_audio_node"
+EVENTS_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/hardware_event_collector.py"
 if [[ "$RESOLVED_BODY_PREFIX" != "$EXPECTED_BODY_PREFIX" ]]; then
   echo "bangboo_body resolved to wrong workspace: $RESOLVED_BODY_PREFIX" >&2
   echo "expected: $EXPECTED_BODY_PREFIX" >&2
@@ -209,7 +230,8 @@ if [[ ! -x "$BODY_EXEC" ]] || ! strings "$BODY_EXEC" | grep -F "startup alignmen
   echo "body_control_node does not contain the startup alignment state machine; refusing hardware start." >&2
   exit 1
 fi
-if [[ ! -x "$EAR_EXEC" || ! -x "$MOTOR_EXEC" || ! -x "$AUDIO_EXEC" ]]; then
+if [[ ! -x "$EAR_EXEC" || ! -x "$MOTOR_EXEC" || ! -x "$AUDIO_EXEC" || \
+      ! -x "$EVENTS_EXEC" ]]; then
   echo "ROS hardware executables are missing; rebuild the ROS workspace." >&2
   exit 1
 fi
@@ -217,7 +239,8 @@ for source_binary in \
   "$ROOT/ROS/src/bangboo_body/src/body_control_node.cpp:$BODY_EXEC" \
   "$ROOT/ROS/src/bangboo_body/src/ear_servo_control_node.cpp:$EAR_EXEC" \
   "$ROOT/ROS/src/bangboo_body/src/dm_motors_node.cpp:$MOTOR_EXEC" \
-  "$ROOT/ROS/src/bangboo_body/src/raspi_audio_node.cpp:$AUDIO_EXEC"; do
+  "$ROOT/ROS/src/bangboo_body/src/raspi_audio_node.cpp:$AUDIO_EXEC" \
+  "$ROOT/ROS/src/bangboo_body/scripts/hardware_event_collector.py:$EVENTS_EXEC"; do
   source_file="${source_binary%%:*}"
   binary_file="${source_binary#*:}"
   if [[ "$source_file" -nt "$binary_file" ]]; then
@@ -343,13 +366,54 @@ if [[ "$MODE" == "hardware" ]] && \
   echo "请先执行 ./stop_ears_test.sh 并确认 pgrep -af ear_servo_control_node 无输出。" >&2
   exit 1
 fi
-if pgrep -f '/(camera_node|esp32_serial_node)([[:space:]]|$)' >/dev/null 2>&1; then
+local_sensor_processes_running() {
+  pgrep -f '/(camera_node|esp32_serial_node)([[:space:]]|$)' >/dev/null 2>&1
+}
+
+if local_sensor_processes_running; then
   echo "检测到本地camera或ESP32节点仍在运行，拒绝启动混合实例。" >&2
   echo "请先停止旧节点，并确认 pgrep -af 'camera_node|esp32_serial_node' 无输出。" >&2
   exit 1
 fi
 if [[ "$MODE" == "hardware" ]] && ! ip link show can0 2>/dev/null | grep -q "state UP"; then
   echo "can0 未处于 UP，拒绝启动真机输出" >&2; exit 1
+fi
+if [[ "$MODE" == "hardware" ]]; then
+  if [[ ! -r "$CAN_RT_STATUS_FILE" ]]; then
+    echo "CAN实时保护证据不存在，拒绝启动真机。" >&2
+    echo "请重新安装并启动 bangboo-can0.service。" >&2
+    exit 1
+  fi
+  CAN_USB_IRQ="$(awk -F= '$1 == "usb_irq" {print $2}' "$CAN_RT_STATUS_FILE")"
+  SLCAND_PID="$(awk -F= '$1 == "slcand_pid" {print $2}' "$CAN_RT_STATUS_FILE")"
+  STATUS_RT_CPU="$(awk -F= '$1 == "usb_irq_effective_cpu" {print $2}' "$CAN_RT_STATUS_FILE")"
+  [[ -n "$STATUS_RT_CPU" ]] || \
+    STATUS_RT_CPU="$(awk -F= '$1 == "usb_irq_affinity" {print $2}' "$CAN_RT_STATUS_FILE")"
+  LIVE_IRQ_CPU="$(awk -v irq="${CAN_USB_IRQ}:" -v count="$CPU_COUNT" '
+    $1 == irq {
+      selected = -1
+      maximum = -1
+      for (cpu = 0; cpu < count; ++cpu) {
+        value = $(cpu + 2) + 0
+        if (value > maximum) {maximum = value; selected = cpu}
+      }
+      print selected
+      exit
+    }
+  ' /proc/interrupts)"
+  LIVE_SLCAND_CPU="$(awk '/^Cpus_allowed_list:/ {print $2}' \
+    "/proc/$SLCAND_PID/status" 2>/dev/null || true)"
+  LIVE_SLCAND_COMM="$(tr -d '[:space:]' < "/proc/$SLCAND_PID/comm" 2>/dev/null || true)"
+  LIVE_SLCAND_SCHED="$(ps -o cls=,rtprio= -p "$SLCAND_PID" 2>/dev/null | awk 'NF {print $1 ":" $2}')"
+  if [[ "$STATUS_RT_CPU" != "$CAN_RT_CPU" || "$LIVE_IRQ_CPU" != "$CAN_RT_CPU" || \
+        "$LIVE_SLCAND_CPU" != "$CAN_RT_CPU" || "$LIVE_SLCAND_COMM" != "slcand" || \
+        "$LIVE_SLCAND_SCHED" != "FF:75" ]]; then
+    echo "CANable USB/SLCAN实时保护失效，拒绝启动真机。" >&2
+    echo "expected_cpu=$CAN_RT_CPU irq_cpu=$LIVE_IRQ_CPU slcand_cpu=$LIVE_SLCAND_CPU "\
+"slcand_comm=$LIVE_SLCAND_COMM slcand_sched=$LIVE_SLCAND_SCHED" >&2
+    exit 1
+  fi
+  cp "$CAN_RT_STATUS_FILE" "$ROOT/runtime/logs/can-realtime-transport.log"
 fi
 
 project_ros_process_pids() {
@@ -366,7 +430,7 @@ project_ros_process_pids() {
         ;;
     esac
     case "${executable##*/}" in
-      dm_motors_node|body_control_node|ear_servo_control_node|raspi_audio_node|camera_node|esp32_serial_node)
+      dm_motors_node|body_control_node|ear_servo_control_node|raspi_audio_node|camera_node|esp32_serial_node|hardware_metrics_collector.py|hardware_event_collector.py)
         pid="${proc#/proc/}"
         [[ "$pid" != "$$" ]] && printf '%s\n' "$pid"
         ;;
@@ -422,7 +486,9 @@ cleanup() {
   wait || true
   find "$ROOT/runtime/pids" -maxdepth 1 -type f -name '*.pid' -delete
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'echo "收到Ctrl+C，正在安全停止Bangboo。" >&2; exit 130' INT
+trap 'echo "收到终止信号，正在安全停止Bangboo。" >&2; exit 143' TERM
 echo $$ > "$ROOT/runtime/pids/launcher.pid"
 AUDIO_DEVICE="${BANGBOO_AUDIO_DEVICE:-hw:CARD=MAX98357A,DEV=0}"
 AUDIO_SERVICE_ACTIVE=false
@@ -434,11 +500,17 @@ fi
 if [[ "$MODE" == "hardware" ]]; then
   EAR_LATENCY_TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
   EAR_LATENCY_CSV="$ROOT/runtime/logs/ear-servo-full-latency-$EAR_LATENCY_TIMESTAMP.csv"
+  HARDWARE_EVENTS_DIR="$ROOT/runtime/logs/hardware-events-$EAR_LATENCY_TIMESTAMP"
   printf '%s\n' "$EAR_LATENCY_CSV" > \
     "$ROOT/runtime/logs/ear-servo-full-latency-latest.path"
   ln -sfn "${EAR_LATENCY_CSV##*/}" \
     "$ROOT/runtime/logs/ear-servo-full-latency-latest.csv"
   echo "耳朵真机时延记录已启用；正常停止后写入: $EAR_LATENCY_CSV"
+  printf '%s\n' "$HARDWARE_EVENTS_DIR" > \
+    "$ROOT/runtime/logs/hardware-events-latest.path"
+  ln -sfn "${HARDWARE_EVENTS_DIR##*/}" \
+    "$ROOT/runtime/logs/hardware-events-latest"
+  echo "低写盘硬件事件采集已启用；异常、摘要与事件CAN窗口将写入: $HARDWARE_EVENTS_DIR"
   echo "正在启动 ROS 2 discovery daemon。"
   if ! timeout "$ROS_DAEMON_START_TIMEOUT_SECONDS" ros2 daemon start \
       >"$ROOT/runtime/logs/ros-daemon.log" 2>&1; then
@@ -448,37 +520,69 @@ if [[ "$MODE" == "hardware" ]]; then
   fi
   ros2 launch bangboo_body sitting_bangboo_hardware.launch.py \
     audio_device:="$AUDIO_DEVICE" start_audio_node:="$START_AUDIO_NODE" \
+    can_realtime_cpu:="$CAN_RT_CPU" \
     start_camera_node:=false start_esp32_node:=false \
     ear_latency_recording_enabled:=true \
     ear_latency_csv_path:="$EAR_LATENCY_CSV" \
+    hardware_event_recording_enabled:=true \
+    hardware_event_output_dir:="$HARDWARE_EVENTS_DIR" \
     >"$ROOT/runtime/logs/ros.log" 2>&1 &
   echo $! > "$ROOT/runtime/pids/ros.pid"
 
   # Audit scheduling as soon as the hardware worker threads exist. Keep this
   # evidence even when a later motor/ear homing safety check rejects startup.
   RT_PRIORITY_LOG="$ROOT/runtime/logs/thread-priorities.log"
+  CAN_PROTECTION_LOG="$ROOT/runtime/logs/can-realtime-protection.log"
   RT_PRIORITY_READY=false
   for attempt in {1..50}; do
-    ps -eLo pid=,tid=,cls=,rtprio=,comm=,args= > "$RT_PRIORITY_LOG"
-    if awk '$3 == "FF" && $4 == 80 && $5 == "dm_can_rx" {found=1} END {exit !found}' \
+    ps -eLo pid=,tid=,psr=,cls=,rtprio=,comm=,args= > "$RT_PRIORITY_LOG"
+    DM_RX_PID="$(awk '$4 == "FF" && $5 == 80 && $6 == "dm_can_rx" {print $1; exit}' \
+      "$RT_PRIORITY_LOG")"
+    DM_RX_TID="$(awk '$4 == "FF" && $5 == 80 && $6 == "dm_can_rx" {print $2; exit}' \
+      "$RT_PRIORITY_LOG")"
+    DM_CONTROL_TID="$(awk '$4 == "FF" && $5 == 79 && $6 == "dm_control" {print $2; exit}' \
+      "$RT_PRIORITY_LOG")"
+    DM_RX_ALLOWED="$(awk '/^Cpus_allowed_list:/ {print $2}' \
+      "/proc/$DM_RX_PID/task/$DM_RX_TID/status" 2>/dev/null || true)"
+    DM_CONTROL_ALLOWED="$(awk '/^Cpus_allowed_list:/ {print $2}' \
+      "/proc/$DM_RX_PID/task/$DM_CONTROL_TID/status" 2>/dev/null || true)"
+    DM_LOCKED_KIB="$(awk '/^VmLck:/ {print $2}' \
+      "/proc/$DM_RX_PID/status" 2>/dev/null || true)"
+    if awk '$4 == "FF" && $5 == 80 && $6 == "dm_can_rx" {found=1} END {exit !found}' \
         "$RT_PRIORITY_LOG" && \
-       awk '$3 == "FF" && $4 == 70 && $5 == "dm_control" {found=1} END {exit !found}' \
+       awk '$4 == "FF" && $5 == 79 && $6 == "dm_control" {found=1} END {exit !found}' \
         "$RT_PRIORITY_LOG" && \
-       awk '$3 == "FF" && $4 == 60 && $5 == "ear_control" {found=1} END {exit !found}' \
+       awk '$4 == "FF" && $5 == 75 && $6 == "slcand" {found=1} END {exit !found}' \
         "$RT_PRIORITY_LOG" && \
-       awk '$3 == "RR" && $4 == 18 && $5 == "bangboo-audio" {found=1} END {exit !found}' \
-        "$RT_PRIORITY_LOG"; then
+       awk '$4 == "FF" && $5 == 60 && $6 == "ear_control" {found=1} END {exit !found}' \
+        "$RT_PRIORITY_LOG" && \
+       awk '$4 == "RR" && $5 == 18 && $6 == "bangboo-audio" {found=1} END {exit !found}' \
+        "$RT_PRIORITY_LOG" && \
+       [[ "$DM_RX_ALLOWED" == "$CAN_RT_CPU" ]] && \
+       [[ "$DM_CONTROL_ALLOWED" == "$CAN_RT_CPU" ]] && \
+       [[ "${DM_LOCKED_KIB:-0}" -gt 0 ]]; then
       RT_PRIORITY_READY=true
       break
     fi
     sleep 0.1
   done
-  grep -E 'dm_can_rx|dm_control|ear_control|bangboo-audio' \
+  grep -E 'dm_can_rx|dm_control|slcand|ear_control|bangboo-audio' \
     "$RT_PRIORITY_LOG" > "$ROOT/runtime/logs/realtime-threads.log" || true
+  {
+    cat "$ROOT/runtime/logs/can-realtime-transport.log"
+    echo "dm_pid=$DM_RX_PID"
+    echo "dm_rx_tid=$DM_RX_TID"
+    echo "dm_rx_allowed_cpu=$DM_RX_ALLOWED"
+    echo "dm_control_tid=$DM_CONTROL_TID"
+    echo "dm_control_allowed_cpu=$DM_CONTROL_ALLOWED"
+    echo "dm_locked_kib=${DM_LOCKED_KIB:-0}"
+  } > "$CAN_PROTECTION_LOG"
   if [[ "$RT_PRIORITY_READY" != true ]]; then
-    echo "实时线程优先级未达到 FIFO80/70/60、RR18；拒绝继续真机运行。" >&2
+    echo "CAN实时保护未达到 RX FIFO80、TX FIFO79、slcand FIFO75、"\
+"CPU$CAN_RT_CPU专用及内存锁定；拒绝继续真机运行。" >&2
     echo "线程审计: $RT_PRIORITY_LOG" >&2
     cat "$ROOT/runtime/logs/realtime-threads.log" >&2
+    cat "$CAN_PROTECTION_LOG" >&2
     exit 1
   fi
 fi
@@ -500,6 +604,8 @@ echo $! > "$ROOT/runtime/pids/simulation.pid"
 start_expression_browser
 
 STARTUP_READY=false
+CURRENT_NODES=""
+echo "正在进行启动自检：等待Agent健康、ROS节点以及身体/耳朵归中。"
 for attempt in {1..400}; do
   [[ -f "$ROOT/runtime/pids/agent.pid" ]] || break
   [[ -f "$ROOT/runtime/pids/simulation.pid" ]] || break
@@ -518,12 +624,12 @@ for attempt in {1..400}; do
     fi
     CURRENT_NODES="$(timeout "$ROS_NODE_LIST_TIMEOUT_SECONDS" ros2 node list \
       2>"$ROOT/runtime/logs/ros-node-list-error.log" || true)"
+    printf '%s\n' "$CURRENT_NODES" > "$ROOT/runtime/logs/ros-node-list.log"
     if grep -qx /dm_motors_node <<<"$CURRENT_NODES" && \
        grep -qx /ear_servo_control_node <<<"$CURRENT_NODES" && \
        grep -qx /body_control_node <<<"$CURRENT_NODES" && \
        grep -qx /bangboo_agent_physical_output <<<"$CURRENT_NODES" && \
-       ! grep -qx /camera_node <<<"$CURRENT_NODES" && \
-       ! grep -qx /esp32_serial_node <<<"$CURRENT_NODES" && \
+       ! local_sensor_processes_running && \
        grep -Fq 'startup neutral actually reached and settled' \
          "$ROOT/runtime/logs/ros.log" && \
        grep -Fq 'synchronized ear neutral settled' \
@@ -542,6 +648,10 @@ if [[ "$STARTUP_READY" != true ]]; then
     if [[ -s "$ROOT/runtime/logs/ros-node-list-error.log" ]]; then
       echo "最后一次 ROS 节点查询错误：" >&2
       tail -n 20 "$ROOT/runtime/logs/ros-node-list-error.log" >&2
+    fi
+    if [[ -s "$ROOT/runtime/logs/ros-node-list.log" ]]; then
+      echo "最后一次 ROS 节点快照：" >&2
+      cat "$ROOT/runtime/logs/ros-node-list.log" >&2
     fi
   fi
   exit 1
@@ -571,6 +681,8 @@ else
 fi
 if [[ "$MODE" == "hardware" ]]; then
   echo "触觉输入: 树莓派 BCM GPIO（头部右侧为 GPIO27）"
+  echo "CAN实时保护: RX FIFO80 / TX FIFO79 / slcand FIFO75 / CPU$CAN_RT_CPU专用 / 内存锁定"
+  echo "CAN实时审计: $ROOT/runtime/logs/can-realtime-protection.log"
   echo "耳朵时延CSV（执行 ./stop_all.sh 后落盘）: $EAR_LATENCY_CSV"
   echo "耳朵时延CSV固定入口: $ROOT/runtime/logs/ear-servo-full-latency-latest.csv"
   echo "实时线程审计: $ROOT/runtime/logs/realtime-threads.log"

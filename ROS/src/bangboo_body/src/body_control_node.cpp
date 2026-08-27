@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -62,6 +63,8 @@ struct AxisState
   double velocity{0.0};
   double torque{0.0};
   double feedback_hz{0.0};
+  double last_feedback_interval_seconds{std::numeric_limits<double>::infinity()};
+  uint64_t feedback_sample_count{0};
   double mit_position{0.0};
   double neutral_position{0.0};
   double mit_position_min{-0.7};
@@ -85,6 +88,14 @@ struct AxisState
   rclcpp::Time last_enable_time{0, 0, RCL_ROS_TIME};
   int enable_attempts{0};
   bool offline_reported{false};
+};
+
+enum class OfflineRecoveryPhase : uint8_t
+{
+  IDLE,
+  WAITING_TO_PROBE,
+  STABILIZING,
+  REENABLING,
 };
 
 std::string shell_quote(const std::string & text)
@@ -123,6 +134,12 @@ public:
     offline_timeout_ms_ = declare_parameter<int>("offline_timeout_ms", 1000);
     disable_period_ms_ = declare_parameter<int>("disable_period_ms", 10);
     recovery_min_hz_ = declare_parameter<double>("recovery_min_hz", 80.0);
+    recovery_stable_seconds_ = std::max(1.0, declare_parameter<double>(
+      "recovery_stable_seconds", 1.0));
+    recovery_max_feedback_gap_ms_ = std::max(10, static_cast<int>(declare_parameter<int>(
+      "recovery_max_feedback_gap_ms", 50)));
+    recovery_probe_delay_ms_ = std::max(10, static_cast<int>(declare_parameter<int>(
+      "recovery_probe_delay_ms", 100)));
     print_period_ms_ = declare_parameter<int>("print_period_ms", 100);
     takeover_hold_seconds_ = std::max(0.0, declare_parameter<double>(
         "agent_takeover_hold_seconds", 0.5));
@@ -230,7 +247,8 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "body control ready. test_topic=%s external_topic=%s offline_timeout=%.1fs "
-      "enable_retry=%.1fs recovery_min_hz=%.1f yaw=0x%03X roll=0x%03X "
+      "enable_retry=%.1fs recovery_min_hz=%.1f recovery_stable=%.1fs "
+      "recovery_max_gap=%dms yaw=0x%03X roll=0x%03X "
       "pitch=0x%03X takeover_hold=%.2fs transition=%.2fs "
       "yaw_max_velocity=%.2frad/s yaw_max_acceleration=%.2frad/s^2 "
       "startup_timeout=%.2fs startup_tolerance_yaw=%.3frad "
@@ -238,6 +256,7 @@ public:
       test_control_topic_.c_str(), external_target_topic_.c_str(),
       static_cast<double>(offline_timeout_ms_) / 1000.0,
       static_cast<double>(enable_retry_period_ms_) / 1000.0, recovery_min_hz_,
+      recovery_stable_seconds_, recovery_max_feedback_gap_ms_,
       axes_[0].motor_can_id, axes_[1].motor_can_id, axes_[2].motor_can_id,
       takeover_hold_seconds_, takeover_transition_seconds_, axes_[0].max_target_velocity,
       axes_[0].max_target_acceleration,
@@ -371,14 +390,19 @@ private:
         if (axis.has_feedback && axis.last_feedback_time.nanoseconds() > 0) {
           const auto dt = (stamp - axis.last_feedback_time).seconds();
           if (dt > 1e-6) {
+            axis.last_feedback_interval_seconds = dt;
             const auto instant_hz = 1.0 / dt;
             axis.feedback_hz = axis.feedback_hz <= 0.0 ? instant_hz :
               axis.feedback_hz * 0.8 + instant_hz * 0.2;
+          } else {
+            axis.last_feedback_interval_seconds =
+              std::numeric_limits<double>::infinity();
           }
         }
         axis.previous_feedback_time = axis.last_feedback_time;
         axis.last_feedback_time = stamp;
         axis.has_feedback = true;
+        ++axis.feedback_sample_count;
       }
       axis.online = message.online[index];
       axis.state = message.state[index];
@@ -417,6 +441,16 @@ private:
     pose.pitch = joint_position(2);
     pose.roll = joint_position(1);
     pose.yaw = joint_position(0);
+    pose.tracking_target_valid = startup_alignment_complete_ && agent_follow_active_ &&
+      has_agent_target_ && mit_control_enabled_ && motion_authorized_ &&
+      !safety_latched_ && control_started_;
+    const auto joint_target = [this](size_t index) {
+        const auto & axis = axes_[index];
+        return -(limited_mit_position(axis) - axis.neutral_position) * axis.position_sign;
+      };
+    pose.target_pitch = joint_target(2);
+    pose.target_roll = joint_target(1);
+    pose.target_yaw = joint_target(0);
     pose.pitch_velocity = joint_velocity(2);
     pose.roll_velocity = joint_velocity(1);
     pose.yaw_velocity = joint_velocity(0);
@@ -491,13 +525,36 @@ private:
     return true;
   }
 
-  bool all_axes_recovered() const
+  bool all_axes_recovery_feedback_fresh() const
   {
+    const auto current_time = now();
+    const double maximum_gap_seconds =
+      static_cast<double>(recovery_max_feedback_gap_ms_) / 1000.0;
     for (const auto & axis : axes_) {
       if (!axis.active) {
         continue;
       }
-      if (!axis.online || axis.feedback_hz < recovery_min_hz_) {
+      if (!axis.has_feedback || axis.last_feedback_time.nanoseconds() <= 0 ||
+        (current_time - axis.last_feedback_time).seconds() > maximum_gap_seconds ||
+        !std::isfinite(axis.last_feedback_interval_seconds) ||
+        axis.last_feedback_interval_seconds > maximum_gap_seconds)
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool all_axes_reenabled_after_command() const
+  {
+    if (recovery_enable_sent_at_.nanoseconds() <= 0) {
+      return false;
+    }
+    for (const auto & axis : axes_) {
+      if (!axis.active) {
+        continue;
+      }
+      if (axis.state != 1 || axis.last_feedback_time <= recovery_enable_sent_at_) {
         return false;
       }
     }
@@ -692,15 +749,14 @@ private:
       message << axis.name << " target=" << axis.neutral_position <<
         "rad position=" << axis.position << "rad error=" <<
         (axis.neutral_position - axis.position) << "rad velocity=" <<
-        axis.velocity << "rad/s; ";
+        axis.velocity << "rad/s state=" << axis.state << "; ";
     }
     return message.str();
   }
 
-  void latch_startup_alignment_fault()
+  void latch_startup_alignment_fault(const std::string & reason)
   {
-    tracking_error_fault_message_ = "startup alignment timeout: " +
-      startup_alignment_diagnostics();
+    tracking_error_fault_message_ = reason;
     tracking_error_fault_latched_ = true;
     safety_latched_ = true;
     safety_disable_sent_ = false;
@@ -808,16 +864,188 @@ private:
     }
   }
 
-  void clear_safety_if_recovered()
+  const char * offline_recovery_phase_name() const
   {
-    if (!safety_latched_ || tracking_error_fault_latched_ || !all_axes_recovered()) {
+    switch (offline_recovery_phase_) {
+      case OfflineRecoveryPhase::IDLE:
+        return "IDLE";
+      case OfflineRecoveryPhase::WAITING_TO_PROBE:
+        return "WAITING_TO_PROBE";
+      case OfflineRecoveryPhase::STABILIZING:
+        return "STABILIZING";
+      case OfflineRecoveryPhase::REENABLING:
+        return "REENABLING";
+    }
+    return "UNKNOWN";
+  }
+
+  void reset_recovery_stability_window()
+  {
+    recovery_stability_active_ = false;
+    for (size_t index = 0; index < axes_.size(); ++index) {
+      recovery_stability_start_samples_[index] = axes_[index].feedback_sample_count;
+    }
+  }
+
+  void begin_offline_protection()
+  {
+    if (tracking_error_fault_latched_ ||
+      offline_recovery_phase_ != OfflineRecoveryPhase::IDLE)
+    {
       return;
     }
+    offline_reenable_requested_ = activation_requested_ || control_started_;
+    safety_latched_ = true;
+    motion_authorized_ = false;
+    pending_mit_enable_ = false;
+    reset_startup_sequence();
+    reset_feedforward();
+    publish_motor_control(msg::BodyMotorControl::DISABLE, 0x07);
+    safety_disable_sent_ = true;
+    offline_disable_sent_at_ = std::chrono::steady_clock::now();
+    recovery_enable_sent_at_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    offline_recovery_phase_ = OfflineRecoveryPhase::WAITING_TO_PROBE;
+    reset_recovery_stability_window();
+    RCLCPP_ERROR(
+      get_logger(),
+      "offline protection sent DISABLE to all axes; wait %dms before zero-gain probing, "
+      "then require %.1fs continuous feedback before explicit re-enable",
+      recovery_probe_delay_ms_, recovery_stable_seconds_);
+  }
+
+  void restart_offline_recovery(const std::string & reason)
+  {
+    safety_latched_ = true;
+    motion_authorized_ = false;
+    pending_mit_enable_ = false;
+    reset_startup_sequence();
+    reset_feedforward();
+    publish_motor_control(msg::BodyMotorControl::DISABLE, 0x07);
+    safety_disable_sent_ = true;
+    offline_disable_sent_at_ = std::chrono::steady_clock::now();
+    recovery_enable_sent_at_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    offline_recovery_phase_ = OfflineRecoveryPhase::WAITING_TO_PROBE;
+    reset_recovery_stability_window();
+    RCLCPP_ERROR(
+      get_logger(), "offline recovery restarted and all axes disabled: %s", reason.c_str());
+  }
+
+  void process_offline_recovery()
+  {
+    if (tracking_error_fault_latched_ ||
+      offline_recovery_phase_ == OfflineRecoveryPhase::IDLE)
+    {
+      return;
+    }
+
+    const auto steady_now = std::chrono::steady_clock::now();
+    if (offline_recovery_phase_ == OfflineRecoveryPhase::WAITING_TO_PROBE) {
+      const double elapsed = std::chrono::duration<double>(
+        steady_now - offline_disable_sent_at_).count();
+      if (elapsed < static_cast<double>(recovery_probe_delay_ms_) / 1000.0) {
+        return;
+      }
+      // A disabled DM motor only returns feedback while it receives MIT frames.
+      // Zero gain, zero velocity and zero torque resumes observation without torque output.
+      publish_zero_mit_command();
+      offline_recovery_phase_ = OfflineRecoveryPhase::STABILIZING;
+      reset_recovery_stability_window();
+      RCLCPP_WARN(
+        get_logger(),
+        "offline recovery zero-gain probing started; motor torque remains disabled");
+      return;
+    }
+
+    if (offline_recovery_phase_ == OfflineRecoveryPhase::STABILIZING) {
+      if (!all_axes_recovery_feedback_fresh()) {
+        reset_recovery_stability_window();
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "offline recovery waiting for continuous feedback; maximum allowed gap=%dms",
+          recovery_max_feedback_gap_ms_);
+        return;
+      }
+      if (!recovery_stability_active_) {
+        recovery_stability_active_ = true;
+        recovery_stability_started_at_ = steady_now;
+        for (size_t index = 0; index < axes_.size(); ++index) {
+          recovery_stability_start_samples_[index] = axes_[index].feedback_sample_count;
+        }
+        RCLCPP_WARN(
+          get_logger(), "offline recovery stability window started; require %.1fs at %.1fHz",
+          recovery_stable_seconds_, recovery_min_hz_);
+        return;
+      }
+
+      const double stable_elapsed = std::chrono::duration<double>(
+        steady_now - recovery_stability_started_at_).count();
+      if (stable_elapsed < recovery_stable_seconds_) {
+        return;
+      }
+      double minimum_observed_hz = std::numeric_limits<double>::infinity();
+      for (size_t index = 0; index < axes_.size(); ++index) {
+        if (!axes_[index].active) {
+          continue;
+        }
+        const auto samples = axes_[index].feedback_sample_count -
+          recovery_stability_start_samples_[index];
+        minimum_observed_hz = std::min(
+          minimum_observed_hz, static_cast<double>(samples) / stable_elapsed);
+      }
+      if (!std::isfinite(minimum_observed_hz) || minimum_observed_hz < recovery_min_hz_) {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "offline recovery feedback rate is not stable yet: minimum=%.1fHz required=%.1fHz",
+          minimum_observed_hz, recovery_min_hz_);
+        return;
+      }
+
+      if (!offline_reenable_requested_) {
+        safety_latched_ = false;
+        safety_disable_sent_ = false;
+        offline_recovery_phase_ = OfflineRecoveryPhase::IDLE;
+        reset_recovery_stability_window();
+        RCLCPP_WARN(
+          get_logger(),
+          "offline feedback recovered but no motion activation was pending; remain disabled");
+        return;
+      }
+
+      recovery_enable_sent_at_ = now();
+      publish_motor_control(msg::BodyMotorControl::ENABLE, 0x07);
+      for (auto & axis : axes_) {
+        if (!axis.active) {
+          continue;
+        }
+        axis.last_enable_time = recovery_enable_sent_at_;
+        axis.enable_attempts = 1;
+      }
+      offline_recovery_phase_ = OfflineRecoveryPhase::REENABLING;
+      RCLCPP_WARN(
+        get_logger(),
+        "offline feedback stable for %.3fs at minimum %.1fHz; explicitly sent ENABLE to all axes",
+        stable_elapsed, minimum_observed_hz);
+      return;
+    }
+
+    if (!all_axes_recovery_feedback_fresh()) {
+      restart_offline_recovery("feedback became unstable while waiting for state==1");
+      return;
+    }
+    if (!all_axes_reenabled_after_command()) {
+      send_enable_for_disabled_axes();
+      return;
+    }
+
     safety_latched_ = false;
     safety_disable_sent_ = false;
+    offline_recovery_phase_ = OfflineRecoveryPhase::IDLE;
+    reset_recovery_stability_window();
     reset_startup_sequence();
-    RCLCPP_WARN(get_logger(), "all axes recovered above %.1f Hz; leave offline protection",
-        recovery_min_hz_);
+    RCLCPP_WARN(
+      get_logger(),
+      "explicit re-enable confirmed by fresh feedback: all axes state==1; "
+      "startup alignment may begin");
   }
 
   bool enable_retry_due(const AxisState & axis, const rclcpp::Time & now_time) const
@@ -851,12 +1079,14 @@ private:
 
   void start_control_when_ready()
   {
-    clear_safety_if_recovered();
+    if (offline_recovery_phase_ != OfflineRecoveryPhase::IDLE) {
+      return;
+    }
     if (safety_latched_ || control_started_) {
       return;
     }
     if (any_axis_offline()) {
-      safety_latched_ = true;
+      begin_offline_protection();
       return;
     }
     if (!all_axes_online()) {
@@ -957,6 +1187,12 @@ private:
       reset_tracking_error_monitor();
       return;
     }
+    if (!startup_alignment_complete_ && !all_axes_enabled()) {
+      latch_startup_alignment_fault(
+        "startup alignment aborted because an axis is not enabled: " +
+        startup_alignment_diagnostics());
+      return;
+    }
     const auto now_time = now();
     const double elapsed = (now_time - takeover_start_time_).seconds();
     if (takeover_in_progress_) {
@@ -1030,7 +1266,8 @@ private:
                 "startup neutral actually reached and settled; enable slew-limited Agent "
                 "standby tracking");
             } else if (alignment_timed_out) {
-              latch_startup_alignment_fault();
+              latch_startup_alignment_fault(
+                "startup alignment timeout: " + startup_alignment_diagnostics());
               return;
             } else {
               RCLCPP_WARN_THROTTLE(
@@ -1337,24 +1574,18 @@ private:
 
   void enforce_offline_disable()
   {
-    if (any_axis_offline()) {
-      safety_latched_ = true;
-    }
-    if (!safety_latched_ || safety_disable_sent_) {
+    const bool any_offline = any_axis_offline();
+    if (tracking_error_fault_latched_) {
       return;
     }
-    publish_motor_control(msg::BodyMotorControl::DISABLE, 0x07);
-    safety_disable_sent_ = true;
+    if (any_offline && offline_recovery_phase_ == OfflineRecoveryPhase::IDLE) {
+      begin_offline_protection();
+    }
+    process_offline_recovery();
   }
 
   void write_feedback_snapshot()
   {
-    if (any_axis_offline()) {
-      safety_latched_ = true;
-    } else {
-      clear_safety_if_recovered();
-    }
-
     feedback_log_ << std::fixed << std::setprecision(4);
     if (tracking_error_fault_latched_) {
       feedback_log_ << "ERROR: TRACKING_ERROR safety_disable=active fault=\"" <<
@@ -1368,6 +1599,7 @@ private:
     } else {
       feedback_log_ << (mit_control_enabled_ ? "MIT " : "STOP ");
     }
+    feedback_log_ << "recovery_phase=" << offline_recovery_phase_name() << " ";
 
     if (!control_started_) {
       feedback_log_ << "startup_phase=WAIT_READY ";
@@ -1443,6 +1675,16 @@ private:
   bool motion_authorized_{false};
   int disable_period_ms_{10};
   double recovery_min_hz_{80.0};
+  double recovery_stable_seconds_{1.0};
+  int recovery_max_feedback_gap_ms_{50};
+  int recovery_probe_delay_ms_{100};
+  OfflineRecoveryPhase offline_recovery_phase_{OfflineRecoveryPhase::IDLE};
+  bool offline_reenable_requested_{false};
+  bool recovery_stability_active_{false};
+  std::chrono::steady_clock::time_point offline_disable_sent_at_{};
+  std::chrono::steady_clock::time_point recovery_stability_started_at_{};
+  std::array<uint64_t, 3> recovery_stability_start_samples_{};
+  rclcpp::Time recovery_enable_sent_at_{0, 0, RCL_ROS_TIME};
   int print_period_ms_{100};
   double takeover_hold_seconds_{0.5};
   double takeover_transition_seconds_{3.0};

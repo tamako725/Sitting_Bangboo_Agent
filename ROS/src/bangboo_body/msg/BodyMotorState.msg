@@ -12,3 +12,13 @@ uint64 can_tx_count
 uint64 can_rx_count
 uint64 can_tx_drop_count
 uint64 can_error_count
+uint64 can_rx_overflow_count
+uint64 state_snapshot_drop_count
+uint64 command_snapshot_drop_count
+uint64 control_cycle_overrun_count
+uint64 control_max_lateness_ns
+uint64 control_max_execution_ns
+uint64[3] feedback_max_gap_ns
+uint64[3] feedback_gap_over_50ms_count
+uint64[3] feedback_gap_over_100ms_count
+uint64[3] feedback_processing_max_delay_ns

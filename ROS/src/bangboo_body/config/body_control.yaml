@@ -20,6 +20,12 @@ body_control_node:
     offline_timeout_ms: 3000
     disable_period_ms: 10
     recovery_min_hz: 80.0
+    # After an offline DISABLE, observe fresh zero-gain feedback continuously
+    # before explicitly re-enabling. The node enforces at least 1.0 second.
+    recovery_stable_seconds: 1.0
+    recovery_max_feedback_gap_ms: 50
+    # Leave enough time for the DISABLE command to take effect before zero-gain probing.
+    recovery_probe_delay_ms: 100
     print_period_ms: 100
     # Bumpless Agent takeover: hold measured positions first, then use a minimum-jerk move.
     # Later Agent targets remain protected by a per-axis slew-rate limit.
@@ -148,9 +154,18 @@ dm_motors_node:
   ros__parameters:
     can_interface: can0
     control_rate_hz: 150.0
+    # CAN feedback owns the highest application realtime priority permitted by
+    # deployment (80). TX/control stays immediately below it and above ears/audio.
     can_rx_fifo_priority: 80
-    control_fifo_priority: 70
+    control_fifo_priority: 79
+    # RP1/xHCI delivers the CANable USB IRQ on CPU0; keep the complete CAN path there.
+    realtime_cpu: 0
+    # Fail DM-node startup if current/future memory cannot be locked.
+    lock_memory: true
     socket_buffer_bytes: 1048576
+    # Highest SO_PRIORITY available without CAP_NET_ADMIN. With the current
+    # pfifo_fast qdisc, priorities 6 and 7 both map to the highest transmit band.
+    socket_priority: 6
     command_topic: /body_motors/command
     control_topic: /body_motors/control
     state_topic: /body_motors/state

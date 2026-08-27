@@ -156,6 +156,7 @@ struct ControlCycleTiming
 struct EarStatusSnapshot
 {
   int64_t steady_timestamp_ns{0};
+  uint64_t feedback_sequence{0};
   std::string mode;
   std::string last_error;
   std::array<ServoState, 4> states{};
@@ -646,9 +647,9 @@ public:
     agent_target_amplitude_scale_ = std::clamp(declare_parameter<double>(
       "agent_target_amplitude_scale", 1.0), 0.1, 2.0);
     setpoint_velocity_limit_enabled_ = declare_parameter<bool>(
-      "setpoint_velocity_limit_enabled", true);
+      "setpoint_velocity_limit_enabled", false);
     setpoint_acceleration_limit_enabled_ = declare_parameter<bool>(
-      "setpoint_acceleration_limit_enabled", true);
+      "setpoint_acceleration_limit_enabled", false);
     max_setpoint_velocity_deg_s_ = std::max(1.0,
       declare_parameter<double>("max_setpoint_velocity_deg_s", 120.0));
     max_setpoint_acceleration_deg_s2_ = std::max(1.0,
@@ -941,6 +942,7 @@ private:
   {
     const auto states = read_all();
     states_ = states;
+    ++feedback_sequence_;
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       setpoints_[i].angle_deg = clamp(states[i].angle_deg, axes_[i].min_deg, axes_[i].max_deg);
       trajectory_start_[i] = setpoints_[i];
@@ -1394,9 +1396,32 @@ private:
     std::array<Setpoint, 4> output{};
     for (std::size_t i = 0; i < output.size(); ++i) {
       const double error = trajectory_goal_[i].angle_deg - setpoints_[i].angle_deg;
+      if (streaming_target_active_) {
+        // The Agent already publishes one constant-jerk q/v/a trajectory.
+        // Consume that state directly instead of applying a second position
+        // correction which would replace velocity at every target update.
+        // A short timestamp extrapolation covers the normal callback-to-loop
+        // handoff while preserving the authored 50 Hz stream rate.
+        const double maximum_extrapolation = std::min(
+          stream_correction_tau_seconds_,
+          1.0 / std::max(1.0, control_rate_hz_));
+        const double target_age = clamp(
+          std::chrono::duration<double>(now - last_target_at_).count(),
+          0.0, maximum_extrapolation);
+        double acceleration = trajectory_goal_[i].acceleration_deg_s2;
+        double velocity = trajectory_goal_[i].speed_deg_s +
+          acceleration * target_age;
+        if (setpoint_velocity_limit_enabled_) {
+          velocity = clamp(
+            velocity, -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_);
+        }
+        const double position = trajectory_goal_[i].angle_deg +
+          trajectory_goal_[i].speed_deg_s * target_age +
+          0.5 * acceleration * target_age * target_age;
+        output[i] = {position, velocity, acceleration};
+        continue;
+      }
       double desired_velocity =
-        streaming_target_active_ ?
-        trajectory_goal_[i].speed_deg_s + error / stream_correction_tau_seconds_ :
         error / duration;
       if (setpoint_velocity_limit_enabled_) {
         desired_velocity = clamp(
@@ -1725,6 +1750,7 @@ private:
       bus_->sync_write_words(kGoalCurrentAddress, goal_currents);
       timing.current_write_complete = std::chrono::steady_clock::now();
       states_ = states;
+      ++feedback_sequence_;
       setpoints_ = setpoints;
       currents_ = currents;
       current_limit_active_status_ = current_limit_active_;
@@ -1918,6 +1944,7 @@ private:
       bus_->open_port();
       states = read_all();
       states_ = states;
+      ++feedback_sequence_;
       currents_.fill(0);
       current_limit_active_status_.fill(false);
       for (std::size_t i = 0; i < axes_.size(); ++i) {
@@ -2063,6 +2090,7 @@ private:
               for (std::size_t i = 0; i < axes_.size(); ++i) {
                 trajectory_goal_[i].angle_deg = setpoints_[i].angle_deg;
                 trajectory_goal_[i].speed_deg_s = 0.0;
+                trajectory_goal_[i].acceleration_deg_s2 = 0.0;
               }
               streaming_target_active_ = true;
               stream_timeout_decelerating_ = true;
@@ -2251,7 +2279,8 @@ private:
   void accept_target(
     const std::array<double, 4> & values, double duration,
     const std::array<double, 4> & velocities = {}, bool streaming = false,
-    SteadyTimePoint received_at = SteadyTimePoint{})
+    SteadyTimePoint received_at = SteadyTimePoint{},
+    const std::array<double, 4> & accelerations = {})
   {
     if (fault_latched_.load()) {
       throw std::runtime_error("ear fault is latched; send reset before enabling torque");
@@ -2263,6 +2292,7 @@ private:
     }
     if (needs_arm) {
       states_ = states;
+      ++feedback_sequence_;
     }
     for (std::size_t i = 0; i < axes_.size(); ++i) {
       if (needs_arm) {
@@ -2280,6 +2310,11 @@ private:
         (setpoint_velocity_limit_enabled_ ? clamp(
           velocities[i], -max_setpoint_velocity_deg_s_, max_setpoint_velocity_deg_s_) :
         velocities[i]) : 0.0;
+      trajectory_goal_[i].acceleration_deg_s2 = streaming ?
+        (setpoint_acceleration_limit_enabled_ ? clamp(
+          accelerations[i],
+          -max_setpoint_acceleration_deg_s2_, max_setpoint_acceleration_deg_s2_) :
+        accelerations[i]) : 0.0;
     }
     const auto accepted_at = std::chrono::steady_clock::now();
     if (!streaming || needs_arm || startup_homing_.load()) {
@@ -2348,7 +2383,7 @@ private:
     }
     accept_target(
       command.positions, command.duration, command.velocities, command.streaming,
-      mailbox_command.received_at);
+      mailbox_command.received_at, command.accelerations);
     if (command.streaming) {
       last_stream_sequence_ = command.sequence;
       last_stream_source_timestamp_ns_ = command.source_timestamp_ns;
@@ -2370,6 +2405,7 @@ private:
     const auto states = read_all();
     clear_axis_protections();
     states_ = states;
+    ++feedback_sequence_;
     last_error_.clear();
     mode_ = "IDLE";
     fault_latched_.store(false);
@@ -2582,6 +2618,7 @@ private:
     EarStatusSnapshot snapshot;
     snapshot.steady_timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
+    snapshot.feedback_sequence = feedback_sequence_;
     snapshot.mode = mode_;
     snapshot.last_error = last_error_;
     snapshot.states = states_;
@@ -2720,6 +2757,7 @@ private:
       (snapshot.serial_recovery_hold ? "true" : "false") <<
       " startup_home_complete=" << (snapshot.startup_home_complete ? "true" : "false") <<
       " steady_timestamp_ns=" << snapshot.steady_timestamp_ns <<
+      " feedback_sequence=" << snapshot.feedback_sequence <<
       " stream_sequence=" << snapshot.stream_sequence <<
       " source_timestamp_ns=" << snapshot.source_timestamp_ns <<
       " action=" << snapshot.action << " phase=" << snapshot.phase <<
@@ -2735,6 +2773,9 @@ private:
           snapshot.setpoints[i].acceleration_deg_s2 <<
           " " << axes_[i].name << "_position=" << snapshot.states[i].angle_deg <<
           " " << axes_[i].name << "_current=" << snapshot.currents[i] <<
+          " " << axes_[i].name << "_command_current_ma=" << snapshot.currents[i] <<
+          " " << axes_[i].name << "_feedback_current_ma=" <<
+          snapshot.states[i].present_current <<
           " " << axes_[i].name << "_temperature_c=" << snapshot.states[i].temperature_c <<
           " " << axes_[i].name << "_current_limited=" <<
           (snapshot.current_limited[i] ? "true" : "false") <<
@@ -2835,8 +2876,8 @@ private:
   double agent_target_amplitude_scale_{1.0};
   double max_setpoint_velocity_deg_s_{120.0};
   double max_setpoint_acceleration_deg_s2_{600.0};
-  bool setpoint_velocity_limit_enabled_{true};
-  bool setpoint_acceleration_limit_enabled_{true};
+  bool setpoint_velocity_limit_enabled_{false};
+  bool setpoint_acceleration_limit_enabled_{false};
   double stream_correction_tau_seconds_{0.05};
   double limit_margin_deg_{3.0};
   int position_slack_{0};
@@ -2967,6 +3008,7 @@ private:
   bool stream_timeout_decelerating_{false};
   bool stream_sequence_received_{false};
   uint64_t last_stream_sequence_{0};
+  uint64_t feedback_sequence_{0};
   uint64_t last_stream_source_timestamp_ns_{0};
   std::string last_stream_action_{"NONE"};
   std::string last_stream_phase_{"none"};

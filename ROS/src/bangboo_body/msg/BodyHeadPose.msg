@@ -2,9 +2,13 @@ std_msgs/Header header
 uint64 sequence
 uint64 monotonic_ns
 bool valid
+bool tracking_target_valid
 float64 pitch
 float64 roll
 float64 yaw
+float64 target_pitch
+float64 target_roll
+float64 target_yaw
 float64 pitch_velocity
 float64 roll_velocity
 float64 yaw_velocity

@@ -27,8 +27,8 @@ from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS,
                                   validate_expression_mapping,
                                   validate_lottie_animation, validate_lottie_catalog)
 from bangboo_agent.output_service import (ActionAudioTrigger, EarSendIntervalMonitor,
-                                          EarTrajectoryLowPass, action_frame, ear_payload,
-                                          ear_stream_payload,
+                                          EarTrajectoryLowPass, action_frame,
+                                          ear_payload, ear_stream_payload,
                                           display_command, display_snapshot,
                                           gaze_command, load_audio_timing,
                                           physical_targets)
@@ -1056,6 +1056,8 @@ def test_ear_stream_has_independent_timing_monitor_and_transition():
     assert output["ear_velocity_limit_enabled"] is False
     assert output["ear_acceleration_limit_enabled"] is False
     assert output["ear_jerk_limit_enabled"] is False
+    assert output["ear_endpoint_smoothing_seconds"] == 0.40
+    assert output["ear_pitch_peak_smoothing_enabled"] is True
     assert output["ear_max_velocity_deg_s"] == 120.0
     assert output["ear_max_acceleration_deg_s2"] == 600.0
     assert ear_payload({
@@ -1091,34 +1093,42 @@ def test_ear_trajectory_filter_generates_one_consistent_q_v_a_state():
     axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
     zero = {axis: 0.0 for axis in axes}
     target_position = {axis: 10.0 for axis in axes}
-    # Mixed overlays may supply derivatives that are not physically
-    # compatible with their final position. The state filter must derive its
-    # own bounded velocity and acceleration from the position target.
+    # Mixed overlays may supply derivatives that are not physically compatible
+    # with their final position. The state filter must turn that moving target
+    # into one bounded, internally consistent q/v/a trajectory.
     incompatible_velocity = {axis: -900.0 for axis in axes}
     incompatible_acceleration = {axis: 2400.0 for axis in axes}
     trajectory_filter = EarTrajectoryLowPass(0.04, 120.0, 600.0)
     trajectory_filter.update(zero, zero, zero, 10.0)
-    previous_position, previous_velocity = dict(zero), dict(zero)
+    previous_position = dict(zero)
+    previous_velocity = dict(zero)
+    previous_acceleration = dict(zero)
     for step in range(1, 21):
         position, velocity, acceleration = trajectory_filter.update(
             target_position, incompatible_velocity, incompatible_acceleration,
             10.0 + step * 0.01,
         )
         for axis in axes:
+            jerk = (
+                acceleration[axis] - previous_acceleration[axis]
+            ) / 0.01
             assert math.isclose(
                 position[axis] - previous_position[axis],
-                0.5 * (previous_velocity[axis] + velocity[axis]) * 0.01,
+                previous_velocity[axis] * 0.01
+                + 0.5 * previous_acceleration[axis] * 0.01 ** 2
+                + jerk * 0.01 ** 3 / 6.0,
                 abs_tol=1e-10,
             )
             assert math.isclose(
-                acceleration[axis],
-                (velocity[axis] - previous_velocity[axis]) / 0.01,
+                velocity[axis] - previous_velocity[axis],
+                0.5 * (previous_acceleration[axis] + acceleration[axis]) * 0.01,
                 abs_tol=1e-10,
             )
             assert abs(velocity[axis]) <= 120.0
             assert abs(acceleration[axis]) <= 600.0 + 1e-9
         previous_position = position
         previous_velocity = velocity
+        previous_acceleration = acceleration
     bypassed = trajectory_filter.update(target_position, zero, zero, 10.21, bypass=True)
     assert bypassed[0] == target_position
     assert bypassed[1] == zero
@@ -1135,10 +1145,34 @@ def test_ear_trajectory_low_pass_limits_derivatives_before_publication():
     _, velocity, acceleration = trajectory_filter.update(
         target, excessive_velocity, excessive_acceleration, 10.01
     )
-    assert all(math.isclose(value, 6.0, abs_tol=1e-9) for value in velocity.values())
+    assert all(0.0 < value <= 120.0 for value in velocity.values())
     assert all(
-        math.isclose(value, 600.0, abs_tol=1e-9)
+        0.0 < value <= 600.0
         for value in acceleration.values()
+    )
+
+
+def test_ear_trajectory_low_pass_bridges_runtime_target_reversal_without_velocity_jump():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    zero = {axis: 0.0 for axis in axes}
+    positive = {axis: 10.0 for axis in axes}
+    negative = {axis: -10.0 for axis in axes}
+    trajectory_filter = EarTrajectoryLowPass(0.04)
+    trajectory_filter.update(zero, zero, zero, 10.0)
+    _, velocity_before, acceleration_before = trajectory_filter.update(
+        positive, zero, zero, 10.01
+    )
+    _, velocity_after, acceleration_after = trajectory_filter.update(
+        negative, zero, zero, 10.02
+    )
+
+    # A target reversal changes jerk/acceleration first.  Velocity keeps its
+    # previous direction for this segment instead of being replaced instantly.
+    assert all(value > 0.0 for value in velocity_before.values())
+    assert all(value > 0.0 for value in velocity_after.values())
+    assert all(
+        acceleration_after[axis] < acceleration_before[axis]
+        for axis in axes
     )
 
 

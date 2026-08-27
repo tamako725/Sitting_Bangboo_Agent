@@ -33,7 +33,8 @@ install -o root -g root -m 0644 \
   "$SCRIPT_DIR/bangboo-autostart.service" /etc/systemd/system/bangboo-autostart.service
 install -o root -g root -m 0644 \
   "$SCRIPT_DIR/99-bangboo-realtime.conf" /etc/security/limits.d/99-bangboo-realtime.conf
-chmod 0755 "$SCRIPT_DIR/bangboo_boot_preflight.sh" "$PROJECT_ROOT/start_all.sh" \
+chmod 0755 "$SCRIPT_DIR/bangboo_boot_preflight.sh" \
+  "$SCRIPT_DIR/configure_can_realtime.sh" "$PROJECT_ROOT/start_all.sh" \
   "$PROJECT_ROOT/stop_all.sh"
 
 loginctl enable-linger onana
@@ -48,7 +49,8 @@ if [[ "$START_NOW" == true ]]; then
 fi
 
 echo "Bangboo开机自启已安装。"
-echo "实时权限: rtprio=80；手动启动需注销并重新登录后生效。"
+echo "实时保护: CAN RX/TX=FIFO 80/79、slcand=FIFO 75；跟随CANable USB IRQ使用CPU0，普通负载隔离到CPU1-3。"
+echo "手动启动需注销并重新登录后使rtprio/memlock限制生效。"
 echo "状态: systemctl status bangboo-can0.service bangboo-autostart.service"
 echo "日志: journalctl -u bangboo-can0.service -u bangboo-autostart.service -f"
 echo "停止: sudo systemctl stop bangboo-autostart.service"

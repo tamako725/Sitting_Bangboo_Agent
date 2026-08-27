@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections import deque
 from collections.abc import Mapping
 
-from ..ipc import put_latest
+from ..ipc import drain_latest, put_latest
 
 
 TOUCH_AREAS = (
@@ -23,6 +24,287 @@ DEFAULT_GPIO_AREAS = {
 }
 
 
+class NeckTrackingErrorDetector:
+    """Detect repeated external pitch shaking from a fixed rolling window."""
+
+    ERROR_AXIS = "pitch"
+
+    def __init__(self, config: Mapping[str, object] | None = None):
+        config = config or {}
+        self.enabled = bool(config.get("enabled", False))
+        self.enter_degrees = float(config.get("enter_degrees", 4.0))
+        self.exit_degrees = float(config.get("exit_degrees", 3.0))
+        self.window_seconds = float(config.get("window_seconds", 1.0))
+        self.activation_seconds = float(config.get("activation_seconds", 0.4))
+        self.minimum_direction_reversals = int(
+            config.get("minimum_direction_reversals", 2)
+        )
+        self.reversal_excursion_degrees = float(
+            config.get("reversal_excursion_degrees", 1.0)
+        )
+        self.feedback_ttl_seconds = float(
+            config.get("feedback_ttl_seconds", 0.2)
+        )
+        if not math.isfinite(self.enter_degrees) or self.enter_degrees <= 0.0:
+            raise ValueError("neck tracking error enter_degrees must be positive")
+        if (
+            not math.isfinite(self.exit_degrees)
+            or self.exit_degrees < 0.0
+            or self.exit_degrees >= self.enter_degrees
+        ):
+            raise ValueError(
+                "neck tracking error exit_degrees must be non-negative and below enter_degrees"
+            )
+        if (
+            not math.isfinite(self.feedback_ttl_seconds)
+            or self.feedback_ttl_seconds <= 0.0
+        ):
+            raise ValueError("neck tracking error feedback_ttl_seconds must be positive")
+        if not math.isfinite(self.activation_seconds) or self.activation_seconds <= 0.0:
+            raise ValueError("neck tracking error activation_seconds must be positive")
+        if not math.isfinite(self.window_seconds) or self.window_seconds <= 0.0:
+            raise ValueError("neck tracking error window_seconds must be positive")
+        if self.minimum_direction_reversals < 1:
+            raise ValueError(
+                "neck tracking error minimum_direction_reversals must be positive"
+            )
+        if (
+            not math.isfinite(self.reversal_excursion_degrees)
+            or self.reversal_excursion_degrees <= 0.0
+        ):
+            raise ValueError(
+                "neck tracking error reversal_excursion_degrees must be positive"
+            )
+        self.active = False
+        self.trigger_count = 0
+        self._condition_since: float | None = None
+        self._sampling_started_at: float | None = None
+        self._error_samples: deque[tuple[float, float]] = deque()
+
+    def _reset_detection(self) -> None:
+        self.active = False
+        self._condition_since = None
+        self._sampling_started_at = None
+        self._error_samples.clear()
+
+    def _append_error_sample(self, now: float, error_degrees: float) -> None:
+        if self._sampling_started_at is None:
+            self._sampling_started_at = now
+        self._error_samples.append((now, error_degrees))
+        cutoff = now - self.window_seconds
+        # Retain one sample immediately before the rolling-window boundary so
+        # its value can cover the first partial interval in the time average.
+        while (
+            len(self._error_samples) >= 2
+            and self._error_samples[1][0] <= cutoff
+        ):
+            self._error_samples.popleft()
+
+    def _window_metrics(self, now: float) -> tuple[float, float, int]:
+        if not self._error_samples or self._sampling_started_at is None:
+            return 0.0, 0.0, 0
+        coverage = min(
+            self.window_seconds,
+            max(0.0, now - self._sampling_started_at),
+        )
+        if coverage <= 0.0:
+            return abs(self._error_samples[-1][1]), 0.0, 0
+        window_start = now - coverage
+
+        samples = tuple(self._error_samples)
+        previous_value = samples[0][1]
+        previous_time = window_start
+        total = 0.0
+        window_values = [previous_value]
+        for sample_time, sample_value in samples:
+            if sample_time <= window_start:
+                previous_value = sample_value
+                window_values[0] = sample_value
+                continue
+            segment_end = min(sample_time, now)
+            if segment_end > previous_time:
+                total += abs(previous_value) * (segment_end - previous_time)
+                previous_time = segment_end
+            previous_value = sample_value
+            window_values.append(sample_value)
+            if sample_time >= now:
+                break
+        if now > previous_time:
+            total += abs(previous_value) * (now - previous_time)
+        return total / coverage, coverage, self._direction_reversals(window_values)
+
+    def _direction_reversals(self, values: list[float]) -> int:
+        """Count meaningful pitch-error trend reversals without noise chatter."""
+        if len(values) < 3:
+            return 0
+        excursion = self.reversal_excursion_degrees
+        anchor = extreme = values[0]
+        direction = 0
+        reversals = 0
+        for value in values[1:]:
+            if direction == 0:
+                if value - anchor >= excursion:
+                    direction = 1
+                    extreme = value
+                elif anchor - value >= excursion:
+                    direction = -1
+                    extreme = value
+            elif direction > 0:
+                if value > extreme:
+                    extreme = value
+                elif extreme - value >= excursion:
+                    reversals += 1
+                    direction = -1
+                    extreme = value
+            else:
+                if value < extreme:
+                    extreme = value
+                elif value - extreme >= excursion:
+                    reversals += 1
+                    direction = 1
+                    extreme = value
+        return reversals
+
+    def update(
+        self,
+        target_position: Mapping[str, object] | None,
+        actual_position: Mapping[str, object] | None,
+        *,
+        actual_monotonic_at: float | None,
+        motor_state_normal: bool | None = None,
+        now: float | None = None,
+    ) -> dict:
+        now = time.monotonic() if now is None else float(now)
+        unavailable = {
+            "valid": False,
+            "active": False,
+            "shake_intensity_active": 0.0,
+            "shake_trigger_count": self.trigger_count,
+            "motor_state_normal": bool(motor_state_normal),
+            "status": "disabled" if not self.enabled else "feedback_unavailable",
+            "monotonic_at": now,
+        }
+        if not self.enabled or target_position is None or actual_position is None:
+            self._reset_detection()
+            return unavailable
+        if motor_state_normal is False:
+            self._reset_detection()
+            return {**unavailable, "status": "motor_state_abnormal"}
+        try:
+            target_pitch = float(target_position[self.ERROR_AXIS])
+            actual_pitch = float(actual_position[self.ERROR_AXIS])
+            feedback_at = float(actual_monotonic_at)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self._reset_detection()
+            return {**unavailable, "status": "invalid_feedback"}
+        values = (target_pitch, actual_pitch, feedback_at, now)
+        if not all(math.isfinite(value) for value in values):
+            self._reset_detection()
+            return {**unavailable, "status": "invalid_feedback"}
+        feedback_age = max(0.0, now - feedback_at)
+        if feedback_age > self.feedback_ttl_seconds:
+            self._reset_detection()
+            return {
+                **unavailable,
+                "status": "feedback_stale",
+                "feedback_age_seconds": round(feedback_age, 6),
+            }
+
+        pitch_error_degrees = math.degrees(actual_pitch - target_pitch)
+        absolute_pitch_error_degrees = abs(pitch_error_degrees)
+        was_active = self.active
+        self._append_error_sample(now, pitch_error_degrees)
+        (
+            average_pitch_error_degrees,
+            average_window_coverage_seconds,
+            direction_reversal_count,
+        ) = self._window_metrics(now)
+        window_ready = (
+            average_window_coverage_seconds >= self.window_seconds - 1e-9
+        )
+        reversal_condition_met = (
+            direction_reversal_count >= self.minimum_direction_reversals
+        )
+        entry_condition_met = (
+            window_ready
+            and average_pitch_error_degrees >= self.enter_degrees
+            and reversal_condition_met
+        )
+
+        if self.active:
+            if (
+                not window_ready
+                or average_pitch_error_degrees < self.exit_degrees
+                or not reversal_condition_met
+            ):
+                self.active = False
+                self._condition_since = None
+        elif entry_condition_met:
+            if self._condition_since is None:
+                self._condition_since = now
+            if (
+                now - self._condition_since
+                >= self.activation_seconds - 1e-9
+            ):
+                self.active = True
+        else:
+            self._condition_since = None
+        if self.active and not was_active:
+            self.trigger_count += 1
+        activation_elapsed = (
+            max(0.0, now - self._condition_since)
+            if self._condition_since is not None else 0.0
+        )
+        status = (
+            "intense_shaking" if self.active
+            else "pending_intense_shaking" if entry_condition_met
+            else "tracking"
+        )
+        return {
+            "valid": True,
+            "active": self.active,
+            "shake_intensity_active": 1.0 if self.active else 0.0,
+            "shake_trigger_count": self.trigger_count,
+            "status": status,
+            "target_position_degrees": {
+                self.ERROR_AXIS: round(math.degrees(target_pitch), 6)
+            },
+            "actual_position_degrees": {
+                self.ERROR_AXIS: round(math.degrees(actual_pitch), 6)
+            },
+            "error_degrees": {
+                self.ERROR_AXIS: round(pitch_error_degrees, 6)
+            },
+            "absolute_pitch_error_degrees": round(
+                absolute_pitch_error_degrees, 6
+            ),
+            "average_pitch_error_degrees": round(
+                average_pitch_error_degrees, 6
+            ),
+            "average_window_coverage_seconds": round(
+                average_window_coverage_seconds, 6
+            ),
+            "window_ready": window_ready,
+            "direction_reversal_count": direction_reversal_count,
+            "reversal_condition_met": reversal_condition_met,
+            "entry_condition_met": entry_condition_met,
+            "motor_state_normal": True if motor_state_normal is None else bool(
+                motor_state_normal
+            ),
+            "error_axis": self.ERROR_AXIS,
+            "enter_degrees": self.enter_degrees,
+            "exit_degrees": self.exit_degrees,
+            "window_seconds": self.window_seconds,
+            "activation_seconds": self.activation_seconds,
+            "minimum_direction_reversals": self.minimum_direction_reversals,
+            "reversal_excursion_degrees": self.reversal_excursion_degrees,
+            "activation_elapsed_seconds": round(activation_elapsed, 6),
+            "feedback_age_seconds": round(feedback_age, 6),
+            "feedback_monotonic_at": feedback_at,
+            "monotonic_at": now,
+        }
+
+
 def neutral_state(status: str = "disabled", error: str | None = None) -> dict:
     return {
         "touch_state": {"touch_detected": False, "touch_type": "none",
@@ -32,11 +314,69 @@ def neutral_state(status: str = "disabled", error: str | None = None) -> dict:
                            "body_posture": "unknown", "fall_detected": False,
                            "physical_state": "neutral", "shake_trigger_count": 0,
                            "shake_intensity_active": 0.0,
+                           "neck_tracking_error": {
+                               "valid": False, "active": False,
+                               "status": "feedback_unavailable",
+                           },
                            "imu_six_axis": [0.0] * 6},
         "safety_state": {"is_triggered": False},
         "meta": {"line": "D", "status": status, "error": error,
                  "captured_at": time.time(), "monotonic_at": time.monotonic()},
     }
+
+
+def merge_neck_tracking_feedback(
+    state: dict,
+    feedback: dict | None,
+    *,
+    now: float | None = None,
+    ttl_seconds: float = 0.2,
+) -> dict:
+    """Overlay fresh neck tracking-error evidence onto the stable D-line state."""
+    now = time.monotonic() if now is None else float(now)
+    result = {
+        key: dict(value) if isinstance(value, dict) else value
+        for key, value in state.items()
+    }
+    physical = result.setdefault("physical_state", {})
+    diagnostic = dict(feedback or {})
+    try:
+        age = max(0.0, now - float(diagnostic.get("monotonic_at")))
+    except (TypeError, ValueError, OverflowError):
+        age = float("inf")
+    fresh = bool(diagnostic.get("valid")) and age <= float(ttl_seconds)
+    if not fresh:
+        status = diagnostic.get("status", "feedback_unavailable")
+        if diagnostic.get("valid") and age > float(ttl_seconds):
+            status = "feedback_stale"
+        diagnostic.update({
+            "valid": False,
+            "active": False,
+            "shake_intensity_active": 0.0,
+            "status": status,
+        })
+    active = bool(diagnostic.get("active")) if fresh else False
+    physical.update({
+        "shake_detected": active,
+        "shake_intensity_active": 1.0 if active else 0.0,
+        "shake_trigger_count": int(diagnostic.get("shake_trigger_count", 0)),
+        "neck_tracking_error": diagnostic,
+    })
+    meta = result.setdefault("meta", {})
+    meta["neck_tracking_error_available"] = fresh
+    if fresh:
+        original_source = meta.get("source")
+        meta.update({
+            "status": "ok",
+            "source": (
+                "body_head_tracking"
+                if original_source in (None, "disabled")
+                else f"{original_source}+body_head_tracking"
+            ),
+            "monotonic_at": now,
+            "captured_at": time.time(),
+        })
+    return result
 
 
 def simulation_payload_to_state(payload: dict, *, captured_at: float | None = None,
@@ -252,29 +592,51 @@ class RaspberryPiGpioInput:
             device.close()
 
 
-def physical_worker(config: dict, output_queue, stop_event) -> None:
+def physical_worker(config: dict, output_queue, neck_feedback_queue, stop_event) -> None:
     backend = config["backend"]
+    neck_config = config.get("neck_tracking_error", {})
+    neck_enabled = bool(neck_config.get("enabled", False))
+    neck_ttl = float(neck_config.get("feedback_ttl_seconds", 0.2))
+    publish_fps = float(config["publish_fps"])
+    if neck_enabled:
+        publish_fps = max(
+            publish_fps, float(neck_config.get("publish_fps", 20.0))
+        )
+    latest_neck_feedback = None
+
+    def with_neck_feedback(state: dict, now: float) -> dict:
+        nonlocal latest_neck_feedback
+        latest_neck_feedback = drain_latest(
+            neck_feedback_queue, latest_neck_feedback
+        )
+        return merge_neck_tracking_feedback(
+            state, latest_neck_feedback, now=now, ttl_seconds=neck_ttl
+        )
+
     if backend == "disabled":
         if config["enabled"]:
             raise RuntimeError("disabled D line cannot be enabled")
-        period = 1.0 / float(config["publish_fps"])
+        period = 1.0 / publish_fps
         while not stop_event.is_set():
-            put_latest(output_queue, neutral_state())
+            started = time.monotonic()
+            put_latest(output_queue, with_neck_feedback(neutral_state(), started))
             stop_event.wait(period)
         return
     if backend == GPIO_BACKEND and config["enabled"]:
-        period = 1.0 / float(config["publish_fps"])
+        period = 1.0 / publish_fps
         source = RaspberryPiGpioInput(config)
         try:
             while not stop_event.is_set():
                 started = time.monotonic()
-                put_latest(output_queue, source.read(started))
+                put_latest(
+                    output_queue, with_neck_feedback(source.read(started), started)
+                )
                 stop_event.wait(max(0.0, period - (time.monotonic() - started)))
         finally:
             source.close()
         return
     if backend == COMBINED_BACKEND and config["enabled"]:
-        period = 1.0 / float(config["publish_fps"])
+        period = 1.0 / publish_fps
         ttl = float(config["input_ttl_seconds"])
         gpio_source = RaspberryPiGpioInput(config)
         simulation_source = Ros2SimulationInput(config)
@@ -294,10 +656,10 @@ def physical_worker(config: dict, output_queue, stop_event) -> None:
                 )
                 if age is None or age > ttl:
                     simulation_state = None
-                put_latest(
-                    output_queue,
-                    combine_touch_states(gpio_source.read(started), simulation_state),
+                state = combine_touch_states(
+                    gpio_source.read(started), simulation_state
                 )
+                put_latest(output_queue, with_neck_feedback(state, started))
                 stop_event.wait(max(0.0, period - (time.monotonic() - started)))
         finally:
             simulation_source.close()
@@ -306,7 +668,7 @@ def physical_worker(config: dict, output_queue, stop_event) -> None:
     if backend != SIMULATION_BACKEND or not config["enabled"]:
         raise RuntimeError(f"unsupported D-line configuration: enabled={config['enabled']} backend={backend}")
 
-    period = 1.0 / float(config["publish_fps"])
+    period = 1.0 / publish_fps
     ttl = float(config["input_ttl_seconds"])
     source = Ros2SimulationInput(config)
     try:
@@ -317,9 +679,8 @@ def physical_worker(config: dict, output_queue, stop_event) -> None:
             age = started - float(state.get("meta", {}).get("monotonic_at", started)) if state else None
             if state is None or age is None or age > ttl:
                 detail = source.error or f"simulation input stale for {age:.3f}s"
-                put_latest(output_queue, neutral_state("reconnecting", detail))
-            else:
-                put_latest(output_queue, state)
+                state = neutral_state("reconnecting", detail)
+            put_latest(output_queue, with_neck_feedback(state, started))
             stop_event.wait(max(0.0, period - (time.monotonic() - started)))
     finally:
         source.close()

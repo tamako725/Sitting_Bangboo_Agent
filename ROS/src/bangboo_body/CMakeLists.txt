@@ -84,6 +84,11 @@ install(PROGRAMS
   scripts/yaw_sine_test.py
   scripts/motor_sine_test.py
   scripts/bangboo_usb_autoconnect.py
+  scripts/hardware_metrics_collector.py
+  scripts/hardware_metrics_core.py
+  scripts/hardware_event_collector.py
+  scripts/body_motor_data_collector.py
+  scripts/ear_motion_data_collector.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

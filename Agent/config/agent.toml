@@ -131,6 +131,20 @@ gpio_pull_up = true
 gpio_debounce_seconds = 0.04
 gpio_hold_seconds = 0.8
 
+# “剧烈摇晃”只采样脖子 pitch 的实测位置与当前控制目标位置误差。
+# DM电机状态正常、最近1秒平均|pitch误差|达到4度且至少有效换向2次，
+# 上述组合条件连续成立0.4秒后置位。换向至少需要1度行程以过滤噪声。
+[physical_input.neck_tracking_error]
+enabled = true
+enter_degrees = 4.0
+exit_degrees = 3.0
+window_seconds = 1.0
+activation_seconds = 0.4
+minimum_direction_reversals = 2
+reversal_excursion_degrees = 1.0
+feedback_ttl_seconds = 0.2
+publish_fps = 20.0
+
 [physical_input.gpio_areas]
 5 = "head_back_left"
 6 = "cheek_left"
@@ -223,8 +237,9 @@ ear_publish_fps = 50.0
 # Lottie advances on its native 25 FPS phase clock; 30 Hz avoids dropping source frames.
 display_publish_fps = 30.0
 gaze_publish_fps = 30.0
-# Keep a short first-order guard after the continuous trajectory layer. It is
-# applied to q/v/a together, so the controller receives matching feed-forward.
+# Keep a short constant-jerk guard after the continuous trajectory layer. It
+# advances q/v/a as one state, so runtime action interruption cannot replace
+# velocity or acceleration independently of position.
 ear_filter_seconds = 0.04
 # Legacy/discrete pose commands use this once. Streaming points do not restart it.
 ear_transition_seconds = 0.05
@@ -242,12 +257,11 @@ ear_jerk_limit_enabled = false
 ear_max_velocity_deg_s = 120.0
 ear_max_acceleration_deg_s2 = 600.0
 ear_max_jerk_deg_s3 = 4000.0
-# Ease the first and last ear keyframes of every non-repeating clip while
-# preserving the native 24 FPS phase clock. Loop clips use the seam windows.
+# Keep the proven q/v/a continuity baseline without enabling the global
+# velocity/acceleration/jerk clamps: ease non-repeating clip endpoints and
+# locally rebuild only excessive pitch peaks. Frame counts and the native
+# 24 FPS action phase clock remain unchanged.
 ear_endpoint_smoothing_seconds = 0.40
-# Preserve every clip's frame count and native 24 FPS clock. Only pitch
-# intervals whose final shaped trajectory exceeds these values are rebuilt;
-# unaffected keyframes remain byte-for-byte identical in joint space.
 ear_pitch_peak_smoothing_enabled = true
 ear_pitch_peak_velocity_deg_s = 200.0
 ear_pitch_peak_acceleration_deg_s2 = 6000.0

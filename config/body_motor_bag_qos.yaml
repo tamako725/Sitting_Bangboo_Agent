@@ -1,0 +1,15 @@
+/body_motors/state:
+  history: keep_last
+  depth: 1000
+  reliability: best_effort
+  durability: volatile
+/body_motors/command:
+  history: keep_last
+  depth: 1000
+  reliability: reliable
+  durability: volatile
+/body_motors/control:
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: volatile

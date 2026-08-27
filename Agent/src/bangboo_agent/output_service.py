@@ -10,6 +10,7 @@ import time
 
 import numpy as np
 
+from .adapters.physical import NeckTrackingErrorDetector
 from .face_attention import EyeGazeController, FaceAttentionController
 from .head_pose_history import ActualHeadPoseHistory
 from .ipc import drain_latest, put_latest
@@ -245,15 +246,13 @@ class EarTrajectoryLowPass:
     """Generate one kinematically consistent, bounded ear trajectory.
 
     Runtime overlays can change the derivative of an otherwise safe BVH pose.
-    Filtering q/v/a independently makes every field look bounded while still
-    allowing the published position and velocity to imply a much larger
-    acceleration.  This filter instead treats the mixed pose as a tracking
-    target and integrates one shared q/v/a state with velocity, acceleration,
-    and stopping-distance limits.
+    Treat the mixed q/v/a as one moving target and advance the published state
+    with a constant-jerk segment on every update.  Position, velocity and
+    acceleration therefore share the same trajectory instead of velocity being
+    replaced in one step when an action is interrupted.
     """
 
     axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
-
     def __init__(
         self,
         time_constant_seconds: float,
@@ -321,46 +320,65 @@ class EarTrajectoryLowPass:
         if dt <= 0.0:
             return self.snapshot()
         correction_tau = max(self.time_constant_seconds, dt)
+        # Three equal real poles give a non-oscillatory third-order tracker.
+        # A 0.6 response factor leaves enough room for authored target changes
+        # without turning their frame-to-frame curvature into current spikes.
+        # The acceleration pole is integrated as a constant-jerk segment, so
+        # the q/v/a state remains continuous between consecutive publications.
+        response_rate = 0.6 / correction_tau
+        acceleration_tau = max(1.0 / (3.0 * response_rate), 1e-6)
+        acceleration_alpha = 1.0 - math.exp(-dt / acceleration_tau)
         for axis in self.axes:
             old_position = self._position[axis]
             old_velocity = self._velocity[axis]
+            old_acceleration = self._acceleration[axis]
             position_error = incoming[0][axis] - old_position
-            if abs(position_error) > 1e-12:
-                stopping_speed = (
-                    math.inf if math.isinf(self.max_acceleration_deg_s2)
-                    else math.sqrt(
-                        2.0 * self.max_acceleration_deg_s2 * abs(position_error)
-                    )
-                )
-                correction_speed = math.copysign(
-                    min(abs(position_error) / correction_tau, stopping_speed),
-                    position_error,
-                )
-            else:
-                correction_speed = 0.0
-            desired_velocity = _clamp(
-                correction_speed,
+            target_velocity = _clamp(
+                incoming[1][axis],
                 (-self.max_velocity_deg_s, self.max_velocity_deg_s),
             )
-            maximum_velocity_change = self.max_acceleration_deg_s2 * dt
-            velocity = _clamp(
-                desired_velocity,
-                (
-                    old_velocity - maximum_velocity_change,
-                    old_velocity + maximum_velocity_change,
-                ),
+            desired_acceleration = (
+                response_rate * (target_velocity - old_velocity)
+                + response_rate * response_rate * position_error / 3.0
             )
-            velocity = _clamp(
-                velocity,
-                (-self.max_velocity_deg_s, self.max_velocity_deg_s),
-            )
-            # If the velocity ceiling changed the integration result, report
-            # the acceleration that was actually applied.
-            acceleration = _clamp(
-                (velocity - old_velocity) / dt,
+            desired_acceleration = _clamp(
+                desired_acceleration,
                 (-self.max_acceleration_deg_s2, self.max_acceleration_deg_s2),
             )
-            position = old_position + 0.5 * (old_velocity + velocity) * dt
+            acceleration = old_acceleration + acceleration_alpha * (
+                desired_acceleration - old_acceleration
+            )
+            acceleration = _clamp(
+                acceleration,
+                (-self.max_acceleration_deg_s2, self.max_acceleration_deg_s2),
+            )
+            # Integrate one constant-jerk segment.  These equations make q, v
+            # and a describe the same path; changing action targets cannot
+            # replace velocity independently of the displayed position.
+            velocity = old_velocity + 0.5 * (
+                old_acceleration + acceleration
+            ) * dt
+            if math.isfinite(self.max_velocity_deg_s):
+                limited_velocity = _clamp(
+                    velocity,
+                    (-self.max_velocity_deg_s, self.max_velocity_deg_s),
+                )
+                if limited_velocity != velocity:
+                    acceleration = _clamp(
+                        2.0 * (limited_velocity - old_velocity) / dt
+                        - old_acceleration,
+                        (-self.max_acceleration_deg_s2,
+                         self.max_acceleration_deg_s2),
+                    )
+                    velocity = old_velocity + 0.5 * (
+                        old_acceleration + acceleration
+                    ) * dt
+            jerk = (acceleration - old_acceleration) / dt
+            position = (
+                old_position + old_velocity * dt
+                + 0.5 * old_acceleration * dt * dt
+                + jerk * dt * dt * dt / 6.0
+            )
             self._position[axis] = position
             self._velocity[axis] = velocity
             self._acceleration[axis] = acceleration
@@ -371,7 +389,6 @@ class EarTrajectoryLowPass:
         if self._position is None or self._velocity is None or self._acceleration is None:
             raise RuntimeError("ear trajectory filter has not received a sample")
         return dict(self._position), dict(self._velocity), dict(self._acceleration)
-
 
 def ear_stream_payload(
     ears: dict[str, float], velocities: dict[str, float],
@@ -587,6 +604,7 @@ class Ros2Publisher:
         self.actual_pose_received = 0
         self.actual_pose_invalid = 0
         self.actual_pose_clock_mismatch = 0
+        self._latest_actual_pose: dict | None = None
         # The supervisor owns SIGINT/SIGTERM.  If rclpy installs handlers in
         # this child, Ctrl+C invalidates the context before the shared stop
         # event reaches the publishing loop.
@@ -621,15 +639,35 @@ class Ros2Publisher:
             self.actual_pose_clock_mismatch += 1
             return
         try:
-            self.actual_pose_history.append(
+            accepted = self.actual_pose_history.append(
                 monotonic_at,
                 float(message.pitch),
                 float(message.roll),
                 float(message.yaw),
                 sequence=int(message.sequence),
             )
+            if accepted:
+                self._latest_actual_pose = {
+                    "pitch": float(message.pitch),
+                    "roll": float(message.roll),
+                    "yaw": float(message.yaw),
+                    "target_pitch": float(getattr(message, "target_pitch", 0.0)),
+                    "target_roll": float(getattr(message, "target_roll", 0.0)),
+                    "target_yaw": float(getattr(message, "target_yaw", 0.0)),
+                    "tracking_target_valid": bool(
+                        getattr(message, "tracking_target_valid", False)
+                    ),
+                    # BodyHeadPose.valid is produced only when all three DM axes
+                    # are active, online, enabled and returning finite feedback.
+                    "motor_state_normal": bool(message.valid),
+                    "monotonic_at": monotonic_at,
+                    "sequence": int(message.sequence),
+                }
         except (TypeError, ValueError, OverflowError):
             self.actual_pose_invalid += 1
+
+    def latest_actual_head_pose(self) -> dict | None:
+        return dict(self._latest_actual_pose) if self._latest_actual_pose else None
 
     def actual_head_pose_at(self, captured_at: float) -> dict:
         if not self.actual_pose_enabled:
@@ -965,27 +1003,9 @@ class _ActionLibraryPreheater:
         )
 
 
-def output_worker(config: dict, ear_target_queue, stop_event) -> None:
-    output_config = config["output"]
-    face_tracking_config = config.get("face_tracking", {})
-    touch_interaction_config = config.get("touch_interaction", {})
-    library = ActionLibrary(
-        config["paths"]["action_library"],
-        motion_shaping=output_config,
-        # Deep catalog validation samples many BVHs. All of those assets are
-        # checked after the non-idle background preheat instead.
-        validate_catalog=False,
-    )
-    audio_trigger = ActionAudioTrigger(load_audio_timing(library.root))
-    preload_started = time.monotonic()
-    idle_motion_count = _preload_action_assets(library, IDLE_MOTION_CODE)
-    print(
-        f"[physical-output] synchronous idle action ready "
-        f"action={IDLE_MOTION_CODE} motions={idle_motion_count} "
-        f"seconds={time.monotonic() - preload_started:.3f}",
-        flush=True,
-    )
-    player = MotionPlayer(
+def build_motion_player(library: ActionLibrary, output_config: dict) -> MotionPlayer:
+    """Build the production MotionPlayer shared by runtime and isolated tests."""
+    return MotionPlayer(
         library, float(output_config["motion_blend_seconds"]),
         idle_overlay_enabled=bool(output_config.get("idle_overlay_enabled", False)),
         idle_mix_ratio=float(output_config.get("idle_overlay_mix_ratio", 0.5)),
@@ -1026,13 +1046,13 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
             output_config.get("ear_exit_phase_search_seconds", 0.15)
         ),
         ear_velocity_limit_enabled=bool(
-            output_config.get("ear_velocity_limit_enabled", True)
+            output_config.get("ear_velocity_limit_enabled", False)
         ),
         ear_acceleration_limit_enabled=bool(
-            output_config.get("ear_acceleration_limit_enabled", True)
+            output_config.get("ear_acceleration_limit_enabled", False)
         ),
         ear_jerk_limit_enabled=bool(
-            output_config.get("ear_jerk_limit_enabled", True)
+            output_config.get("ear_jerk_limit_enabled", False)
         ),
         ear_max_velocity_deg_s=float(
             output_config.get("ear_max_velocity_deg_s", 90.0)
@@ -1044,6 +1064,29 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
             output_config.get("ear_max_jerk_deg_s3", 4000.0)
         ),
     )
+
+
+def output_worker(config: dict, ear_target_queue, neck_feedback_queue, stop_event) -> None:
+    output_config = config["output"]
+    face_tracking_config = config.get("face_tracking", {})
+    touch_interaction_config = config.get("touch_interaction", {})
+    library = ActionLibrary(
+        config["paths"]["action_library"],
+        motion_shaping=output_config,
+        # Deep catalog validation samples many BVHs. All of those assets are
+        # checked after the non-idle background preheat instead.
+        validate_catalog=False,
+    )
+    audio_trigger = ActionAudioTrigger(load_audio_timing(library.root))
+    preload_started = time.monotonic()
+    idle_motion_count = _preload_action_assets(library, IDLE_MOTION_CODE)
+    print(
+        f"[physical-output] synchronous idle action ready "
+        f"action={IDLE_MOTION_CODE} motions={idle_motion_count} "
+        f"seconds={time.monotonic() - preload_started:.3f}",
+        flush=True,
+    )
+    player = build_motion_player(library, output_config)
     period = 1.0 / float(output_config["update_fps"])
     head_velocity_limiter = HeadAngularVelocityLimiter(
         max_speed_degrees_per_second=float(
@@ -1060,6 +1103,9 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     face_attention = FaceAttentionController(face_tracking_config)
     eye_gaze = EyeGazeController(face_tracking_config)
     touch_interaction = TouchInteractionController(touch_interaction_config)
+    neck_error_detector = NeckTrackingErrorDetector(
+        config.get("physical_input", {}).get("neck_tracking_error", {})
+    )
     publisher = (
         Ros2Publisher(output_config, face_tracking_config)
         if output_config["enabled"]
@@ -1083,15 +1129,20 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     ear_filter = EarTrajectoryLowPass(
         float(output_config.get("ear_filter_seconds", 0.04)),
         (float(output_config.get("ear_max_velocity_deg_s", 120.0))
-         if output_config.get("ear_velocity_limit_enabled", True) else None),
+         if output_config.get("ear_velocity_limit_enabled", False) else None),
         (float(output_config.get("ear_max_acceleration_deg_s2", 600.0))
-         if output_config.get("ear_acceleration_limit_enabled", True) else None),
+         if output_config.get("ear_acceleration_limit_enabled", False) else None),
     )
     display_period = 1.0 / float(output_config["display_publish_fps"])
     gaze_period = 1.0 / float(output_config.get("gaze_publish_fps", 30.0))
     next_display = next_gaze = 0.0
     last_display = None
     last_display_snapshot = None
+    neck_tracking_error_state = {
+        "valid": False,
+        "active": False,
+        "status": "hardware_output_disabled",
+    }
     next_body_arm_retry = 0.0
     next_snapshot = 0.0
     next_deadline = time.monotonic()
@@ -1131,11 +1182,14 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                 if player.code is None:
                     player.request(IDLE_MOTION_CODE, started)
             sample = player.sample(started)
+            motion_touch_area = str(
+                decision.get("motion_touch_area", decision.get("touch_area", "none"))
+            )
             attended_joints, face_tracking_state = face_attention.apply(
                 sample["joints"],
                 sample,
                 started,
-                touch_area=str(decision.get("touch_area", "none")),
+                touch_area=motion_touch_area,
             )
             gaze = eye_gaze.update(face_tracking_state, sample, now=started)
             gaze_payload = gaze_command(gaze)
@@ -1143,7 +1197,7 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                 attended_joints,
                 sample,
                 started,
-                touch_area=str(decision.get("touch_area", "none")),
+                touch_area=motion_touch_area,
             )
             limited_joints, head_velocity_state = head_velocity_limiter.apply(
                 interaction_joints,
@@ -1215,6 +1269,30 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                     publisher.send("speaker", audio_command)
                 publisher.spin()
 
+                actual_pose = publisher.latest_actual_head_pose()
+                target_pose = (
+                    {
+                        "pitch": actual_pose["target_pitch"],
+                        "roll": actual_pose["target_roll"],
+                        "yaw": actual_pose["target_yaw"],
+                    }
+                    if actual_pose and actual_pose.get("tracking_target_valid")
+                    else None
+                )
+                neck_tracking_error_state = neck_error_detector.update(
+                    target_pose,
+                    actual_pose,
+                    actual_monotonic_at=(
+                        actual_pose.get("monotonic_at") if actual_pose else None
+                    ),
+                    motor_state_normal=(
+                        actual_pose.get("motor_state_normal")
+                        if actual_pose else False
+                    ),
+                    now=time.monotonic(),
+                )
+                put_latest(neck_feedback_queue, neck_tracking_error_state)
+
             display_value = display_snapshot(display)
             legacy_expression = (
                 str(display["path"]) if display and display["type"] == "image" else None)
@@ -1277,6 +1355,7 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                         "status": "hardware_output_disabled",
                     }
                 ),
+                "neck_tracking_error": neck_tracking_error_state,
                 "head_velocity_limit": head_velocity_state,
                 "gaze": gaze,
                 "touch_interaction": touch_interaction_state,

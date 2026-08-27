@@ -18,6 +18,13 @@ sudo ./deploy/install_boot_autostart.sh
 `./start_all.sh hardware`，由现有启动状态机完成DM三轴、耳朵回中和完整项目自检。
 任何阶段失败都会写入journal；完整启动失败时项目会安全停止并由systemd延时重试。
 
+`bangboo-can0.service`会解析CANable所在USB主控IRQ。树莓派5/RP1的该xHCI
+IRQ实际固定在CPU0且拒绝用户迁移，因此`slcand`跟随CPU0并设为FIFO 75。
+完整项目把普通进程限制在CPU1–3，仅DM的CAN接收/发送线程进入CPU0，
+优先级分别为FIFO 80/79。DM进程同时锁定
+当前和未来内存并预触实时线程栈页。任一实时条件未通过审计时，
+`start_all.sh hardware`会在Agent和真机动作开始前拒绝继续。
+
 ```bash
 systemctl status bangboo-can0.service bangboo-autostart.service --no-pager
 journalctl -u bangboo-can0.service -u bangboo-autostart.service -b --no-pager
@@ -81,6 +88,8 @@ cd /home/onana/Desktop/Sitting_Bangboo_Agent
 - `ros.log`：真机ROS驱动
 - `agent.log`：感知、决策和 ROS 输出
 - `simulation.log`：网页仿真及摄像头转发
+- `can-realtime-transport.log`：CANable USB IRQ和SLCAN实时配置
+- `can-realtime-protection.log`：DM CAN线程优先级、CPU亲和性和内存锁定审计
 
 ## 接口
 

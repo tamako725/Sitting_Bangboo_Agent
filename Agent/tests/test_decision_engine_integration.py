@@ -71,6 +71,134 @@ def test_updated_engine_fields_keep_audio_id_compatibility():
     assert "touch" in decision["fired_stimuli"]
 
 
+def test_neck_tracking_error_signal_fires_the_intense_shaking_eui_stimulus():
+    engine = EUIEngine()
+    physical = {
+        "physical_state": "neutral",
+        "shake_intensity_active": 1.0,
+        "neck_tracking_error": {
+            "valid": True,
+            "active": True,
+            "absolute_pitch_error_degrees": 9.0,
+        },
+    }
+    first = engine.update({}, {}, {}, physical_state=physical, now=1.0)
+    assert "shaking_intense" in first["fired_stimuli"]
+    assert (first["E"], first["U"], first["I"]) == (6.0, 95.0, 10.0)
+    assert (first["E_bit"], first["U_bit"], first["I_bit"]) == (0, 1, 0)
+
+    later = engine.update({}, {}, {}, physical_state=physical, now=2.6)
+    assert (later["E"], later["U"], later["I"]) == (6.0, 95.0, 10.0)
+
+
+def test_intense_shaking_uses_minus_thirty_e_and_i_ceilings():
+    from bangboo_agent.decision_engine import STIMULUS_CEILINGS
+
+    assert STIMULUS_CEILINGS["shaking_intense"] == (-30.0, 80.0, -30.0)
+
+
+def test_intense_shaking_triggers_m3_and_wins_over_touch():
+    engine = RuleBasedDecisionEngine()
+    touch = {
+        "touch_detected": True,
+        "touch_type": "hold",
+        "touch_area": "head_top",
+        "duration_ms": 1200,
+    }
+    physical = {
+        "physical_state": "neutral",
+        "shake_intensity_active": 1.0,
+        "neck_tracking_error": {
+            "valid": True,
+            "active": True,
+            "absolute_pitch_error_degrees": 9.0,
+        },
+    }
+
+    result = engine.update(
+        {}, {}, touch_state=touch, physical_state=physical, now=1.0,
+    )
+
+    assert result["M"] == "M3"
+    assert result["action_code"] == "M3U1I0E0"
+    assert result["m_reason"] == "neck_tracking_error=intense_shaking"
+    assert result["hold_touch_phase"] == "idle"
+    assert result["touch_input_suppressed_by_intense_shaking"] is True
+    assert "touch" not in result["fired_stimuli"]
+
+
+def test_intense_shaking_interrupts_current_m3_once_with_post_eui_action():
+    engine = RuleBasedDecisionEngine()
+    touch = {
+        "touch_detected": True,
+        "touch_type": "stroke",
+        "touch_area": "head_top",
+        "duration_ms": 100,
+    }
+    touched = engine.update({}, {}, touch_state=touch, now=1.0)
+    assert touched["action_code"] == "M3U0I0E0"
+
+    physical = {
+        "physical_state": "neutral",
+        "shake_intensity_active": 1.0,
+    }
+    interrupted = engine.update(
+        {}, {}, touch_state=touch, physical_state=physical, now=1.1,
+    )
+    assert interrupted["action_code"] == "M3U1I0E0"
+    assert interrupted["duration_so_far"] == 0.0
+
+    # A continuing event must not force-restart the same animation every frame.
+    continuing = engine.update(
+        {}, {}, touch_state=touch, physical_state=physical, now=1.2,
+    )
+    assert continuing["action_code"] == "M3U1I0E0"
+    assert continuing["duration_so_far"] == 0.1
+
+
+def test_intense_shaking_interrupts_sleep_without_wake_bridge():
+    engine = RuleBasedDecisionEngine()
+    engine.action_selector.current_action_code = "M4U0I0E0"
+    engine.action_selector.action_started_at = 1.0
+
+    result = engine.update(
+        {}, {},
+        physical_state={
+            "physical_state": "neutral",
+            "shake_intensity_active": 1.0,
+        },
+        now=2.0,
+    )
+
+    assert result["action_code"] == "M3U1I0E0"
+    assert result["duration_so_far"] == 0.0
+
+
+def test_intense_shaking_keeps_touch_diagnostic_but_suppresses_touch_motion():
+    engine = RuleEngine()
+    physical = {
+        "touch_state": {
+            "touch_detected": True,
+            "touch_type": "hold",
+            "touch_area": "head_back_left",
+            "duration_ms": 1200,
+            "force": 0.0,
+        },
+        "physical_state": {
+            "physical_state": "neutral",
+            "shake_intensity_active": 1.0,
+        },
+        "safety_state": {"is_triggered": False},
+    }
+
+    result = engine.update(_snapshot(physical=physical), now=10.0)
+
+    assert result["m_reason"] == "neck_tracking_error=intense_shaking"
+    assert result["touch_area"] == "head_back_left"
+    assert result["motion_touch_area"] == "none"
+    assert result["motion_variant"] is None
+
+
 def test_long_touch_significantly_reduces_high_u_once_after_five_seconds():
     engine = EUIEngine()
     teasing = {"semantic_intent": "teasing"}

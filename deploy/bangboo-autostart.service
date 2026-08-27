@@ -29,6 +29,10 @@ KillMode=control-group
 # scheduling. Agent, simulation, ROS executors and logging remain SCHED_OTHER.
 LimitRTPRIO=80
 LimitMEMLOCK=infinity
+# On Raspberry Pi 5/RP1 the CANable xHCI interrupt is observed on CPU0 and its
+# managed IRQ cannot be moved. Keep ordinary Agent/Firefox/ROS work on CPUs 1-3;
+# the DM CAN RX/TX threads and slcand explicitly use CPU0.
+CPUAffinity=1 2 3
 
 [Install]
 WantedBy=graphical.target

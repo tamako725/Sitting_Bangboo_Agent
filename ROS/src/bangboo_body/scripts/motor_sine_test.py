@@ -56,6 +56,14 @@ CSV_FIELDS = (
     "can_rx_count",
     "can_tx_drop_count",
     "can_error_count",
+    "can_rx_overflow_count",
+    "control_cycle_overrun_count",
+    "control_max_lateness_ns",
+    "control_max_execution_ns",
+    "feedback_internal_max_gap_ns",
+    "feedback_internal_gap_over_50ms_count",
+    "feedback_internal_gap_over_100ms_count",
+    "feedback_processing_max_delay_ns",
 )
 
 
@@ -227,6 +235,22 @@ class MotorSineTest(Node):
             "can_rx_count": int(message.can_rx_count),
             "can_tx_drop_count": int(message.can_tx_drop_count),
             "can_error_count": int(message.can_error_count),
+            "can_rx_overflow_count": int(message.can_rx_overflow_count),
+            "control_cycle_overrun_count": int(message.control_cycle_overrun_count),
+            "control_max_lateness_ns": int(message.control_max_lateness_ns),
+            "control_max_execution_ns": int(message.control_max_execution_ns),
+            "feedback_internal_max_gap_ns": int(
+                message.feedback_max_gap_ns[self.index]
+            ),
+            "feedback_internal_gap_over_50ms_count": int(
+                message.feedback_gap_over_50ms_count[self.index]
+            ),
+            "feedback_internal_gap_over_100ms_count": int(
+                message.feedback_gap_over_100ms_count[self.index]
+            ),
+            "feedback_processing_max_delay_ns": int(
+                message.feedback_processing_max_delay_ns[self.index]
+            ),
         })
 
     def next_sequence(self) -> int:

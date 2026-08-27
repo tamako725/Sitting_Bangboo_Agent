@@ -34,7 +34,15 @@ def generate_launch_description():
         Node(
             package='bangboo_body',
             executable='dm_motors_node',
-            parameters=[body_cfg, {'can_interface': can_if}],
+            parameters=[
+                body_cfg,
+                {
+                    'can_interface': can_if,
+                    'realtime_cpu': ParameterValue(
+                        LaunchConfiguration('can_realtime_cpu'), value_type=int
+                    ),
+                },
+            ],
             output='screen',
             emulate_tty=True,
         ),
@@ -99,6 +107,29 @@ def generate_launch_description():
         ),
         Node(
             package='bangboo_body',
+            executable='hardware_event_collector.py',
+            arguments=[
+                '--output-dir',
+                LaunchConfiguration('hardware_event_output_dir'),
+                '--report-period',
+                LaunchConfiguration('hardware_event_report_period'),
+                '--feedback-gap-ms',
+                LaunchConfiguration('hardware_event_feedback_gap_ms'),
+                '--can-capture-gap-ms',
+                LaunchConfiguration('hardware_event_can_capture_gap_ms'),
+                '--can-interface',
+                can_if,
+                '--dm-current-a-per-nm',
+                LaunchConfiguration('dm_current_a_per_nm'),
+            ],
+            output='screen',
+            emulate_tty=True,
+            condition=IfCondition(
+                LaunchConfiguration('hardware_event_recording_enabled')
+            ),
+        ),
+        Node(
+            package='bangboo_body',
             executable='camera_node',
             parameters=[
                 body_cfg,
@@ -112,6 +143,7 @@ def generate_launch_description():
     return LaunchDescription(
         [
             DeclareLaunchArgument('can_interface', default_value='can0'),
+            DeclareLaunchArgument('can_realtime_cpu', default_value='0'),
             DeclareLaunchArgument('esp32_port', default_value='auto'),
             DeclareLaunchArgument('baud_rate', default_value='115200'),
             DeclareLaunchArgument(
@@ -127,6 +159,23 @@ def generate_launch_description():
                 'ear_latency_csv_path',
                 default_value='/tmp/ear_servo_latency.csv',
             ),
+            DeclareLaunchArgument(
+                'hardware_event_recording_enabled', default_value='false'
+            ),
+            DeclareLaunchArgument(
+                'hardware_event_output_dir',
+                default_value='/tmp/bangboo-hardware-events',
+            ),
+            DeclareLaunchArgument(
+                'hardware_event_report_period', default_value='10.0'
+            ),
+            DeclareLaunchArgument(
+                'hardware_event_feedback_gap_ms', default_value='50.0'
+            ),
+            DeclareLaunchArgument(
+                'hardware_event_can_capture_gap_ms', default_value='100.0'
+            ),
+            DeclareLaunchArgument('dm_current_a_per_nm', default_value='3.75'),
             TimerAction(period=1.0, actions=nodes),
         ]
     )

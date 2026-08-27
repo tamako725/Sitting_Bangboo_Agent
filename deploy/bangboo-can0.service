@@ -10,6 +10,7 @@ StartLimitIntervalSec=0
 Type=oneshot
 ExecStart=/usr/bin/python3 /home/onana/Desktop/Sitting_Bangboo_Agent/ROS/src/bangboo_body/scripts/bangboo_usb_autoconnect.py --can-port /dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_209433743630-if00 --can-interface can0 --slcan-speed=-s8 --uart-speed 1000000 --chmod 666
 ExecStart=/bin/bash -c 'ip link show can0 | grep -q "state UP"'
+ExecStartPost=/home/onana/Desktop/Sitting_Bangboo_Agent/deploy/configure_can_realtime.sh /dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_209433743630-if00 can0 0 75
 RemainAfterExit=yes
 TimeoutStartSec=30
 Restart=on-failure

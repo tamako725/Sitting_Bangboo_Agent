@@ -295,6 +295,12 @@ class SimulationTests(unittest.TestCase):
         source = (ROOT / "start.sh").read_text(encoding="utf-8")
         self.assertIn("exec /usr/bin/python3", source)
 
+    def test_start_script_ignores_runtime_python_bytecode_for_build_freshness(self):
+        source = (ROOT / "start.sh").read_text(encoding="utf-8")
+        self.assertIn("-name '__pycache__' -prune", source)
+        self.assertIn("! -name '*.pyc'", source)
+        self.assertIn("! -name '*.pyo'", source)
+
     def test_lottie_command_supports_spaces_and_separates_asset_from_frame_versions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

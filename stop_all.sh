@@ -128,7 +128,7 @@ project_ros_process_pids() {
         ;;
     esac
     case "${executable##*/}" in
-      dm_motors_node|body_control_node|ear_servo_control_node|raspi_audio_node|camera_node|esp32_serial_node)
+      dm_motors_node|body_control_node|ear_servo_control_node|raspi_audio_node|camera_node|esp32_serial_node|hardware_metrics_collector.py|hardware_event_collector.py)
         pid="${proc#/proc/}"
         [[ "$pid" != "$$" ]] && printf '%s\n' "$pid"
         ;;

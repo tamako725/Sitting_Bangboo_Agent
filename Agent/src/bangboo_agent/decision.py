@@ -100,9 +100,20 @@ class RuleEngine:
             now=now,
             friendliness_score=friendliness_score,
         )
+        intense_shaking = bool(
+            result.get("touch_input_suppressed_by_intense_shaking")
+        )
+        motion_touch_area = "none" if intense_shaking else touch_area
+        if intense_shaking:
+            # A simultaneous touch remains visible in the decision snapshot,
+            # but cannot select an M3 variant or add touch-position offsets.
+            self.m3_motion_variant = None
+            self.pending_sleep_wake_variant = None
         if result["action_code"] == "M3U0I0E0":
-            if touch_area in _TOUCH_AREAS:
-                self.m3_motion_variant = "back" if touch_area in _BACK_TOUCH_AREAS else "front"
+            if motion_touch_area in _TOUCH_AREAS:
+                self.m3_motion_variant = (
+                    "back" if motion_touch_area in _BACK_TOUCH_AREAS else "front"
+                )
             # Keep the selected side while ActionSelector finishes the M3 clip
             # after the touch itself has already been released.
             self.m3_motion_variant = (
@@ -120,6 +131,7 @@ class RuleEngine:
             "channel": result["M"],
             "candidate_action": self.engine.action_selector.pending_code,
             "touch_area": touch_area,
+            "motion_touch_area": motion_touch_area,
             "touch_type": touch_state.get("touch_type", "none") if touch_area != "none" else "none",
             "touch_force": float(touch_state.get("force", 0.0)) if touch_area != "none" else 0.0,
             "motion_variant": self.m3_motion_variant,

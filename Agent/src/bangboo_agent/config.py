@@ -60,6 +60,68 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
 
 
 def validate_runtime_config(config: dict) -> None:
+    neck_tracking = config.get("physical_input", {}).get(
+        "neck_tracking_error", {}
+    )
+    if bool(neck_tracking.get("enabled", False)):
+        enter_degrees = float(neck_tracking.get("enter_degrees", 4.0))
+        exit_degrees = float(neck_tracking.get("exit_degrees", 3.0))
+        window_seconds = float(neck_tracking.get("window_seconds", 1.0))
+        activation_seconds = float(
+            neck_tracking.get("activation_seconds", 0.4)
+        )
+        minimum_direction_reversals = int(
+            neck_tracking.get("minimum_direction_reversals", 2)
+        )
+        reversal_excursion_degrees = float(
+            neck_tracking.get("reversal_excursion_degrees", 1.0)
+        )
+        feedback_ttl = float(
+            neck_tracking.get("feedback_ttl_seconds", 0.2)
+        )
+        publish_fps = float(neck_tracking.get("publish_fps", 20.0))
+        if not math.isfinite(enter_degrees) or enter_degrees <= 0.0:
+            raise ValueError(
+                "physical_input.neck_tracking_error.enter_degrees must be positive"
+            )
+        if (
+            not math.isfinite(exit_degrees)
+            or exit_degrees < 0.0
+            or exit_degrees >= enter_degrees
+        ):
+            raise ValueError(
+                "physical_input.neck_tracking_error.exit_degrees must be "
+                "non-negative and below enter_degrees"
+            )
+        if not math.isfinite(feedback_ttl) or feedback_ttl <= 0.0:
+            raise ValueError(
+                "physical_input.neck_tracking_error.feedback_ttl_seconds must be positive"
+            )
+        if not math.isfinite(activation_seconds) or activation_seconds <= 0.0:
+            raise ValueError(
+                "physical_input.neck_tracking_error.activation_seconds must be positive"
+            )
+        if not math.isfinite(window_seconds) or window_seconds <= 0.0:
+            raise ValueError(
+                "physical_input.neck_tracking_error.window_seconds must be positive"
+            )
+        if minimum_direction_reversals < 1:
+            raise ValueError(
+                "physical_input.neck_tracking_error.minimum_direction_reversals "
+                "must be positive"
+            )
+        if (
+            not math.isfinite(reversal_excursion_degrees)
+            or reversal_excursion_degrees <= 0.0
+        ):
+            raise ValueError(
+                "physical_input.neck_tracking_error.reversal_excursion_degrees "
+                "must be positive"
+            )
+        if not math.isfinite(publish_fps) or publish_fps <= 0.0:
+            raise ValueError(
+                "physical_input.neck_tracking_error.publish_fps must be positive"
+            )
     remote = config.get("remote_vision_input", {})
     remote_enabled = bool(remote.get("enabled", False))
     if remote_enabled and bool(config["camera"].get("enabled", False)):

@@ -1093,11 +1093,11 @@ def _shape_motion(
     velocity, acceleration, jerk = _curve_peak_dynamics(
         targets, tangents, source_fps, cyclic
     )
-    velocity_limit_enabled = bool(config.get("ear_velocity_limit_enabled", True))
+    velocity_limit_enabled = bool(config.get("ear_velocity_limit_enabled", False))
     acceleration_limit_enabled = bool(
-        config.get("ear_acceleration_limit_enabled", True)
+        config.get("ear_acceleration_limit_enabled", False)
     )
-    jerk_limit_enabled = bool(config.get("ear_jerk_limit_enabled", True))
+    jerk_limit_enabled = bool(config.get("ear_jerk_limit_enabled", False))
     velocity_limit = math.radians(max(
         1.0, float(config.get("ear_max_velocity_deg_s", 90.0))
     ))
@@ -1154,11 +1154,11 @@ def audit_ear_trajectories(library: ActionLibrary) -> dict:
         float(config.get("ear_pitch_peak_acceleration_deg_s2", 6000.0)),
         float(config.get("ear_pitch_peak_jerk_deg_s3", 150000.0)),
     )))
-    velocity_limit_enabled = bool(config.get("ear_velocity_limit_enabled", True))
+    velocity_limit_enabled = bool(config.get("ear_velocity_limit_enabled", False))
     acceleration_limit_enabled = bool(
-        config.get("ear_acceleration_limit_enabled", True)
+        config.get("ear_acceleration_limit_enabled", False)
     )
-    jerk_limit_enabled = bool(config.get("ear_jerk_limit_enabled", True))
+    jerk_limit_enabled = bool(config.get("ear_jerk_limit_enabled", False))
     configured_velocity_limit = math.radians(
         float(config.get("ear_max_velocity_deg_s", 90.0))
     )
@@ -1897,9 +1897,9 @@ class MotionPlayer:
         ear_bridge_min_seconds: float = 0.12,
         ear_bridge_max_seconds: float = 0.8,
         ear_exit_phase_search_seconds: float = 0.15,
-        ear_velocity_limit_enabled: bool = True,
-        ear_acceleration_limit_enabled: bool = True,
-        ear_jerk_limit_enabled: bool = True,
+        ear_velocity_limit_enabled: bool = False,
+        ear_acceleration_limit_enabled: bool = False,
+        ear_jerk_limit_enabled: bool = False,
         ear_max_velocity_deg_s: float = 90.0,
         ear_max_acceleration_deg_s2: float = 500.0,
         ear_max_jerk_deg_s3: float = 4000.0,

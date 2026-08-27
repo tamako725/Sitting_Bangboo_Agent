@@ -5,6 +5,9 @@
 MAX98357A 真机音频的独占播放、DMA 自动恢复和 systemd 部署见
 [MAX98357A_AUDIO.md](MAX98357A_AUDIO.md)。
 
+DM电机扭矩/估算电流、耳朵舵机反馈电流的真机原始数据及平均值、峰值采集见
+[真机电机参数采集](docs/真机电机参数采集.md)。
+
 ## 当前分支更新（2026-08-14）
 
 - 远程视觉改为端到端帧引用：Pi记录相机`SensorTimestamp`与MPEG-TS PTS的对应关系，
@@ -237,7 +240,7 @@ sudo /usr/bin/python3 ROS/src/bangboo_body/scripts/bangboo_usb_autoconnect.py \
   --chmod 666
 ```
 
-确认CAN0已经UP；真机启动脚本只检查这个状态，不会替你创建接口：
+确认CAN0已经UP；真机启动脚本不会替你创建接口：
 
 ```bash
 ip -details link show can0
@@ -245,6 +248,19 @@ candump can0
 ```
 
 `candump`用于现场诊断，确认有报文后按 `Ctrl+C` 退出，再启动完整项目，避免长时间占用终端。
+
+生产部署会对CAN交付链路做硬性实时保护：
+
+- `dm_can_rx`：SCHED_FIFO 80，项目允许的最高优先级。
+- `dm_control`：SCHED_FIFO 79，仅低于CAN接收。
+- `slcand`：SCHED_FIFO 75。
+- DM SocketCAN套接字使用普通用户无需`CAP_NET_ADMIN`即可设置的最高`SO_PRIORITY=6`；当前`pfifo_fast`下6和7都映射到最高发送band。现有命令ID `0x001–0x003`和反馈ID `0x011–0x013`本身也处于CAN总线高仲裁优先级。
+- 树莓派5/RP1上CANable所在xHCI IRQ实际固定在CPU0且拒绝用户迁移；`slcand`及DM收发线程因此跟随到CPU0，Agent、Firefox和普通ROS负载限制在CPU1–3。
+- DM进程必须成功执行`mlockall(MCL_CURRENT|MCL_FUTURE)`，两个CAN线程进入FIFO前预触256 KiB栈页。
+- DM控制链与ROS/DDS状态发布已经解耦：FIFO79控制线程只读取无等待命令快照并写SocketCAN，FIFO80接收线程只解析反馈并更新双缓冲快照；`/body_motors/state`由普通优先级ROS executor线程发布。DDS发布阻塞不会再暂停下一周期CAN命令。
+- DM套接字启用内核接收时间戳和`SO_RXQ_OVFL`，状态消息同时上报控制周期超限、快照丢弃、逐轴真实反馈间隔及内核到用户态处理延迟，用于区分CAN控制链停顿和ROS观测链停顿。
+
+`start_all.sh hardware`会审计优先级、CPU亲和性、USB IRQ亲和性和已锁定内存；任一条件未生效都拒绝继续真机启动。证据保存在`runtime/logs/can-realtime-protection.log`。
 
 ## 耳朵舵机通信架构
 
@@ -270,7 +286,9 @@ Agent / 动作播放器
 - Agent 和动作播放器向 `/ear_servo/target` 发布四轴目标；`body_control_node` 在机身完成
   启动对齐后向 `/ear_servo/command` 发出同步回中命令。
 - 控制节点向 `/ear_servo/status` 发布位置、电流、温度、回中状态和逐轴保护状态，并订阅
-  `/body_motors/state` 作为通信丢失自动恢复的机身在线条件。
+  `/body_motors/state` 作为机身在线条件。三轴离线后先统一失能，再以零增益报文观察反馈；
+  只有反馈连续稳定至少1秒且实测频率不低于80 Hz，才显式重新使能，并等待三轴新反馈均
+  确认`state==1`后重新回中。回中期间任一轴`state!=1`会立即中止并锁定失能保护。
 - 独立耳朵测试改用 `/ear_servo/test_target`、`/ear_servo/test_command` 和
   `/ear_servo/test_status`，不会接收 Agent 的正式命令，避免测试时误驱动真机动作链。
 
