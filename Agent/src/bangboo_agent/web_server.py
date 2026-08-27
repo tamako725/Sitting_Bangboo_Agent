@@ -35,9 +35,11 @@ async def state_ws(r):
 async def cleanup(app): app["audio"].close()
 
 def main(root):
-    p=argparse.ArgumentParser(); p.add_argument("--host",default="127.0.0.1"); p.add_argument("--port",type=int,default=8879); p.add_argument("--config",default=str(root/"config"/"agent.toml")); p.add_argument("--llm",action="store_true"); p.add_argument("--llm-endpoint",default="http://127.0.0.1:8001/v1"); p.add_argument("--llm-model",default="qwen3.8-27b"); p.add_argument("--llm-timeout",type=float,default=2.5); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument("--host",default="127.0.0.1"); p.add_argument("--port",type=int,default=6006); p.add_argument("--config",default=str(root/"config"/"agent.toml")); p.add_argument("--llm",action="store_true"); p.add_argument("--llm-endpoint",default="http://127.0.0.1:8001/v1"); p.add_argument("--llm-model",default="qwen3-vl-4b-instruct"); p.add_argument("--llm-timeout",type=float,default=8.0); a=p.parse_args()
+    config=load_config(a.config)
     selector=OpenAICompatibleSelector(a.llm_endpoint,a.llm_model,a.llm_timeout) if a.llm else None
-    core=ExperienceEngine(selector); cfg=dict(load_config(a.config)["audio_input"]); cfg["asr_enabled"]=True
+    core=ExperienceEngine(selector,config["character"]["profile"]); cfg=dict(config["audio_input"]); cfg["asr_enabled"]=True
     app=web.Application(client_max_size=2*1024*1024); app["core"]=core; app["audio"]=WebAudioBridge(cfg,core); app["sequence"]=0; app["latest"]={"status":"ready","result":None}; app["web_index"]=root/"client_example"/"web"/"index.html"
-    app.router.add_get("/",index); app.router.add_get("/healthz",health); app.router.add_get("/api/v1/test/state",state); app.router.add_post("/api/v1/test/simulate",simulate); app.router.add_get("/ws/audio",audio_ws); app.router.add_get("/ws/state",state_ws); app.on_cleanup.append(cleanup)
+    async def audio_state(r): return web.json_response(r.app["audio"].latest_state())
+    app.router.add_get("/",index); app.router.add_get("/healthz",health); app.router.add_get("/api/v1/test/state",state); app.router.add_get("/api/v1/audio-state",audio_state); app.router.add_post("/api/v1/test/simulate",simulate); app.router.add_get("/ws/audio",audio_ws); app.router.add_get("/ws/state",state_ws); app.on_cleanup.append(cleanup)
     print(f"[agent-test] http://{a.host}:{a.port} llm={a.llm}",flush=True); web.run_app(app,host=a.host,port=a.port,access_log=None,print=None); return 0

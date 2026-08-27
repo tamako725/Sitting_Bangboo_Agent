@@ -90,7 +90,10 @@ def build_instance_mode(config: dict, duration: float | None) -> dict:
     }
     physical = config["physical_input"]
     api = config["api"]
+    character = config.get("character", {}).get("profile", {})
     return {
+        "character_id": str(character.get("id", "eous")),
+        "character_revision": str(character.get("revision", "legacy-default")),
         "config_path": str(Path(config["config_path"]).resolve()),
         "config_sha256": _digest(effective_config),
         "ros_domain_id": os.environ.get("ROS_DOMAIN_ID", ""),

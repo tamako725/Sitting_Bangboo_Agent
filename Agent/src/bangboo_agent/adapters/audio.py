@@ -210,6 +210,10 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
     torch.set_num_threads(max(1, int(config.get("vad_threads", 1))))
     vad_model = load_silero_vad()
     endpoint = legacy.SpeechEndpointDetector()
+    vad_thresholds = legacy.AdaptiveVADThresholds(
+        config.get("vad_calibration_seconds", 2.5),
+        config.get("vad_threshold", legacy.VAD_THRESHOLD),
+    )
     loud_detector = legacy.LoudNoiseDetector()
     beat_detector = legacy.BeatDetector()
     recognizer = (
@@ -305,11 +309,14 @@ def audio_worker(config: dict, output_queue, stop_event) -> None:
                             speech_probability = float(
                                 vad_model(torch.from_numpy(frame), legacy.SAMPLE_RATE).item()
                             )
-                        is_speech_raw = speech_probability >= legacy.VAD_THRESHOLD
+                        calibrating = vad_thresholds.update(rms)
+                        speech_start, speech_continue = vad_thresholds.classify(
+                            speech_probability, rms
+                        )
                         event = endpoint.update(
                             frame,
-                            is_speech_raw and rms >= legacy.NEAR_FIELD_MIN_RMS,
-                            is_speech_raw,
+                            speech_start and not calibrating,
+                            speech_continue and not calibrating,
                         )
                         continuous["speech_detected"] = event in {
                             "speech_start", "speech_continue"

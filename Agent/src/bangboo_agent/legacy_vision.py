@@ -1144,6 +1144,14 @@ class HandGestureRecognizer:
     def _majority_label(self):
         if not self.vote_history:
             return "none"
+        # A short, deliberate gesture is easy to lose when the surrounding
+        # frames are `none`.  Let two consecutive positive recognitions acquire
+        # the gesture quickly; the majority vote still smooths its release.
+        if len(self.vote_history) >= 2:
+            previous = self.vote_history[-2][1]
+            latest = self.vote_history[-1][1]
+            if latest != "none" and latest == previous:
+                return latest
         counts = {}
         for _, label in self.vote_history:
             counts[label] = counts.get(label, 0) + 1

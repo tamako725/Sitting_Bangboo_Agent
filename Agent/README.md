@@ -2,6 +2,42 @@
 
 本目录是 Bangboo 的独立运行 Agent，当前版本为 `0.3.0`。它负责B/C/D感知采集、2026-07规则决策、可选用户身份/友好度/熟悉度、动作资源解析、7电机目标、动态表情、音频命令、ROS2发布和只读状态服务。
 
+当前 `agent/llm-cs` 分支还提供 Windows 本机采集、云端推理的联调链路：6006独立处理VAD/ASR，6008独立处理原始摄像头帧、视觉识别和B/C/D融合，8001上的Qwen3-VL-4B从合法候选中选择最终动作。4B同时接收结构化感知和一张未经YOLO裁剪的完整画面；画面仅在内存中等比缩放后提交，不落盘。
+
+## Windows云端联调快速启动
+
+云端依次启动4B、音频服务和视觉融合服务：
+
+```bash
+/root/miniconda3/bin/vllm serve /root/autodl-tmp/models/Qwen/Qwen3-VL-4B-Instruct \
+  --served-model-name qwen3-vl-4b-instruct --host 127.0.0.1 --port 8001 \
+  --dtype bfloat16 --max-model-len 8192 --gpu-memory-utilization 0.55 --enforce-eager
+
+python server.py --host 0.0.0.0
+python vision_server.py --host 0.0.0.0 --llm
+```
+
+本机建立双端口隧道：
+
+```bash
+ssh -N -L 6006:127.0.0.1:6006 -L 6008:127.0.0.1:6008 root@云机地址
+```
+
+Windows客户端：
+
+```powershell
+py -m pip install -r windows_client\requirements-windows.txt
+py windows_client\bombu_windows_client.py
+```
+
+默认使用“结构化B/C/D + 一张完整画面”。如需回退到本分支此前的纯结构化模式：
+
+```bash
+python vision_server.py --host 0.0.0.0 --llm --no-llm-image
+```
+
+最小服务端命令见 `SERVER_RUNBOOK.md`，触觉D线的后续硬件接入见 `docs/TACTILE_LINE_TODO.md`。
+
 工程运行时不会导入或访问旧 `Bangboo_Rule_Based_Agent-Head_with_sim`。识别源码、模型、Python环境、CUDA运行库、ffmpeg和XLA `libdevice` 均位于当前 `Agent` 内。相邻的 `../动作集` 是唯一的动作资源来源，并始终按只读方式访问；Agent不会在动作集内创建缓存、快照、日志或临时文件。
 
 ## 1. 系统边界
@@ -134,7 +170,7 @@ C线核心算法位于 `legacy_audio.py`，输入适配与状态发布位于 `ad
 
 - ALSA `arecord`，默认设备 `default`，16 kHz单声道、20 ms块。
 - Silero VAD与近场RMS门槛。
-- 约96 ms语音起点确认、200 ms预卷、约900 ms结束静音。
+- 约64 ms语音起点确认、200 ms预卷、约600 ms结束静音。
 - 有效语音最短0.35秒、最长10秒。
 - SenseVoiceSmall本地ASR和语音情绪。
 - 旧关键词变体、巨响和librosa节拍检测。

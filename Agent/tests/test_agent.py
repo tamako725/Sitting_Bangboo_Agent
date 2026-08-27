@@ -59,6 +59,14 @@ def test_paths_resolve_outside_agent_but_action_library_is_not_copied():
     assert not any(Path(config["agent_root"]).rglob("*.bvh"))
 
 
+def test_llm_cs_uses_eous_profile_and_active_llm_by_default():
+    config = load_config(CONFIG)
+    assert config["character"]["profile"]["id"] == "eous"
+    assert config["experience"]["mode"] == "active"
+    assert config["experience"]["commit_actions"] is True
+    assert config["experience"]["llm_enabled"] is True
+
+
 def test_all_bvh_and_expression_assets_are_valid():
     config = load_config(CONFIG)
     library = ActionLibrary(config["paths"]["action_library"])

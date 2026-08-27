@@ -1,0 +1,31 @@
+schema_version = 1
+id = "18"
+display_name = "18号"
+revision = "0.1.0"
+
+[selection]
+initiative = 0.88
+shyness = 0.08
+response_energy = 0.82
+max_shy_actions = 0
+max_high_intensity_actions = 2
+
+[candidate_bias]
+M1U0I0E1 = 1.0
+M1U0I1E1 = 1.0
+M2U0I0E1 = 0.6
+M2U0I1E0 = 0.8
+M2U0I1E1 = 1.0
+M3U0I0E1 = 0.5
+M4U0I1E1 = 0.7
+M1U1I1E0 = -1.5
+M2U1I1E1 = -1.2
+M4U1I1E0 = -1.5
+
+[fallback]
+rough_touch = ["M3U1I0E1", "M3U1I0E0"]
+touch = ["M3U0I0E1", "M3U0I0E0"]
+speech_detected = ["M2U0I0E0"]
+speech_text = ["M2U0I1E1", "M2U0I1E0", "M2U0I0E1"]
+face_present = ["M1U0I1E1", "M1U0I0E1", "M1U0I1E0"]
+idle = ["M4U0I1E1", "M4U0I0E1"]

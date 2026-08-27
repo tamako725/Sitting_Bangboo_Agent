@@ -4,6 +4,8 @@ from copy import deepcopy
 from pathlib import Path
 import tomllib
 
+from .character import load_character_profile
+
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "agent.toml"
 
@@ -36,6 +38,16 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
             config[section][name] = str(
                 (root / model).resolve() if not model.is_absolute() else model.resolve()
             )
+    character = config.get("character")
+    if not isinstance(character, dict):
+        raise ValueError("[character] configuration is required")
+    character_root = Path(character.get("root", "characters")).expanduser()
+    character_root = (
+        root / character_root if not character_root.is_absolute() else character_root
+    ).resolve()
+    character_id = str(character.get("id", "eous"))
+    character["root"] = str(character_root)
+    character["profile"] = load_character_profile(character_root, character_id)
     config["config_path"] = str(config_path)
     config["agent_root"] = str(root)
     return config

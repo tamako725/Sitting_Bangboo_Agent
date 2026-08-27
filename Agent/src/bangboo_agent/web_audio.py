@@ -18,6 +18,16 @@ class WebAudioBridge:
         self.experience = experience
         self.recognizer = AsyncParaformerASR(config)
         self._client_lock = asyncio.Lock()
+        self._latest_state = {
+            "sequence": 0, "monotonic_at": 0.0, "captured_at": 0.0,
+            "state": {"speech_detected": False, "asr_text": "",
+                      "asr_stage": "idle", "asr_is_final": False,
+                      "semantic_intent": "unknown",
+                      "semantic_intent_confidence": 0.0, "keyword": "none"},
+        }
+
+    def latest_state(self) -> dict:
+        return {**self._latest_state, "state": dict(self._latest_state["state"])}
 
     def close(self) -> None:
         self.recognizer.close()
@@ -37,6 +47,10 @@ class WebAudioBridge:
 
         vad_model = load_silero_vad()
         endpoint = legacy.SpeechEndpointDetector()
+        vad_thresholds = legacy.AdaptiveVADThresholds(
+            self.config.get("vad_calibration_seconds", 2.5),
+            self.config.get("vad_threshold", legacy.VAD_THRESHOLD),
+        )
         utterance = StreamingUtteranceBuffer(
             legacy.SAMPLE_RATE, legacy.FRAME_SIZE,
             int(self.config.get("asr_pre_roll_ms", 200)),
@@ -48,6 +62,10 @@ class WebAudioBridge:
         latest_intent = "unknown"
         latest_confidence = 0.0
         latest_keyword = "none"
+        asr_stage = "idle"
+        asr_is_final = False
+        final_received_at = None
+        final_hold_seconds = float(self.config.get("asr_final_hold_seconds", 2.0))
         last_meter = 0.0
         sequence = 0
         await ws.send_json({
@@ -72,11 +90,12 @@ class WebAudioBridge:
                 rms = float(np.sqrt(np.mean(frame.astype(np.float64) ** 2)))
                 with torch.inference_mode():
                     probability = float(vad_model(torch.from_numpy(frame), legacy.SAMPLE_RATE).item())
-                raw_speech = probability >= legacy.VAD_THRESHOLD
+                calibrating = vad_thresholds.update(rms)
+                speech_start, speech_continue = vad_thresholds.classify(probability, rms)
                 event = endpoint.update(
                     frame,
-                    raw_speech and rms >= legacy.NEAR_FIELD_MIN_RMS,
-                    raw_speech,
+                    speech_start and not calibrating,
+                    speech_continue and not calibrating,
                 )
                 transition = utterance.update(frame, event)
                 if transition is not None:
@@ -84,12 +103,18 @@ class WebAudioBridge:
                     if kind == "start":
                         active_id = self.recognizer.start(audio)
                         latest_text = ""
+                        latest_intent = "unknown"
+                        latest_confidence = 0.0
+                        latest_keyword = "none"
+                        final_received_at = None
+                        asr_stage, asr_is_final = "listening", False
                         await ws.send_json({"type": "guide", "level": "listening", "text": "检测到声音，正在聆听。"})
                     elif kind == "feed" and active_id is not None:
                         self.recognizer.feed(active_id, audio)
                     elif kind == "final" and active_id is not None:
                         self.recognizer.finish(active_id, audio)
                         active_id = None
+                        asr_stage, asr_is_final = "recognizing", False
                         await ws.send_json({"type": "guide", "level": "recognizing", "text": "正在生成 SeACo 终稿。"})
 
                 for result in self.recognizer.poll_all():
@@ -98,9 +123,26 @@ class WebAudioBridge:
                         latest_intent = result["intent"]
                         latest_confidence = result["intent_confidence"]
                         latest_keyword = result["keyword"]
+                        asr_stage, asr_is_final = "final", True
+                        final_received_at = now
                         await ws.send_json({"type": "result", **result})
                     else:
+                        asr_stage, asr_is_final = "streaming", False
                         await ws.send_json({"type": "partial", "text": latest_text})
+
+                if event == "speech_start" and not latest_text:
+                    asr_stage, asr_is_final = "listening", False
+
+                state_cleared = False
+                if (asr_is_final and final_received_at is not None
+                        and now - final_received_at >= final_hold_seconds):
+                    latest_text = ""
+                    latest_intent = "unknown"
+                    latest_confidence = 0.0
+                    latest_keyword = "none"
+                    asr_stage, asr_is_final = "idle", False
+                    final_received_at = None
+                    state_cleared = True
 
                 if now - last_meter >= 0.12:
                     last_meter = now
@@ -117,20 +159,30 @@ class WebAudioBridge:
                 snapshot = self._snapshot(
                     sequence, event in {"speech_start", "speech_continue"},
                     latest_text, latest_intent, latest_confidence, latest_keyword,
+                    asr_stage, asr_is_final,
                 )
-                decision = self.experience.update(snapshot, now)
-                if transition is not None or latest_text:
-                    await ws.send_json({"type": "agent_state", "result": decision})
+                self._latest_state = {
+                    "sequence": sequence, "monotonic_at": now,
+                    "captured_at": time.time(),
+                    "state": dict(snapshot["lines"]["C"]["data"]["state"]),
+                }
+                if transition is not None or latest_text or state_cleared:
+                    await ws.send_json({
+                        "type": "audio_state",
+                        "state": dict(snapshot["lines"]["C"]["data"]["state"]),
+                    })
 
     @staticmethod
     def _snapshot(sequence: int, speaking: bool, text: str, intent: str,
-                  confidence: float, keyword: str) -> dict:
+                  confidence: float, keyword: str, asr_stage: str = "idle",
+                  asr_is_final: bool = False) -> dict:
         return {
             "sequence": sequence, "monotonic_at": time.monotonic(),
             "lines": {
                 "B": {"stale": False, "data": {}},
                 "C": {"stale": False, "data": {"state": {
                     "speech_detected": speaking, "asr_text": text,
+                    "asr_stage": asr_stage, "asr_is_final": asr_is_final,
                     "semantic_intent": intent,
                     "semantic_intent_confidence": confidence,
                     "keyword": keyword,

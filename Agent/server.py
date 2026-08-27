@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from bangboo_agent.experience import ExperienceEngine, OpenAICompatibleSelector  # noqa: E402
+from bangboo_agent.config import load_config  # noqa: E402
 
 
 class TestState:
@@ -125,18 +126,19 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8879)
+    parser.add_argument("--port", type=int, default=6006)
     parser.add_argument("--llm", action="store_true")
     parser.add_argument("--llm-endpoint", default="http://127.0.0.1:8001/v1")
-    parser.add_argument("--llm-model", default="qwen3.8-27b")
-    parser.add_argument("--llm-timeout", type=float, default=2.5)
+    parser.add_argument("--llm-model", default="qwen3-vl-4b-instruct")
+    parser.add_argument("--llm-timeout", type=float, default=8.0)
     args = parser.parse_args()
     selector = (
         OpenAICompatibleSelector(args.llm_endpoint, args.llm_model, args.llm_timeout)
         if args.llm else None
     )
+    config = load_config(ROOT / "config" / "agent.toml")
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.state = TestState(ExperienceEngine(selector))
+    server.state = TestState(ExperienceEngine(selector, config["character"]["profile"]))
     print(f"[agent-test] http://{args.host}:{args.port} llm={args.llm}", flush=True)
     try:
         server.serve_forever(poll_interval=0.1)

@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlparse
 
 from .ipc import put_latest
+from .character import public_character
 from .motion import ActionLibrary
 from .state_io import read_json
 
@@ -121,6 +122,10 @@ class StateApiHandler(BaseHTTPRequestHandler):
                 {
                     "ok": healthy,
                     "service": "bangboo-agent",
+                    "character": getattr(
+                        self.server, "character",
+                        {"id": "eous", "display_name": "01／伊埃斯", "revision": "legacy-default"},
+                    ),
                     "instance_id": instance.get("instance_id"),
                     "pid": instance.get("pid"),
                     "mode_id": instance.get("mode_id"),
@@ -234,6 +239,7 @@ def api_worker(config: dict, stop_event, video_queue=None, audio_queue=None) -> 
     server = ThreadingHTTPServer((api["host"], int(api["port"])), StateApiHandler)
     server.timeout = 0.05
     server.runtime = Path(config["paths"]["runtime"])
+    server.character = public_character(config["character"]["profile"])
     state_path = config.get("_instance", {}).get("state_path")
     server.instance_state_path = Path(state_path) if state_path else None
     server.asset_summary = ActionLibrary(config["paths"]["action_library"]).summary()

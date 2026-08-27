@@ -1067,8 +1067,17 @@ class OpenCVCameraAdapter:
                     None, now, timestamp_ms
                 )
             else:
+                # The primary-person crop often cuts off a hand at the lower or
+                # side edge. MediaPipe can localize the hand itself, so use the
+                # complete camera frame by default and retain the crop as a
+                # configurable fallback for crowded scenes.
+                gesture_frame = (
+                    frame
+                    if bool(self.config.get("gesture_use_full_frame", True))
+                    else cropped_bgr
+                )
                 hand_gesture, hand_gesture_score = self.hand_gesture.update(
-                    cropped_bgr, now, timestamp_ms
+                    gesture_frame, now, timestamp_ms
                 )
         else:
             if is_occluded:

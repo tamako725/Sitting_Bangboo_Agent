@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import base64
 from dataclasses import asdict, dataclass, field
 import json
+from pathlib import Path
 import time
 from typing import Callable
 from urllib import request
+
+from .character import load_character_profile, public_character
 
 
 IDLE = "M4U0I0E1"
@@ -128,8 +132,10 @@ class VisitorSession:
             elif self.phase == "farewell":
                 self.reset()
 
-        if self.started_at is not None and now - self.started_at >= 120.0:
-            self.phase = "farewell"
+        # A visitor staying in view is still an active interaction. Session
+        # duration alone must not force `farewell`; that previously locked all
+        # long-running Windows tests to the single farewell action after 120s.
+        # Farewell is entered only through the absence transition above.
         if facts["safety_stop"]:
             self.phase = "boundary"
         elif facts["touch_active"]:
@@ -141,6 +147,11 @@ class VisitorSession:
         elif facts["speech_text"]:
             self.phase = "responding"
         elif present and self.phase == "discovered":
+            self.phase = "greeting"
+        elif (present and facts["asr_stage"] == "idle"
+              and self.phase in {"listening", "responding"}):
+            # A final ASR result is a bounded event, not permanent context.
+            # Once C returns to idle, resume visually driven interaction.
             self.phase = "greeting"
 
     def record(self, code: str, now: float) -> None:
@@ -160,6 +171,7 @@ def normalize_perception(snapshot: dict) -> dict:
     audio = audio_payload.get("state") or {}
     touch = physical.get("touch_state") or {}
     safety = physical.get("safety_state") or {}
+    physical_state = physical.get("physical_state") or {}
     identity = vision.get("identity") or {}
     force = float(touch.get("force", 0.0) or 0.0)
     return {
@@ -170,21 +182,34 @@ def normalize_perception(snapshot: dict) -> dict:
         "speech_detected": bool(audio.get("speech_detected")),
         "speech_text": str(audio.get("asr_text") or ""),
         "speech_final": bool(audio.get("asr_is_final", bool(audio.get("asr_text")))),
+        "asr_stage": str(audio.get("asr_stage") or "idle"),
         "intent": str(audio.get("semantic_intent") or "unknown"),
         "intent_confidence": float(audio.get("semantic_intent_confidence", 0.0) or 0.0),
         "keyword": str(audio.get("keyword") or "none"),
         "touch_active": bool(touch.get("touch_detected")),
         "touch_area": str(touch.get("touch_area") or "none"),
         "rough_touch": bool(touch.get("rough") or force >= 0.8),
+        "touch_force": force,
+        "being_moved": bool(physical_state.get("being_moved")),
+        "shake_detected": bool(physical_state.get("shake_detected")),
+        "body_posture": str(physical_state.get("body_posture") or "unknown"),
+        "physical_state": str(physical_state.get("physical_state") or "neutral"),
+        "fall_detected": bool(physical_state.get("fall_detected")),
         "abuse_level": int(audio.get("abuse_level", 0) or 0),
-        "safety_stop": bool(safety.get("emergency_stop") or safety.get("fall_detected")),
+        "safety_stop": bool(safety.get("emergency_stop") or safety.get("fall_detected")
+                            or physical_state.get("fall_detected")),
         "source_sequence": snapshot.get("sequence"),
     }
 
 
 class CandidateBuilder:
-    def __init__(self, cards: dict[str, ActionCard]):
+    def __init__(self, cards: dict[str, ActionCard], *, max_shy_actions: int = 1,
+                 max_high_intensity_actions: int = 2,
+                 candidate_bias: dict[str, float] | None = None):
         self.cards = cards
+        self.max_shy_actions = max(0, int(max_shy_actions))
+        self.max_high_intensity_actions = max(0, int(max_high_intensity_actions))
+        self.candidate_bias = dict(candidate_bias or {})
 
     def build(self, session: VisitorSession, facts: dict, now: float) -> list[str]:
         if facts["safety_stop"]:
@@ -193,6 +218,11 @@ class CandidateBuilder:
             return ["COMMAND_STOP"]
         candidates = []
         for code, card in self.cards.items():
+            bias = float(self.candidate_bias.get(code, 0.0))
+            # A strongly negative character bias disables a non-safety action
+            # before the LLM sees it. Softer biases affect cooldown and order.
+            if bias <= -1.0:
+                continue
             if not card.playable or session.phase not in card.allowed_phases:
                 continue
             if card.requires_touch and not facts["touch_active"]:
@@ -205,14 +235,19 @@ class CandidateBuilder:
                 continue
             if session.recent_actions and session.recent_actions[-1] == code:
                 continue
-            if code in SHY_CODES and session.shy_count >= 1:
+            if code in SHY_CODES and session.shy_count >= self.max_shy_actions:
                 continue
-            if code in HIGH_INTENSITY_CODES and session.high_intensity_count >= 2:
+            if (
+                code in HIGH_INTENSITY_CODES
+                and session.high_intensity_count >= self.max_high_intensity_actions
+            ):
                 continue
             last = session.action_times.get(code)
-            if last is not None and now - last < card.cooldown_seconds:
+            cooldown_scale = min(2.0, max(0.5, 1.0 - 0.35 * bias))
+            if last is not None and now - last < card.cooldown_seconds * cooldown_scale:
                 continue
             candidates.append(code)
+        candidates.sort(key=lambda code: self.candidate_bias.get(code, 0.0), reverse=True)
         return candidates or [IDLE]
 
 
@@ -221,57 +256,124 @@ class OpenAICompatibleSelector:
         self.endpoint, self.model, self.timeout = endpoint.rstrip("/"), model, timeout
 
     def __call__(self, payload: dict) -> dict:
-        prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        image_jpeg = payload.get("_image_jpeg")
+        character = payload.get("character") or {}
+        persona = str(character.get("persona") or "").strip()
+        public_payload = dict(payload)
+        public_payload.pop("_image_jpeg", None)
+        public_character_payload = dict(character)
+        public_character_payload.pop("persona", None)
+        public_payload["character"] = public_character_payload
+        prompt = json.dumps(public_payload, ensure_ascii=False, separators=(",", ":"))
+        system_prompt = (
+            "你负责为实体邦布选择动作。只从allowed_actions选择一个动作，"
+            "输出JSON对象，字段为action_code、confidence、reason、desired_effect。"
+            "reason和desired_effect各不超过20个汉字，直接给结论，不复述输入。"
+            "角色偏好只能用于合法候选之间的选择，不得放宽安全、触摸前提或动作可播放性。"
+            "action_bias为角色对动作的偏好提示：正值越大越偏好，负值越小越应避免；"
+            "它不是安全许可，也不能选择allowed_actions之外的动作。"
+        )
+        if persona:
+            system_prompt += "\n\n当前角色人格：\n" + persona
+        user_content = prompt
+        if image_jpeg:
+            encoded = base64.b64encode(image_jpeg).decode("ascii")
+            user_content = [
+                {"type": "image_url", "image_url": {
+                    "url": f"data:image/jpeg;base64,{encoded}",
+                }},
+                {"type": "text", "text": prompt},
+            ]
         body = json.dumps({
             "model": self.model,
             "temperature": 0.3,
-            "max_tokens": 256,
+            "max_tokens": 80,
             "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
-                {"role": "system", "content": "只从allowed_actions选择一个动作，输出JSON对象，字段为action_code、confidence、reason、desired_effect。"},
-                {"role": "user", "content": prompt},
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
             ],
         }, ensure_ascii=False).encode("utf-8")
         req = request.Request(
             f"{self.endpoint}/chat/completions", data=body,
             headers={"Content-Type": "application/json"}, method="POST",
         )
+        request_started = time.monotonic()
         with request.urlopen(req, timeout=self.timeout) as response:
             value = json.loads(response.read().decode("utf-8"))
+        latency_ms = round((time.monotonic() - request_started) * 1000.0, 2)
         message = value["choices"][0]["message"]
         content = str(message.get("content") or "").strip()
         if not content:
             raise ValueError("model returned no final content")
         if content.startswith("```"):
             content = content.split("\n", 1)[1].rsplit("```", 1)[0]
-        return json.loads(content)
+        result = json.loads(content)
+        result["latency_ms"] = latency_ms
+        result["image_attached"] = bool(image_jpeg)
+        return result
 
 
 class ExperienceEngine:
     """Shared decision core used by formal and web-test entry points."""
 
-    def __init__(self, selector: Callable[[dict], dict] | None = None):
+    def __init__(self, selector: Callable[[dict], dict] | None = None,
+                 character_profile: dict | None = None):
+        if character_profile is None:
+            character_profile = load_character_profile(
+                Path(__file__).resolve().parents[2] / "characters", "eous"
+            )
+        self.character = character_profile
         self.cards = default_action_cards()
         self.session = VisitorSession()
-        self.candidates = CandidateBuilder(self.cards)
+        selection = character_profile.get("selection", {})
+        self.candidates = CandidateBuilder(
+            self.cards,
+            max_shy_actions=int(selection.get("max_shy_actions", 1)),
+            max_high_intensity_actions=int(
+                selection.get("max_high_intensity_actions", 2)
+            ),
+            candidate_bias=character_profile.get("candidate_bias", {}),
+        )
         self.selector = selector
         self._last_model_at = float("-inf")
         self._last_model_signature: tuple | None = None
         self._last_model_result: dict | None = None
 
-    def update(self, snapshot: dict, now: float | None = None, *, commit: bool = False) -> dict:
+    def update(self, snapshot: dict, now: float | None = None, *, commit: bool = False,
+               allow_model_inference: bool = True,
+               force_model_inference: bool = False,
+               image_jpeg: bytes | None = None) -> dict:
         now = time.monotonic() if now is None else float(now)
         facts = normalize_perception(snapshot)
         self.session.update(facts, now)
         allowed = self.candidates.build(self.session, facts, now)
         fallback = self._fallback(facts, allowed)
         payload = {
+            "character": {
+                **public_character(self.character),
+                "persona": self.character["persona"],
+            },
             "phase": self.session.phase,
             "visitor_seconds": round(now - self.session.started_at, 3) if self.session.started_at else 0.0,
             "perception": facts,
             "recent_actions": list(self.session.recent_actions),
             "allowed_actions": allowed,
+            "allowed_action_cards": [
+                {
+                    "action_code": code,
+                    "display_name": self.cards[code].display_name,
+                    "pool": self.cards[code].pool,
+                    "intensity": self.cards[code].intensity,
+                }
+                for code in allowed
+                if code in self.cards
+            ],
         }
+        if image_jpeg:
+            # Private transport-only field. The selector removes it from the
+            # structured JSON and attaches exactly one image to the user turn.
+            payload["_image_jpeg"] = image_jpeg
         selected, model_error = fallback, None
         model_result = None
         signature = (
@@ -280,7 +382,9 @@ class ExperienceEngine:
             facts["abuse_level"], tuple(allowed),
         )
         should_infer = signature != self._last_model_signature or now - self._last_model_at >= 0.3
-        if self.selector is not None and not any(code in SAFETY_CODES for code in allowed) and should_infer:
+        if (allow_model_inference and self.selector is not None
+                and not any(code in SAFETY_CODES for code in allowed)
+                and (should_infer or force_model_inference)):
             try:
                 model_result = self.selector(payload)
                 self._last_model_at = now
@@ -291,8 +395,13 @@ class ExperienceEngine:
                 model_error = f"{type(error).__name__}: {error}"
                 selected = fallback
         elif self._last_model_result is not None:
-            model_result = self._last_model_result
-            selected = str(model_result.get("action_code", ""))
+            cached_action = str(self._last_model_result.get("action_code", ""))
+            # Never carry an older model choice into a newly changed candidate
+            # set. Doing so is safe after fallback, but produces a misleading
+            # action_not_allowed in the client and obscures the actual cause.
+            if cached_action in allowed:
+                model_result = self._last_model_result
+                selected = cached_action
         accepted = selected in allowed
         rejection = None if accepted else "action_not_allowed"
         if not accepted:
@@ -301,35 +410,51 @@ class ExperienceEngine:
             self.session.record(selected, now)
         return {
             "schema_version": 1,
+            "character": public_character(self.character),
             "source_perception_sequence": facts["source_sequence"],
             "session": asdict(self.session),
             "facts": facts,
             "allowed_actions": allowed,
             "selected_action": selected,
+            "selected_action_name": (
+                self.cards[selected].display_name if selected in self.cards else selected
+            ),
             "fallback_action": fallback,
+            "fallback_action_name": (
+                self.cards[fallback].display_name if fallback in self.cards else fallback
+            ),
+            "selection_source": "model" if model_result is not None and model_error is None
+                                and rejection is None else "fallback",
             "model_result": model_result,
             "model_error": model_error,
+            "model_image_attached": bool(
+                model_result and model_result.get("image_attached")
+            ),
+            "model_latency_ms": (
+                model_result.get("latency_ms") if model_result else None
+            ),
             "rejection_reason": rejection,
             "committed": commit,
             "monotonic_at": now,
         }
 
-    @staticmethod
-    def _fallback(facts: dict, allowed: list[str]) -> str:
+    def _fallback(self, facts: dict, allowed: list[str]) -> str:
         if facts["safety_stop"] and "SAFETY_OVERRIDE" in allowed:
             return "SAFETY_OVERRIDE"
         if facts["intent"] == "command_stop" and "COMMAND_STOP" in allowed:
             return "COMMAND_STOP"
+        fallback = self.character.get("fallback", {})
         preferences = []
         if facts["rough_touch"]:
-            preferences += ["M3U1I0E1", "M3U1I0E0"]
+            preferences += fallback.get("rough_touch", [])
         elif facts["touch_active"]:
-            preferences += ["M3U0I0E1", "M3U0I0E0"]
+            preferences += fallback.get("touch", [])
         elif facts["speech_detected"]:
-            preferences += ["M2U0I0E0"]
+            preferences += fallback.get("speech_detected", [])
         elif facts["speech_text"]:
-            preferences += ["M2U0I1E0", "M2U0I0E1"]
+            preferences += fallback.get("speech_text", [])
         elif facts["face_present"]:
-            preferences += ["M1U0I0E1", "M1U0I1E0"]
+            preferences += fallback.get("face_present", [])
+        preferences += fallback.get("idle", [])
         preferences += [IDLE]
         return next((code for code in preferences if code in allowed), allowed[0])

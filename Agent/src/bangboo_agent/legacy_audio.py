@@ -121,10 +121,10 @@ SAMPLE_RATE = 16000   # Silero VAD要求的采样率(支持8000/16000)，SenseVo
 FRAME_SIZE = 512       # Silero VAD在16kHz下要求每次输入正好512个样本，不能随便改
 FRAME_DURATION_MS = FRAME_SIZE / SAMPLE_RATE * 1000  # 由FRAME_SIZE反推，约32ms
 
-VAD_THRESHOLD = 0.5            # Silero VAD输出的语音概率，超过这个值算"这一帧是人声"
-SPEECH_START_CONFIRM_MS = 96   # 连续多久都判定为人声，才真正确认"开始说话"(对应文档60-100ms)
-SPEECH_END_SILENCE_MS = 900    # 静音持续多久才判定"说话结束"(原600ms偏紧，长句子中间的自然停顿
-                                # /换气容易超过这个时长导致被提前切断，放宽到900ms留更多余地)
+VAD_THRESHOLD = 0.45           # 与引导校准链路的实测起点一致
+VAD_CONTINUE_THRESHOLD = 0.33  # 已开始后使用较低门槛，避免句中轻声被切断
+SPEECH_START_CONFIRM_MS = 64   # 2帧（约64ms）确认，保留短称呼的句首
+SPEECH_END_SILENCE_MS = 600    # 优先保证实时体感；现场若出现句中误切可再调高
 MAX_RECORDING_SECONDS = 10     # 最大录音时长上限，防止异常情况下永不触发结束
 
 # 近场语音过滤：单声道麦克风没有方向信息，没法做真正的"声源定位/离得多近"判断，
@@ -136,11 +136,40 @@ MAX_RECORDING_SECONDS = 10     # 最大录音时长上限，防止异常情况�
 # 过滤掉远处的人)，不应该用来判断"这段话有没有说完"——一旦已经确认在录某人的话，
 # 说话过程中音量的自然起伏(轻声的字、换气前后)不该被误判成"这人不说话了"，
 # 终点判断只看纯VAD结果，不再叠加近场门槛，否则长句子容易被提前切断。
-NEAR_FIELD_MIN_RMS = 0.02  # 声音RMS低于这个值，即使VAD判断是人声，也不采纳为"离得足够近"(占位，需实测校准)
+NEAR_FIELD_MIN_RMS = 0.006  # 校准链路的启动值；生产链路会再根据环境底噪自适应
 
 SPEECH_START_CONFIRM_FRAMES = max(1, round(SPEECH_START_CONFIRM_MS / FRAME_DURATION_MS))
 SPEECH_END_SILENCE_FRAMES = max(1, round(SPEECH_END_SILENCE_MS / FRAME_DURATION_MS))
 MAX_RECORDING_FRAMES = round(MAX_RECORDING_SECONDS * 1000 / FRAME_DURATION_MS)
+
+
+class AdaptiveVADThresholds:
+    """从环境底噪校准近场RMS门槛，并为语音延续判断提供滞回。"""
+
+    def __init__(self, calibration_seconds=2.5, vad_threshold=VAD_THRESHOLD):
+        self.calibration_frames = max(
+            1, round(float(calibration_seconds) * SAMPLE_RATE / FRAME_SIZE)
+        )
+        self.vad_threshold = float(vad_threshold)
+        self.rms_threshold = NEAR_FIELD_MIN_RMS
+        self.noise_rms = 0.0
+        self._samples = []
+
+    @property
+    def calibrating(self):
+        return len(self._samples) < self.calibration_frames
+
+    def update(self, rms):
+        if self.calibrating:
+            self._samples.append(float(rms))
+            self.noise_rms = float(np.median(self._samples))
+            self.rms_threshold = float(np.clip(self.noise_rms * 2.5, 0.002, 0.03))
+        return self.calibrating
+
+    def classify(self, probability, rms):
+        start = probability >= self.vad_threshold and rms >= self.rms_threshold
+        continuing = probability >= max(0.08, min(0.9, self.vad_threshold - 0.12))
+        return start, continuing
 
 
 def get_audio_input_device():

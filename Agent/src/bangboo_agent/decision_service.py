@@ -4,6 +4,7 @@ from queue import Full
 import time
 
 from .decision import RuleEngine
+from .character import public_character
 from .experience import ExperienceEngine, OpenAICompatibleSelector
 from .legacy_decision import action_code_to_audio_id
 from .ipc import drain_latest
@@ -18,10 +19,11 @@ def decision_worker(config: dict, input_queue, relationship_queue, stop_event) -
     if experience_config.get("llm_enabled", False):
         selector = OpenAICompatibleSelector(
             str(experience_config.get("llm_endpoint", "http://127.0.0.1:8001/v1")),
-            str(experience_config.get("llm_model", "qwen3.8-27b")),
+            str(experience_config.get("llm_model", "qwen3-vl-4b-instruct")),
             float(experience_config.get("llm_timeout_seconds", 2.5)),
         )
-    experience = ExperienceEngine(selector)
+    character_profile = config["character"]["profile"]
+    experience = ExperienceEngine(selector, character_profile)
     writer = ChangeAwareWriter(f"{config['paths']['runtime']}/decision_snapshot.json", 0.5)
     experience_writer = ChangeAwareWriter(
         f"{config['paths']['runtime']}/experience_snapshot.json", 0.5
@@ -46,6 +48,7 @@ def decision_worker(config: dict, input_queue, relationship_queue, stop_event) -
             commit=bool(experience_config.get("commit_actions", False)),
         )
         decision["experience"] = experience_decision
+        decision["character"] = public_character(character_profile)
         if experience_config.get("mode") == "active":
             decision["legacy_action_code"] = decision["action_code"]
             decision["action_code"] = experience_decision["selected_action"]

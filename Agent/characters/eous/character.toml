@@ -1,0 +1,29 @@
+schema_version = 1
+id = "eous"
+display_name = "01／伊埃斯"
+revision = "0.1.0"
+
+[selection]
+initiative = 0.70
+shyness = 0.55
+response_energy = 0.68
+max_shy_actions = 1
+max_high_intensity_actions = 2
+
+[candidate_bias]
+M1U0I0E1 = 0.8
+M1U0I1E0 = 0.6
+M1U0I1E1 = 0.7
+M1U1I1E0 = 0.4
+M2U0I1E0 = 0.6
+M2U0I1E1 = 0.7
+M3U0I1E0 = 0.5
+M4U0I1E1 = 0.4
+
+[fallback]
+rough_touch = ["M3U1I0E1", "M3U1I0E0"]
+touch = ["M3U0I0E1", "M3U0I0E0"]
+speech_detected = ["M2U0I0E0"]
+speech_text = ["M2U0I1E0", "M2U0I0E1"]
+face_present = ["M1U0I0E1", "M1U0I1E0"]
+idle = ["M4U0I0E1", "M1U0I0E0"]
