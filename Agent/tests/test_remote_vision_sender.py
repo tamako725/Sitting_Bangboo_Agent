@@ -30,6 +30,13 @@ def _state(*, present: bool = True, track: str = "primary:1") -> dict:
             "error": None,
             "captured_at": 1234.5,
             "monotonic_at": 456.7,
+            "frame_ref": {
+                "stream_session_id": "pi-camera-test",
+                "frame_id": 12,
+                "video_pts": 54000,
+                "video_time_base_num": 1,
+                "video_time_base_den": 90000,
+            },
             "performance": {"yolo_fps": 19.2, "vision_total_ms": 5.4},
         },
     }
@@ -102,6 +109,7 @@ def test_posts_structured_vision_state_with_auth(monkeypatch, tmp_path):
         assert payload["sequence"] == 1
         assert payload["captured_at"] == 1234.5
         assert payload["monotonic_at"] == 456.7
+        assert payload["frame_ref"] == _state()["meta"]["frame_ref"]
         assert payload["state"]["person_present"] is True
         assert payload["state"]["meta"]["status"] == "ok"
         assert payload["state"]["meta"]["inference_ms"] == 5.4
@@ -169,6 +177,20 @@ def test_throttles_unchanged_heartbeats_but_keeps_state_changes(monkeypatch):
     finally:
         sender.close()
         server.shutdown(); server.server_close(); thread.join(timeout=1.0)
+
+
+def test_equal_rate_heartbeat_does_not_quantize_to_half_rate(monkeypatch):
+    sender = RemoteVisionSender({"enabled": True, "publish_fps": 20.0})
+    sender.thread = threading.current_thread()
+    timestamps = iter((100.0, 100.049, 100.099))
+    monkeypatch.setattr(time, "monotonic", lambda: next(timestamps))
+    try:
+        sender.submit(_state())
+        sender.submit(_state())
+        sender.submit(_state())
+        assert sender.sequence == 3
+    finally:
+        sender.thread = None
 
 
 def test_latest_only_replacement_is_counted(monkeypatch):

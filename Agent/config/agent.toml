@@ -39,7 +39,7 @@ jpeg_quality = 78
 # enough to run once for every B-line state update. Keep both rates aligned to
 # avoid timer quantization. The bridge publishes 20 FPS and TensorRT has enough
 # headroom to process each newest frame without queueing stale work.
-preview_fps = 15.0
+preview_fps = 20.0
 vision_state_fps = 20.0
 yolo_fps = 20.0
 candidate_face_fps = 5.0
@@ -72,25 +72,80 @@ metrics_snapshot_fps = 2.0
 [audio_input]
 enabled = true
 backend = "arecord"
-device = "default"
+# HK MIC exposes native 48 kHz stereo PCM. Capture its active left channel
+# directly and resample to the 16 kHz mono format used by VAD and Paraformer.
+device = "hw:CARD=MIC,DEV=0"
 sample_rate = 16000
+capture_sample_rate = 48000
+capture_channels = 2
+capture_channel = 0
 chunk_ms = 20
 publish_fps = 10.0
 calibration_seconds = 1.0
 clipping_ratio_limit = 0.05
-asr_enabled = false
+asr_enabled = true
+# Match the MrMytheo_agent C-line: Paraformer Online emits partial text and
+# SeACo Paraformer performs the final hotword-aware utterance recognition.
+asr_backend = "paraformer"
+asr_online_model = "models/paraformer-online"
+asr_hotword_model = "models/seaco-paraformer-hotword-bf16"
+# SenseVoice assets are retained as an explicit rollback option but are not
+# loaded while asr_backend="paraformer".
 asr_model = "models/SenseVoiceSmall"
+asr_tensorrt_engine = "models/SenseVoiceSmall/sensevoice_fp16.engine"
+asr_tensorrt_enabled = false
 intent_model = "models/bge-small-zh-v1.5"
+# Keep the latency-sensitive streaming model and the small intent encoder on
+# CPU.  Run the expensive utterance-final SeACo pass on the Orin GPU.
+asr_online_device = "cpu"
+asr_hotword_device = "cuda:0"
+# BF16 is intentionally GPU-only. Using the same fallback device makes CUDA
+# failures explicit instead of silently loading the ASR model on the CPU.
+asr_hotword_fallback_device = "cuda:0"
+asr_hotword_precision = "bf16"
+intent_device = "cpu"
+# Legacy shared-device key retained for SenseVoice rollback compatibility.
 asr_device = "cpu"
+asr_fallback_device = "cpu"
 asr_threads = 4
 vad_threads = 1
-asr_language = "auto"
-asr_min_audio_seconds = 0.35
+asr_language = "zh"
+asr_hotwords = "邦布 伊埃斯"
 asr_max_audio_seconds = 10.0
-asr_pre_roll_ms = 200
+asr_pre_roll_ms = 500
 asr_result_ttl_seconds = 5.0
 reconnect_min_seconds = 0.5
 reconnect_max_seconds = 8.0
+
+[remote_audio_output]
+# Orin keeps microphone capture, VAD, local ASR and semantic inference local;
+# only the completed structured C-line state crosses the dedicated Ethernet link.
+enabled = true
+endpoint = "http://192.168.50.2:8879/api/v1/perception/audio"
+token_env = "BANGBOO_AUDIO_TOKEN"
+token_file = "~/.config/bangboo/audio-token"
+source = "orin"
+publish_fps = 10.0
+connect_timeout_seconds = 0.5
+request_timeout_seconds = 2.0
+retry_seconds = 0.5
+
+[local_audio_monitor]
+# Local, read-only view of the independent ASR state. Keep this loopback-only.
+enabled = true
+host = "127.0.0.1"
+port = 8877
+
+[remote_audio_input]
+# Enable this section only on the Raspberry Pi and set audio_input.enabled=false.
+enabled = false
+# Bind only the Raspberry Pi's dedicated Ethernet address, never 0.0.0.0.
+host = "192.168.50.2"
+port = 8879
+token_env = "BANGBOO_AUDIO_TOKEN"
+allowed_source = "orin"
+max_body_bytes = 65536
+snapshot = "runtime/remote_audio_snapshot.json"
 
 [user_library]
 enabled = true

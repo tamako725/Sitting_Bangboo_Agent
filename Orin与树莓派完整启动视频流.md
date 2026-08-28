@@ -163,6 +163,22 @@ journalctl --user -fu bangboo-udp-camera-bridge.service
 - `latest_frame_age_ms`通常小于50 ms。
 - `decoder_restarts`和`decode_errors`不持续增长。
 
+桥接层使用最近5秒的滚动PTS基线，丢弃超过250 ms的短时解码积压帧。
+不超过300 ms的持续轻度偏移会自动重锚，不再重启FFmpeg；仅当积压超过500 ms
+并持续2秒时才重启解码器。`freshness_rebases`和`freshness_restarts`分别记录两类恢复，
+`decode_lag_p95_ms`和`decode_lag_p99_ms`用于观察短时抖动。
+
+Orin需要允许FFmpeg请求1 MiB UDP接收缓冲：
+
+```bash
+sudo install -m 0644 Agent/deploy/systemd/90-bangboo-udp-camera.conf \
+  /etc/sysctl.d/90-bangboo-udp-camera.conf
+sudo sysctl --system
+```
+
+安装后`sysctl net.core.rmem_max`应返回`4194304`。FFmpeg仍保持`fifo_size=512`，避免把内核
+抗抖缓冲误变成数秒压缩视频积压。
+
 检查UDP端口：
 
 ```bash
@@ -256,8 +272,9 @@ systemd-run --user \
   /bin/bash -lc '
     set -a
     source /home/onana/.config/bangboo/agent.env
+    source /home/onana/.config/bangboo/audio.env
     set +a
-    exec /home/onana/ONANA/Sitting_Bangboo_Agent/Agent/start.sh --no-audio
+    exec /home/onana/ONANA/Sitting_Bangboo_Agent/Agent/start.sh --no-api
   '
 ```
 
@@ -281,8 +298,11 @@ journalctl --user -fu bangboo-agent.service
 - TensorRT HSEmotion。
 - SFace与InsightFace ArcFace。
 
-当前Orin Agent使用`--no-audio`，只负责视觉和本机Agent逻辑；`hardware_enabled=false`，不会
-驱动真机。
+当前 Orin Agent 同时运行视觉和本地 C 线语音识别。视觉结果仍可走原有
+`18765` 隧道；语音结果直接经有线网发送到树莓派`192.168.50.2:8879`，
+不再依赖`18766` SSH隧道。`--no-api` 只关闭 Orin 本地状态 API；
+`hardware_enabled=false`，不会驱动真机。语音通道配置见
+[`Orin与树莓派独立语音回传.md`](./Orin与树莓派独立语音回传.md)。
 
 ## 8. 推荐完整启动顺序
 
@@ -335,8 +355,9 @@ systemd-run --user \
   /bin/bash -lc '
     set -a
     source /home/onana/.config/bangboo/agent.env
+    source /home/onana/.config/bangboo/audio.env
     set +a
-    exec /home/onana/ONANA/Sitting_Bangboo_Agent/Agent/start.sh --no-audio
+    exec /home/onana/ONANA/Sitting_Bangboo_Agent/Agent/start.sh --no-api
   '
 ```
 
@@ -413,6 +434,22 @@ cd /home/onana/Sitting_Bangboo_Agent/Agent
 不要同时运行仿真Agent和真机Agent。
 
 ## 11. 联调验证
+
+### 树莓派时间同步
+
+树莓派的 Clash/Mihomo fake-IP DNS 会把公共 NTP 域名映射到`198.18.0.0/16`，
+因此 timesyncd 使用已验证可达的公共 NTP 直连地址。在树莓派执行：
+
+```bash
+sudo install -D -m 0644 \
+  /home/onana/Desktop/Sitting_Bangboo_Agent/Agent/deploy/systemd/20-bangboo-ntp.conf \
+  /etc/systemd/timesyncd.conf.d/20-bangboo-ntp.conf
+sudo timedatectl set-ntp true
+sudo systemctl enable --now systemd-timesyncd.service
+timedatectl show -p NTP -p NTPSynchronized -p TimeUSec
+```
+
+验收时`NTP=yes`且`NTPSynchronized=yes`。
 
 ### Orin服务状态
 

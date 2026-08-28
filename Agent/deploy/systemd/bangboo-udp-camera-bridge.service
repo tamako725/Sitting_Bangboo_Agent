@@ -1,0 +1,17 @@
+[Unit]
+Description=Bangboo UDP camera to ROS bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/onana/ONANA/Sitting_Bangboo_Agent/Agent
+ExecStart=/bin/bash -lc 'source /opt/ros/jazzy/setup.bash; export PYTHONPATH="/home/onana/ONANA/Sitting_Bangboo_Agent/Agent/src:/usr/lib/python3.12/dist-packages${PYTHONPATH:+:$PYTHONPATH}"; exec /home/onana/ONANA/Sitting_Bangboo_Agent/Agent/.venv/bin/python -m bangboo_agent.udp_camera_bridge --metrics-seconds 5'
+Restart=always
+RestartSec=2
+CPUWeight=8000
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

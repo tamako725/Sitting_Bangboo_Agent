@@ -8,6 +8,8 @@ import time
 from .adapters.audio import audio_worker
 from .adapters.camera import camera_worker
 from .adapters.physical import physical_worker
+from .remote_audio_receiver import remote_audio_receiver_worker
+from .local_audio_monitor import local_audio_monitor_worker
 from .api import api_worker
 from .coordinator import coordinator_worker
 from .decision_service import decision_worker
@@ -51,6 +53,13 @@ class Supervisor:
         self.identity_queue = self.context.Queue(maxsize=1)
         self.relationship_queue = self.context.Queue(maxsize=256)
         self.profile_result_queue = self.context.Queue(maxsize=1)
+        remote_audio_input = config.get("remote_audio_input", {})
+        use_remote_audio = bool(remote_audio_input.get("enabled", False))
+        if use_remote_audio and config["audio_input"].get("enabled", False):
+            raise ValueError(
+                "audio_input and remote_audio_input cannot both be enabled; "
+                "the Raspberry Pi must disable local audio_input"
+            )
         if config.get("_audio_only", False):
             self.specs = [
                 ProcessSpec(
@@ -64,6 +73,13 @@ class Supervisor:
                     ),
                 )
             ]
+            local_monitor = config.get("local_audio_monitor", {})
+            if local_monitor.get("enabled", False):
+                self.specs.append(ProcessSpec(
+                    "local-audio-monitor",
+                    local_audio_monitor_worker,
+                    (local_monitor, self.audio_queue, self.stop_event),
+                ))
             return
         self.specs = [
             ProcessSpec(
@@ -81,9 +97,16 @@ class Supervisor:
                         (config, self.camera_queue, self.video_queue,
                          self.identity_queue, self.profile_result_queue, self.stop_event,
                          config.get("remote_vision_output", {}))),
-            ProcessSpec("line-c-audio", audio_worker,
-                        (config["audio_input"], self.audio_queue, self.stop_event,
-                         config.get("remote_audio_output", {}))),
+            ProcessSpec(
+                "line-c-remote-audio" if use_remote_audio else "line-c-audio",
+                remote_audio_receiver_worker if use_remote_audio else audio_worker,
+                (
+                    (remote_audio_input, self.audio_queue, self.stop_event)
+                    if use_remote_audio
+                    else (config["audio_input"], self.audio_queue, self.stop_event,
+                          config.get("remote_audio_output", {}))
+                ),
+            ),
             ProcessSpec("line-d-physical", physical_worker,
                         (config["physical_input"], self.physical_queue, self.stop_event)),
             ProcessSpec("perception-coordinator", coordinator_worker,

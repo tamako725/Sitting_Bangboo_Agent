@@ -2,6 +2,8 @@
 
 > **当前版本（`orin` 分支）**：树莓派远程采集并发送视频流，Orin 接收视频后在本地执行视觉推理，再将结构化感知结果通过 SSH 隧道回传给树莓派 Agent。完整启动与联调流程见 [`Orin与树莓派完整启动视频流.md`](./Orin与树莓派完整启动视频流.md)。
 
+Orin 麦克风的 VAD、ASR 和语义推理保持在 Orin 本地，识别结果经独立直连网线 HTTP 通道回传树莓派，见 [`Orin与树莓派独立语音回传.md`](./Orin与树莓派独立语音回传.md)。
+
 本工作空间包含坐姿动作资源、感知决策 Agent 和 ROS2 网页仿真。Agent 只读动作集，仿真通过 HTTP API 与 ROS2 topic 和 Agent 联调。
 
 ## 目录
@@ -117,3 +119,13 @@ ROS_DOMAIN_ID=77 ./start.sh  # http://127.0.0.1:8890
 ```
 
 详细的资源规范、配置、安全边界和故障排查请查看各子目录 README。
+
+
+远程连接树莓派命令
+
+ssh onana@192.168.50.2
+
+工作目录
+cd /home/onana/Desktop/Sitting_Bangboo_Agent
+
+ssh-copy-id -i ~/.ssh/id_ed25519.pub onana@192.168.50.1

@@ -1,0 +1,17 @@
+[Unit]
+Description=Bangboo Raspberry Pi remote perception receiver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/onana/Sitting_Bangboo_Agent/Agent
+EnvironmentFile=-/home/onana/.config/bangboo-agent/vision.env
+ExecStart=/home/onana/Sitting_Bangboo_Agent/Agent/start.sh --no-camera --no-audio
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

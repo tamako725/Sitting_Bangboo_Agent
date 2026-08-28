@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import select
+import struct
 import subprocess
+import termios
 import time
+import tty
 
 import numpy as np
 
 from ..asr import (
+    AsyncSenseVoiceASR,
     AsyncParaformerASR,
     StreamingUtteranceBuffer,
     _install_torchaudio_compat,
@@ -140,11 +145,59 @@ class AdaptiveAudioFeatures:
         return value
 
 
+_CAPTURE_DEVICE = re.compile(
+    r"^card\s+\d+:\s+([^\s]+)\s+\[([^]]+)\],\s+device\s+(\d+):\s+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def select_arecord_device(listing: str) -> str | None:
+    """Choose a stable ALSA plug device, preferring a real USB microphone."""
+    candidates: list[tuple[int, str]] = []
+    for raw_line in str(listing or "").splitlines():
+        match = _CAPTURE_DEVICE.match(raw_line.strip())
+        if match is None:
+            continue
+        card_name, card_label, device, description = match.groups()
+        searchable = f"{card_name} {card_label} {description}".casefold()
+        if "ape" in searchable or "admaif" in searchable:
+            continue
+        score = 0
+        if "usb" in searchable:
+            score += 100
+        if "mic" in searchable or "microphone" in searchable:
+            score += 80
+        candidates.append((score, f"plughw:CARD={card_name},DEV={device}"))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    return candidates[0][1]
+
+
+def resolve_arecord_device(configured: str) -> str:
+    configured = str(configured).strip()
+    if configured != "auto":
+        return configured
+    result = subprocess.run(
+        ["arecord", "-l"], capture_output=True, text=True, check=False, timeout=3.0
+    )
+    selected = select_arecord_device(result.stdout)
+    if selected is None:
+        raise RuntimeError("no external ALSA microphone detected")
+    return selected
+
+
 def _start_arecord(config: dict) -> subprocess.Popen:
-    frame_bytes = 512 * 2
-    command = ["arecord", "-q", "-D", str(config["device"]), "-t", "raw",
-               "-f", "S16_LE", "-c", "1", "-r", str(config["sample_rate"]),
-               "--period-size", str(frame_bytes // 2)]
+    device = resolve_arecord_device(config["device"])
+    capture_rate = int(config.get("capture_sample_rate", config["sample_rate"]))
+    capture_channels = int(config.get("capture_channels", 1))
+    output_rate = int(config["sample_rate"])
+    if capture_rate <= 0 or capture_channels <= 0:
+        raise ValueError("capture_sample_rate and capture_channels must be positive")
+    period_samples = max(1, round(512 * capture_rate / output_rate))
+    command = ["arecord", "-q", "-D", device, "-t", "raw",
+               "-f", "S16_LE", "-c", str(capture_channels),
+               "-r", str(capture_rate), "--period-size", str(period_samples)]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                bufsize=0, start_new_session=True)
     if process.stdout is None:
@@ -153,16 +206,116 @@ def _start_arecord(config: dict) -> subprocess.Popen:
     return process
 
 
+class Esp32SerialCapture:
+    """Read framed 16 kHz PCM uploaded by the Bangboo ESP32 firmware."""
+
+    MAGIC = b"\xaa\x55AU"
+    HEADER = struct.Struct("<4sHHHBB")
+    MAX_PAYLOAD = 8192
+
+    def __init__(self, config: dict):
+        self.path = os.path.realpath(os.path.expanduser(str(config["device"])))
+        self.rate = int(config.get("capture_sample_rate", config["sample_rate"]))
+        self.channels = int(config.get("capture_channels", 2))
+        self.bits = 16
+        self.buffer = bytearray()
+        self.pcm = bytearray()
+        self.last_sequence: int | None = None
+        self.returncode = None
+        self.stderr = None
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        tty.setraw(self.fd, termios.TCSANOW)
+
+    def poll(self):
+        return self.returncode
+
+    def fileno(self) -> int:
+        return self.fd
+
+    def read(self, size: int) -> bytes:
+        try:
+            chunk = os.read(self.fd, max(4096, size))
+        except BlockingIOError:
+            chunk = b""
+        except OSError:
+            self.returncode = 1
+            raise
+        if chunk:
+            self.buffer.extend(chunk)
+            self._parse()
+        if not self.pcm:
+            return b""
+        value = bytes(self.pcm[:size])
+        del self.pcm[:size]
+        return value
+
+    def _parse(self) -> None:
+        while True:
+            offset = self.buffer.find(self.MAGIC)
+            if offset < 0:
+                keep = min(len(self.buffer), len(self.MAGIC) - 1)
+                if len(self.buffer) > keep:
+                    del self.buffer[:-keep]
+                return
+            if offset:
+                del self.buffer[:offset]
+            if len(self.buffer) < self.HEADER.size:
+                return
+            magic, sequence, length, rate, channels, bits = self.HEADER.unpack_from(self.buffer)
+            if magic != self.MAGIC or length <= 0 or length > self.MAX_PAYLOAD:
+                del self.buffer[0]
+                continue
+            total = self.HEADER.size + length
+            if len(self.buffer) < total:
+                return
+            payload = bytes(self.buffer[self.HEADER.size:total])
+            del self.buffer[:total]
+            if rate != self.rate or channels != self.channels or bits != self.bits:
+                raise RuntimeError(
+                    f"ESP32 microphone format {rate}Hz/{channels}ch/{bits}bit does not "
+                    f"match configured {self.rate}Hz/{self.channels}ch/{self.bits}bit"
+                )
+            if length % (channels * 2):
+                raise RuntimeError("ESP32 microphone payload is not sample aligned")
+            self.last_sequence = sequence
+            self.pcm.extend(payload)
+
+    def terminate(self) -> None:
+        self.close()
+
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        return int(self.returncode or 0)
+
+    def kill(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+        self.returncode = 0
+
+
+def _start_capture(config: dict):
+    if config["backend"] == "arecord":
+        return _start_arecord(config)
+    if config["backend"] == "esp32_serial":
+        return Esp32SerialCapture(config)
+    raise ValueError(f"unsupported audio backend: {config['backend']}")
+
+
 def _legacy_state(status: str, error: str | None, counters: dict, continuous: dict,
                   *, rms: float = 0.0, vad_probability: float = 0.0,
-                  clipping_ratio: float = 0.0, asr_info: dict | None = None) -> dict:
+                  clipping_ratio: float = 0.0, asr_info: dict | None = None,
+                  recognizer_name: str = "silero_paraformer_seaco_bge") -> dict:
     state = dict(continuous)
     state.update({
         "rms": round(rms * 32768.0, 2),
         "rms_normalized": round(rms, 6),
         "vad_probability": round(vad_probability, 4),
         "clipping_ratio": round(clipping_ratio, 4),
-        "recognizer": "silero_paraformer_seaco_bge",
+        "recognizer": recognizer_name,
     })
     if asr_info is not None:
         state.update({
@@ -170,6 +323,16 @@ def _legacy_state(status: str, error: str | None, counters: dict, continuous: di
             "asr_error": asr_info["error"],
             "asr_dropped_utterances": asr_info["dropped"],
         })
+        for source, target in (
+            ("online_device", "asr_online_device"),
+            ("hotword_requested_device", "asr_hotword_requested_device"),
+            ("hotword_device", "asr_hotword_device"),
+            ("hotword_precision", "asr_hotword_precision"),
+            ("intent_device", "intent_device"),
+            ("device_fallback_reason", "asr_device_fallback_reason"),
+        ):
+            if source in asr_info:
+                state[target] = asr_info[source]
     return {
         "state": state,
         "event_counters": dict(counters),
@@ -218,7 +381,7 @@ def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | N
         put_latest(output_queue, neutral_state())
         stop_event.wait()
         return
-    if config["backend"] != "arecord":
+    if config["backend"] not in {"arecord", "esp32_serial"}:
         raise ValueError(f"unsupported audio backend: {config['backend']}")
 
     _install_torchaudio_compat()
@@ -229,13 +392,36 @@ def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | N
     if int(config["sample_rate"]) != legacy.SAMPLE_RATE:
         raise ValueError(f"legacy C line requires {legacy.SAMPLE_RATE} Hz input")
 
+    capture_rate = int(config.get("capture_sample_rate", config["sample_rate"]))
+    capture_channels = int(config.get("capture_channels", 1))
+    capture_channel = int(config.get("capture_channel", 0))
+    if not 0 <= capture_channel < capture_channels:
+        raise ValueError("capture_channel must identify an available capture channel")
+    capture_frame_samples = round(legacy.FRAME_SIZE * capture_rate / legacy.SAMPLE_RATE)
+    if capture_frame_samples * legacy.SAMPLE_RATE != legacy.FRAME_SIZE * capture_rate:
+        raise ValueError("capture rate must produce an integral 32 ms VAD frame")
+    capture_frame_bytes = capture_frame_samples * capture_channels * 2
+    if capture_rate != legacy.SAMPLE_RATE:
+        from scipy.signal import resample_poly
+        divisor = math.gcd(capture_rate, legacy.SAMPLE_RATE)
+        resample_up = legacy.SAMPLE_RATE // divisor
+        resample_down = capture_rate // divisor
+
     torch.set_num_threads(max(1, int(config.get("vad_threads", 1))))
     vad_model = load_silero_vad()
     endpoint = legacy.SpeechEndpointDetector()
     loud_detector = legacy.LoudNoiseDetector()
     beat_detector = legacy.BeatDetector()
-    recognizer = (
-        AsyncParaformerASR(config) if config.get("asr_enabled", True) else None
+    if not config.get("asr_enabled", True):
+        recognizer = None
+    elif config.get("asr_backend", "paraformer") == "sensevoice":
+        recognizer = AsyncSenseVoiceASR(config)
+    else:
+        recognizer = AsyncParaformerASR(config)
+    recognizer_name = (
+        "silero_sensevoice_bge"
+        if config.get("asr_backend", "paraformer") == "sensevoice"
+        else "silero_paraformer_seaco_bge"
     )
     remote_sender = RemoteAudioSender(remote_config or {})
     try:
@@ -278,7 +464,6 @@ def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | N
         "asr_audio_seconds": None,
     }
     last_result_at: float | None = None
-    frame_bytes = legacy.FRAME_SIZE * 2
     publish_period = 1.0 / float(config["publish_fps"])
     stale_seconds = float(config.get("asr_result_ttl_seconds", 5.0))
     delay = float(config["reconnect_min_seconds"])
@@ -287,7 +472,7 @@ def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | N
         while not stop_event.is_set():
             process = None
             try:
-                process = _start_arecord(config)
+                process = _start_capture(config)
                 delay = float(config["reconnect_min_seconds"])
                 pending = bytearray()
                 next_publish = 0.0
@@ -295,20 +480,36 @@ def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | N
                     if process.poll() is not None:
                         detail = process.stderr.read().decode(errors="replace").strip() if process.stderr else ""
                         raise RuntimeError(f"arecord exited {process.returncode}: {detail}")
-                    readable, _, _ = select.select([process.stdout], [], [], 0.2)
+                    capture_stream = process.stdout if config["backend"] == "arecord" else process
+                    readable, _, _ = select.select([capture_stream], [], [], 0.2)
                     if not readable:
                         continue
-                    block = os.read(process.stdout.fileno(), max(frame_bytes, 4096))
+                    if config["backend"] == "arecord":
+                        block = os.read(capture_stream.fileno(), max(capture_frame_bytes, 4096))
+                    else:
+                        block = capture_stream.read(max(capture_frame_bytes, 4096))
                     if not block:
                         continue
                     pending.extend(block)
-                    while len(pending) >= frame_bytes:
-                        pcm = bytes(pending[:frame_bytes])
-                        del pending[:frame_bytes]
+                    while len(pending) >= capture_frame_bytes:
+                        pcm = bytes(pending[:capture_frame_bytes])
+                        del pending[:capture_frame_bytes]
                         now = time.monotonic()
-                        raw = np.frombuffer(pcm, dtype="<i2")
+                        raw_interleaved = np.frombuffer(pcm, dtype="<i2").reshape(
+                            -1, capture_channels
+                        )
+                        raw = raw_interleaved[:, capture_channel]
                         clipping_ratio = float((np.abs(raw.astype(np.int32)) >= 32000).mean())
                         frame = raw.astype(np.float32) / 32768.0
+                        if capture_rate != legacy.SAMPLE_RATE:
+                            frame = resample_poly(frame, resample_up, resample_down).astype(
+                                np.float32, copy=False
+                            )
+                        if len(frame) != legacy.FRAME_SIZE:
+                            raise RuntimeError(
+                                f"resampled audio frame has {len(frame)} samples; "
+                                f"expected {legacy.FRAME_SIZE}"
+                            )
 
                         if clipping_ratio > float(config["clipping_ratio_limit"]):
                             endpoint = legacy.SpeechEndpointDetector()
@@ -324,7 +525,7 @@ def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | N
                                 f"input clipping ratio {clipping_ratio:.3f} exceeds "
                                 f"{float(config['clipping_ratio_limit']):.3f}",
                                 counters, continuous, clipping_ratio=clipping_ratio,
-                                asr_info=info,
+                                asr_info=info, recognizer_name=recognizer_name,
                             ))
                             continue
 
@@ -413,6 +614,7 @@ def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | N
                                 "ok", None, counters, continuous, rms=rms,
                                 vad_probability=speech_probability,
                                 clipping_ratio=clipping_ratio, asr_info=info,
+                                recognizer_name=recognizer_name,
                             ))
                             next_publish = now + publish_period
             except Exception as error:
@@ -426,6 +628,7 @@ def audio_worker(config: dict, output_queue, stop_event, remote_config: dict | N
                 publish(_legacy_state(
                     "reconnecting", f"{type(error).__name__}: {error}",
                     counters, continuous, asr_info=info,
+                    recognizer_name=recognizer_name,
                 ))
                 stop_event.wait(delay)
                 delay = min(float(config["reconnect_max_seconds"]), delay * 2.0)

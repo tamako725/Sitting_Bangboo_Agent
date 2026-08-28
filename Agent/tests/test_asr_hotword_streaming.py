@@ -109,10 +109,13 @@ def test_online_partial_and_seaco_final_are_local_async_and_final_runs_once(tmp_
                 return [{"text": "帮布"}]
             return [{"text": "请问 E S 在吗"}]
 
+    loaded_devices = {}
+
     def model_factory(*, model, **kwargs):
         assert kwargs["disable_update"] is True
-        assert kwargs["device"] == "cpu"
-        return FakeModel("online" if model == str(online_path) else "hotword")
+        role = "online" if model == str(online_path) else "hotword"
+        loaded_devices[role] = kwargs["device"]
+        return FakeModel(role)
 
     class FakeIntentModel:
         def encode(self, texts, normalize_embeddings=True):
@@ -129,6 +132,9 @@ def test_online_partial_and_seaco_final_are_local_async_and_final_runs_once(tmp_
             "asr_hotword_model": str(hotword_path),
             "intent_model": str(intent_path),
             "asr_device": "cpu",
+            "asr_online_device": "cpu",
+            "asr_hotword_device": "cpu:hotword-test",
+            "intent_device": "cpu:intent-test",
             "asr_hotwords": "邦布 伊埃斯",
             "asr_language": "zh",
             "asr_stream_chunk_samples": 4,
@@ -162,6 +168,14 @@ def test_online_partial_and_seaco_final_are_local_async_and_final_runs_once(tmp_
         assert len(calls["hotword"]) == 1
         assert calls["hotword"][0]["hotword"] == "邦布 伊埃斯"
         assert calls["online"][0]["is_final"] is False
+        assert loaded_devices == {
+            "online": "cpu",
+            "hotword": "cpu:hotword-test",
+        }
+        info = recognizer.info()
+        assert info["online_device"] == "cpu"
+        assert info["hotword_device"] == "cpu:hotword-test"
+        assert info["intent_device"] == "cpu:intent-test"
     finally:
         recognizer.close()
 
@@ -184,3 +198,183 @@ def test_missing_local_asr_model_reports_error_without_calling_factory(tmp_path)
     finally:
         recognizer.close()
 
+
+def test_seaco_load_failure_falls_back_to_cpu(tmp_path, monkeypatch):
+    online_path, hotword_path, intent_path = _model_tree(tmp_path)
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    loaded = []
+
+    class FakeModel:
+        def generate(self, **_kwargs):
+            return [{"text": "邦布"}]
+
+    def model_factory(*, model, device, **_kwargs):
+        loaded.append((model, device))
+        if model == str(hotword_path) and device == "cuda:0":
+            raise RuntimeError("test GPU load failure")
+        return FakeModel()
+
+    recognizer = AsyncParaformerASR(
+        {
+            "asr_online_model": str(online_path),
+            "asr_hotword_model": str(hotword_path),
+            "intent_model": str(intent_path),
+            "asr_online_device": "cpu",
+            "asr_hotword_device": "cuda:0",
+            "asr_hotword_fallback_device": "cpu",
+            "intent_device": "cpu",
+        },
+        model_factory=model_factory,
+        intent_factory=lambda *_args, **_kwargs: object(),
+        intent_classifier_factory=lambda _model: object(),
+    )
+    try:
+        assert _wait_until(lambda: recognizer.info()["status"] == "ready")
+        info = recognizer.info()
+        assert info["hotword_requested_device"] == "cuda:0"
+        assert info["hotword_device"] == "cpu"
+        assert "test GPU load failure" not in info["device_fallback_reason"]
+        assert "RuntimeError" in info["device_fallback_reason"]
+        assert (str(hotword_path), "cuda:0") in loaded
+        assert (str(hotword_path), "cpu") in loaded
+    finally:
+        recognizer.close()
+
+
+def test_bf16_seaco_is_loaded_on_cuda_without_cpu_fallback(tmp_path, monkeypatch):
+    online_path, hotword_path, intent_path = _model_tree(tmp_path)
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    loaded = []
+
+    class FakeModel:
+        def __init__(self):
+            self.model = torch.nn.Sequential(torch.nn.Linear(1, 1))
+
+        def generate(self, **_kwargs):
+            return [{"text": "邦布"}]
+
+    def model_factory(*, model, device, **kwargs):
+        loaded.append((model, device, kwargs.get("bf16")))
+        return FakeModel()
+
+    recognizer = AsyncParaformerASR(
+        {
+            "asr_online_model": str(online_path),
+            "asr_hotword_model": str(hotword_path),
+            "intent_model": str(intent_path),
+            "asr_online_device": "cpu",
+            "asr_hotword_device": "cuda:0",
+            "asr_hotword_fallback_device": "cuda:0",
+            "asr_hotword_precision": "bf16",
+            "intent_device": "cpu",
+        },
+        model_factory=model_factory,
+        intent_factory=lambda *_args, **_kwargs: object(),
+        intent_classifier_factory=lambda _model: object(),
+    )
+    try:
+        assert _wait_until(lambda: recognizer.info()["status"] == "ready")
+        assert (str(hotword_path), "cuda:0", True) in loaded
+        info = recognizer.info()
+        assert info["hotword_device"] == "cuda:0"
+        assert info["hotword_precision"] == "bf16"
+        assert info["device_fallback_reason"] is None
+    finally:
+        recognizer.close()
+
+
+def test_bf16_seaco_rejects_cpu_fallback(tmp_path, monkeypatch):
+    online_path, hotword_path, intent_path = _model_tree(tmp_path)
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    recognizer = AsyncParaformerASR(
+        {
+            "asr_online_model": str(online_path),
+            "asr_hotword_model": str(hotword_path),
+            "intent_model": str(intent_path),
+            "asr_online_device": "cpu",
+            "asr_hotword_device": "cuda:0",
+            "asr_hotword_fallback_device": "cpu",
+            "asr_hotword_precision": "bf16",
+            "intent_device": "cpu",
+        },
+        model_factory=lambda **_kwargs: object(),
+    )
+    try:
+        assert _wait_until(lambda: recognizer.info()["status"] == "error")
+        assert "cannot use a CPU fallback" in recognizer.info()["error"]
+    finally:
+        recognizer.close()
+
+
+def test_seaco_inference_failure_retries_once_on_cpu(tmp_path, monkeypatch):
+    online_path, hotword_path, intent_path = _model_tree(tmp_path)
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    calls = []
+
+    class FakeModel:
+        def __init__(self, role, device):
+            self.role = role
+            self.device = device
+
+        def generate(self, **_kwargs):
+            calls.append((self.role, self.device))
+            if self.role == "hotword" and self.device == "cuda:0":
+                raise RuntimeError("test GPU inference failure")
+            return [{"text": "邦布停下"}]
+
+    def model_factory(*, model, device, **_kwargs):
+        role = "online" if model == str(online_path) else "hotword"
+        return FakeModel(role, device)
+
+    class FakeIntentClassifier:
+        def classify(self, _text):
+            return "command_stop", 0.95
+
+    recognizer = AsyncParaformerASR(
+        {
+            "asr_online_model": str(online_path),
+            "asr_hotword_model": str(hotword_path),
+            "intent_model": str(intent_path),
+            "asr_online_device": "cpu",
+            "asr_hotword_device": "cuda:0",
+            "asr_hotword_fallback_device": "cpu",
+            "intent_device": "cpu",
+            "asr_stream_chunk_samples": 4,
+            "sample_rate": 16,
+        },
+        model_factory=model_factory,
+        intent_factory=lambda *_args, **_kwargs: object(),
+        intent_classifier_factory=lambda _model: FakeIntentClassifier(),
+    )
+    try:
+        assert _wait_until(lambda: recognizer.info()["status"] == "ready")
+        utterance_id = recognizer.start(np.ones(4, np.float32))
+        assert recognizer.finish(utterance_id, np.ones(16, np.float32))
+        results = []
+
+        def final_arrived():
+            results.extend(recognizer.poll_all())
+            return any(value["final"] for value in results)
+
+        assert _wait_until(final_arrived)
+        final = next(value for value in results if value["final"])
+        assert final["text"] == "邦布停下"
+        assert final["intent"] == "command_stop"
+        assert calls.count(("hotword", "cuda:0")) == 1
+        assert calls.count(("hotword", "cpu")) == 1
+        info = recognizer.info()
+        assert info["hotword_device"] == "cpu"
+        assert "during inference on cuda:0" in info["device_fallback_reason"]
+    finally:
+        recognizer.close()

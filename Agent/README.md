@@ -32,7 +32,7 @@ Agent不负责：
   -> B线：YOLO + FaceLandmarker + GestureRecognizer + HSEmotion
   -> 私有SFace特征队列 -> User profile service -> 脱敏身份结果 --┐
                                                                |
-默认麦克风 -> C线：VAD + SenseVoice + BGE -------------|-> Coordinator
+默认麦克风 -> C线：VAD + Paraformer Online + SeACo + BGE -> Coordinator
                                                         |      |
 D线（默认disabled / 可选ROS2网页触摸） ------------------┘      v
                                                    perception_snapshot.json
@@ -183,25 +183,25 @@ C线核心算法位于 `legacy_audio.py`，输入适配与状态发布位于 `ad
 
 当前链路包括：
 
-- ALSA `arecord`，默认设备 `default`，16 kHz单声道、20 ms块。
+- ALSA `arecord`读取HK MIC的48 kHz双声道PCM，取左声道并重采样为16 kHz单声道。
 - Silero VAD与近场RMS门槛。
-- 约96 ms语音起点确认、200 ms预卷、约900 ms结束静音。
-- 有效语音最短0.35秒、最长10秒。
-- SenseVoiceSmall本地ASR和语音情绪。
+- 约96 ms语音起点确认、500 ms预卷、约900 ms结束静音。
+- 不设置额外的最短语音时长门槛，最长10秒。
+- Paraformer Online流式局部识别，SeACo Paraformer整句热词终判。
 - 旧关键词变体、巨响和librosa节拍检测。
 - BGE-small-zh-v1.5中文向量语义分类。
 - ASR结果默认保留5秒，队列繁忙时统计丢弃语句数。
 
 可选的 `[remote_audio_output]` 会把Orin已经完成的C线状态异步发送到树莓派
-`POST /api/v1/perception/audio`，不会传输原始PCM，也不会改变SenseVoice的
-TensorRT/cuFFT运行位置。发送端使用单槽最新值队列，网络中断不会阻塞麦克风
-或推理。默认关闭；启用前先建立SSH隧道，并通过环境变量提供与树莓派一致的
-Token：
+`POST /api/v1/perception/audio`，不会传输原始PCM，也不会改变Paraformer的
+本地运行位置。发送端使用单槽最新值队列，网络中断不会阻塞麦克风
+或推理。直连网线方案中，Orin使用`192.168.50.1/24`，树莓派使用
+`192.168.50.2/24`；通过环境变量提供两端一致的Token：
 
 ```bash
-ssh -N -L 18765:127.0.0.1:8878 onana@树莓派IP
 export BANGBOO_AUDIO_TOKEN='与树莓派一致的随机Token'
-# 然后将 config/agent.toml 的 remote_audio_output.enabled 改为 true
+# remote_audio_output.endpoint:
+# http://192.168.50.2:8879/api/v1/perception/audio
 ```
 
 树莓派上的Agent API也必须在启动前设置同一个Token。接收成功后，最新状态写入
@@ -213,12 +213,30 @@ export BANGBOO_AUDIO_TOKEN='与树莓派一致的随机Token'
 export BANGBOO_AUDIO_TOKEN='与Orin一致的随机Token'
 ```
 
-然后重启树莓派上的Agent API服务。
+树莓派接收器应只监听`192.168.50.2:8879`，然后重启树莓派Agent。
+静态地址、systemd和防火墙配置见仓库根目录的
+`Orin与树莓派独立语音回传.md`。
 
 发送包包含识别文本、语音情绪、关键词、语义意图及置信度、VAD/音量诊断、
 累计事件计数，以及每次启动唯一的`session_id`和严格递增的`sequence`。
 
 主要状态字段包括：`speech_detected`、`asr_text`、`speech_emotion`、`keyword`、`beat_detected`、`semantic_intent`、`semantic_intent_confidence`、`asr_status`、`rms`、`vad_probability`和`clipping_ratio`。
+
+独立语音服务同时在回环地址提供本机识别状态，只允许本机访问：
+
+```text
+GET http://127.0.0.1:8877/healthz
+GET http://127.0.0.1:8877/api/v1/perception/audio
+```
+
+需要同时对照本机识别结果和树莓派实际收到的结果时运行：
+
+```bash
+python3 scripts/monitor_remote_audio_text.py
+```
+
+查看器会分别显示本机端口状态、树莓派接收快照、两端文字是否一致以及最近识别
+记录。本机端口由`[local_audio_monitor]`配置，安全校验会拒绝绑定到非回环地址。
 
 一次性事件使用单调计数器传递，避免Coordinator采样时错过单帧脉冲：
 
@@ -229,7 +247,28 @@ export BANGBOO_AUDIO_TOKEN='与Orin一致的随机Token'
 
 `speech_directed_to_robot` 在旧算法中仍是未完成占位语义，当前不伪造可靠的机器人指向判断。
 
-当前 `asr_device="cpu"`、ASR线程4、VAD线程1。检测到声音但无文本通常表示尚未形成满足起止条件的完整语句，或语句短于0.35秒；应先查看 `asr_status`、`asr_error`、`asr_audio_seconds`、VAD和RMS字段。
+当前按模型拆分设备：Paraformer Online使用`asr_online_device="cpu"`，
+SeACo终判使用`asr_hotword_device="cuda:0"`，BGE使用`intent_device="cpu"`；
+SeACo加载或推理失败会按`asr_hotword_fallback_device="cpu"`自动回退。
+状态接口通过`asr_online_device`、`asr_hotword_requested_device`、
+`asr_hotword_device`、`intent_device`和`asr_device_fallback_reason`公开实际设备。
+ASR线程4、VAD线程1。检测到声音但无文本通常表示尚未形成满足起止条件的完整语句；
+应先查看 `asr_status`、`asr_error`、`asr_audio_seconds`、VAD和RMS字段。
+
+JetPack 7.2部署使用PyTorch官方CUDA 13.2 aarch64 wheel。项目通用`uv.lock`仍保持
+CPU wheel以兼容非Jetson开发机；首次部署或在Jetson上执行`uv sync`后，停止语音
+服务并重新应用CUDA运行时：
+
+```bash
+systemctl --user stop bangboo-audio.service
+./scripts/install_jetson_cuda_torch.sh
+systemctl --user start bangboo-audio.service
+```
+
+Orin 开机自启使用 `deploy/systemd/bangboo-audio.service`。该服务通过独立入口
+`start_audio_service.sh` 运行，只启动C线；它会等待真实USB/MIC采集卡出现后再
+加载本地ASR，并可与正在使用`--no-audio`的视觉Agent同时运行。默认
+`audio_input.device="auto"`不会把Jetson APE/ADMAIF口误当成外接麦克风。
 
 ## 6. D线状态
 
@@ -478,6 +517,8 @@ right_pitch= -5.80 + degrees(rightear_pitch_link)
 - `models/deepface/.deepface/weights/centerface.onnx`
 - `models/insightface/models/buffalo_l/det_10g.onnx`
 - `models/insightface/models/buffalo_l/w600k_r50.onnx`
+- `models/paraformer-online/model.pt`
+- `models/seaco-paraformer-hotword/model.pt`
 - `models/SenseVoiceSmall/model.pt`
 - `models/bge-small-zh-v1.5/model.safetensors`
 
@@ -489,7 +530,7 @@ right_pitch= -5.80 + degrees(rightear_pitch_link)
 - XLA `libdevice`：位于 `.local/cuda/nvvm/libdevice/libdevice.10.bc`。
 - Matplotlib Axes3D：虚拟环境通过本地 `mpl_toolkits` 优先级修复系统包冲突。
 - TensorFlow/DeepFace可使用RTX 3070 Ti和cuDNN。
-- YOLO、Face、Gesture和HSEmotion使用Orin TensorRT；SenseVoice当前配置为CPU。
+- YOLO、Face、Gesture和HSEmotion使用Orin TensorRT；Paraformer当前配置为CPU。
 - ArcFace使用ONNX Runtime CPU provider并按事件触发。
 - PyTorch仍是CPU构建，以保持旧识别环境兼容性。
 
@@ -551,7 +592,7 @@ device = "default"  # 或 plughw:CARD=...,DEV=...
 ```bash
 cd Agent
 uv sync --extra test
-git lfs pull  # 仓库中的SenseVoice/BGE等大模型若仍是约130字节指针，必须先拉取
+git lfs pull  # 仓库中的ASR/BGE等大模型若仍是约130字节指针，必须先拉取
 ```
 
 `uv.lock` 已锁定 Python 3.12 依赖和 `onnxruntime==1.27.0`。本次新增的YOLO、GestureRecognizer、HSEmotion、SFace和CenterFace模型均已放入 `models/`；运行适配器发现模型缺失时会明确报错并重连，不会在运行过程中静默下载到用户主目录。
@@ -563,7 +604,7 @@ cd Agent
 ./start.sh
 ```
 
-不带参数时仅启动C线麦克风、VAD、SenseVoice ASR及可选的树莓派状态转发，
+不带参数时仅启动C线麦克风、VAD、双阶段Paraformer ASR及可选的树莓派状态转发，
 不启动摄像头、D线、用户档案、Coordinator、决策、动作输出或HTTP API。
 也可显式写出相同模式：
 
@@ -749,7 +790,7 @@ arecord -D default -f S16_LE -r 16000 -c 1 -d 3 /tmp/mic-test.wav
 
 ### 检测到语音但没有文本
 
-查看 `asr_status/asr_error/asr_audio_seconds`。讲话时间应超过0.35秒，并在结束后留出静音让分段器封口。首次加载SenseVoice需要数秒。
+查看 `asr_status/asr_error/asr_audio_seconds`。短热词不会被额外的最短时长门槛拦截，但讲话结束后仍需留出静音让分段器封口。首次加载两个Paraformer模型需要较长时间。
 
 ### `Address already in use`
 

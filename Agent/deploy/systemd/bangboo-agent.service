@@ -1,0 +1,21 @@
+[Unit]
+Description=Bangboo Orin vision agent
+After=network-online.target bangboo-udp-camera-bridge.service
+Wants=network-online.target bangboo-udp-camera-bridge.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/onana/ONANA/Sitting_Bangboo_Agent/Agent
+EnvironmentFile=-/home/onana/.config/bangboo/agent.env
+ExecStart=/home/onana/ONANA/Sitting_Bangboo_Agent/Agent/start.sh --no-audio
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+# The vision path is latency-sensitive and must win CPU scheduling over desktop
+# software rendering when the Orin is also used interactively.
+CPUWeight=10000
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

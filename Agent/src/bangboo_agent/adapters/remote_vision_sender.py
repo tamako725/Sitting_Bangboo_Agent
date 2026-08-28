@@ -13,6 +13,7 @@ import time
 import uuid
 
 from ..state_io import atomic_write_json
+from ..video_frame_ref import normalize_frame_ref
 
 
 class RemoteVisionSender:
@@ -26,6 +27,11 @@ class RemoteVisionSender:
         self.request_timeout = max(0.1, float(config.get("request_timeout_seconds", 2.0)))
         self.retry_seconds = max(0.05, float(config.get("retry_seconds", 0.5)))
         self.publish_period = 1.0 / max(0.1, float(config.get("publish_fps", 20.0)))
+        # A source nominally running at the same rate commonly arrives a few
+        # hundred microseconds before the floating-point deadline.  Without a
+        # small tolerance, every early sample is rejected and the sender falls
+        # into a stable half-rate cadence (20 Hz input becomes about 10 Hz).
+        self.publish_tolerance = min(0.0025, self.publish_period * 0.05)
         self.snapshot_path = str(config.get("snapshot", "")).strip()
         self.metrics_period = 1.0 / max(
             0.1, float(config.get("metrics_snapshot_fps", 2.0))
@@ -164,9 +170,16 @@ class RemoteVisionSender:
             return
         signature = self._signature(value)
         now = time.monotonic()
-        if now < self.next_publish_at and signature == self.last_signature:
+        unchanged = signature == self.last_signature
+        if unchanged and now + self.publish_tolerance < self.next_publish_at:
             return
-        self.next_publish_at = now + self.publish_period
+        if unchanged and self.next_publish_at > 0.0:
+            if now > self.next_publish_at + self.publish_period:
+                self.next_publish_at = now + self.publish_period
+            else:
+                self.next_publish_at += self.publish_period
+        else:
+            self.next_publish_at = now + self.publish_period
         self.last_signature = signature
         self.sequence += 1
         meta = value.get("meta", {})
@@ -178,6 +191,9 @@ class RemoteVisionSender:
             "monotonic_at": float(meta.get("monotonic_at", now)),
             "state": self._transport_state(value),
         }
+        frame_ref = normalize_frame_ref(meta.get("frame_ref"))
+        if frame_ref is not None:
+            payload["frame_ref"] = frame_ref
         with self.metrics_lock:
             self.metrics["submitted"] += 1
             self.metrics["pending_sequence"] = self.sequence

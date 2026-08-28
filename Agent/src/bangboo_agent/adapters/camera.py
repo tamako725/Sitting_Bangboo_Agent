@@ -17,6 +17,7 @@ from collections import deque
 
 from ..face_reid import AsyncFaceReidentifier
 from ..ipc import drain_latest, put_latest
+from ..video_frame_ref import decode_frame_ref_header
 
 
 class CameraFrameError(RuntimeError):
@@ -79,6 +80,10 @@ class VisionPerformance:
             "single_frame_errors": 0,
             "camera_timeouts": 0,
             "camera_restarts": 0,
+            "camera_reconnect_attempts": 0,
+            "camera_reconnect_failures": 0,
+            "model_loads": 0,
+            "model_reloads": 0,
             "yolo_restarts": 0,
         }
         self.last_capture_sequence = 0
@@ -110,6 +115,10 @@ class VisionPerformance:
             self.counters[name] = self.counters.get(name, 0) + 1
             if error is not None:
                 self.last_error = str(error)
+
+    def set_counter(self, name: str, value: int) -> None:
+        with self.lock:
+            self.counters[name] = max(0, int(value))
 
     def _trim(self, values, now: float) -> None:
         while values and now - values[0] > self.window_seconds:
@@ -245,7 +254,13 @@ def _device_candidates(value) -> list[int | str]:
 
 
 class YoloInferenceWorker:
-    """Original Bombu single-slot asynchronous YOLO subprocess."""
+    """Latest-only single-slot asynchronous YOLO subprocess.
+
+    The subprocess can have one request in flight and this queue can hold one
+    request waiting behind it.  When inference falls behind, replacing that
+    waiting request is essential: rejecting the new request would preserve the
+    oldest frame and turn a depth-one queue into a source of visible latency.
+    """
 
     def __init__(
         self, model_name: str, confidence: float, inference_imgsz: int, cpu_threads: int = 2
@@ -279,11 +294,26 @@ class YoloInferenceWorker:
             raise RuntimeError(f"YOLO worker failed: {self._io_error}")
         if self._process.poll() is not None:
             raise RuntimeError(f"YOLO worker exited with code {self._process.returncode}")
+        request = (frame.copy(), time.monotonic())
         try:
-            self._requests.put_nowait((frame.copy(), time.monotonic()))
+            self._requests.put_nowait(request)
             return True
         except queue.Full:
+            pass
+        try:
+            self._requests.get_nowait()
+        except queue.Empty:
+            # The I/O thread took the previous request between put() failing
+            # and get().  The slot is empty now, so the newest request can
+            # still be submitted below.
+            pass
+        try:
+            self._requests.put_nowait(request)
+        except queue.Full:
             return False
+        # False means an older pending inference was dropped.  The caller uses
+        # this to expose dropped_inference_frames in performance diagnostics.
+        return False
 
     def latest_persons(self) -> list[dict]:
         return self._latest_persons
@@ -367,7 +397,12 @@ class RosImageCapture:
         from rclpy.context import Context
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
-        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.qos import (
+            DurabilityPolicy,
+            HistoryPolicy,
+            QoSProfile,
+            ReliabilityPolicy,
+        )
         from rclpy.signals import SignalHandlerOptions
         from sensor_msgs.msg import Image
 
@@ -378,7 +413,9 @@ class RosImageCapture:
         self.frame_sequence = 0
         self.frame_received_at = None
         self.frame_received_monotonic = None
+        self.frame_ref = None
         self.last_read_sequence = 0
+        self.last_read_frame_ref = None
         self.closed = False
         # Use a private context.  The camera worker is intentionally allowed to
         # tear down and recreate this adapter after a stream timeout; Jazzy's
@@ -390,8 +427,17 @@ class RosImageCapture:
             signal_handler_options=SignalHandlerOptions.NO,
         )
         self.node = Node("bangboo_agent_camera_input", context=self.context)
+        # DDS must also be a one-frame mailbox.  The sensor-data default keeps
+        # several samples on some ROS distributions, which lets callbacks
+        # replay old images after a short CPU/GPU scheduling pause.
+        qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
         self.subscription = self.node.create_subscription(
-            Image, topic, self._on_image, qos_profile_sensor_data
+            Image, topic, self._on_image, qos
         )
         self.executor = SingleThreadedExecutor(context=self.context)
         self.executor.add_node(self.node)
@@ -419,11 +465,13 @@ class RosImageCapture:
             frame = frame[:, :, ::-1]
         elif encoding == "rgba8":
             frame = frame[:, :, [2, 1, 0, 3]]
+        frame_ref = decode_frame_ref_header(message.header.frame_id)
         with self.condition:
             self.frame = frame.copy()
             self.frame_sequence += 1
             self.frame_received_at = time.time()
             self.frame_received_monotonic = time.monotonic()
+            self.frame_ref = frame_ref
             self.condition.notify_all()
 
     def isOpened(self) -> bool:
@@ -440,6 +488,10 @@ class RosImageCapture:
             if self.frame is None:
                 return False, None
             self.last_read_sequence = self.frame_sequence
+            frame_ref = getattr(self, "frame_ref", None)
+            self.last_read_frame_ref = (
+                dict(frame_ref) if frame_ref is not None else None
+            )
             return True, self.frame.copy()
 
     def snapshot_latest(self):
@@ -665,17 +717,24 @@ class OpenCVCameraAdapter:
         self.last_yolo_submit_at = float("-inf")
         self.last_yolo_result_sequence = 0
 
-    def reopen_capture(self) -> None:
+    def reopen_capture(self, *, count_restart: bool = True) -> None:
         if self.capture is not None:
             self.capture.release()
             self.capture = None
-        self.open()
+        self.performance.increment("camera_reconnect_attempts")
+        try:
+            self.open()
+        except Exception as error:
+            self.performance.increment("camera_reconnect_failures", error)
+            raise
         with self.preview_lock:
             self.last_preview_sequence = 0
         with self.performance.lock:
             self.performance.last_capture_sequence = 0
             self.performance.last_capture_event_sequence = 0
-        self.performance.increment("camera_restarts")
+            self.performance.last_error = None
+        if count_restart:
+            self.performance.increment("camera_restarts")
 
     def preview_packet(self):
         snapshot = (
@@ -946,10 +1005,13 @@ class OpenCVCameraAdapter:
         inference_began = time.monotonic()
         if self.capture is None:
             raise CameraFrameError("camera is not open")
+        capture_began = time.monotonic()
         ok, frame = self.capture.read()
+        self.performance.latency("capture_wait", time.monotonic() - capture_began)
         if not ok or frame is None:
             self.performance.increment("camera_timeouts", f"camera {self.device!r} returned an empty frame")
             raise CameraFrameError(f"camera {self.device!r} returned an empty frame")
+        processing_began = time.monotonic()
         frame = self._orient(frame)
         legacy = self.legacy
         cv2 = self.cv2
@@ -960,11 +1022,13 @@ class OpenCVCameraAdapter:
             sequence = int(self.capture.last_read_sequence)
             captured_at = float(self.capture.frame_received_at or now)
             source_monotonic = float(self.capture.frame_received_monotonic or monotonic_now)
+            frame_ref = getattr(self.capture, "last_read_frame_ref", None)
         else:
             self.local_frame_sequence += 1
             sequence = self.local_frame_sequence
             captured_at = now
             source_monotonic = monotonic_now
+            frame_ref = None
         with self.preview_lock:
             self.latest_frame = frame.copy()
             self.latest_frame_sequence = sequence
@@ -983,6 +1047,7 @@ class OpenCVCameraAdapter:
         if should_scout_candidates:
             self.candidate_scout_last_time = now
         new_candidate_scout_cache = []
+        person_pipeline_began = time.monotonic()
 
         if monotonic_now - self.last_yolo_submit_at >= self.yolo_interval:
             try:
@@ -1032,6 +1097,9 @@ class OpenCVCameraAdapter:
                 "face_area_ratio": face_area_ratio,
                 "conf": detection["conf"],
             })
+        self.performance.latency(
+            "person_pipeline", time.monotonic() - person_pipeline_began
+        )
 
         if should_scout_candidates:
             self.candidate_scout_cache = new_candidate_scout_cache
@@ -1043,9 +1111,11 @@ class OpenCVCameraAdapter:
         primary_face_area_ratio = (
             primary.get("face_area_ratio", 0.0) if primary is not None else 0.0
         )
+        occlusion_began = time.monotonic()
         is_occluded, _ = self.occlusion.update(
             frame, person_present, now, primary_face_area_ratio
         )
+        self.performance.latency("occlusion", time.monotonic() - occlusion_began)
 
         if self.tracker.identity_version != self.previous_identity_version:
             self.emotion.reset()
@@ -1085,6 +1155,7 @@ class OpenCVCameraAdapter:
                 and required_pipelines.issubset(face_embeddings)
             )
 
+        primary_pipeline_began = time.monotonic()
         if primary is not None:
             crop_box = legacy.crop_primary_user_region(frame, primary["bbox"])
             face_began = time.monotonic()
@@ -1173,6 +1244,9 @@ class OpenCVCameraAdapter:
             hand_gesture, hand_gesture_score = self.hand_gesture.update(
                 None, now, timestamp_ms
             )
+        self.performance.latency(
+            "primary_pipeline", time.monotonic() - primary_pipeline_began
+        )
 
         if face_bbox is None and self.face_reid is not None:
             self.face_recognition_trigger.should_attempt(
@@ -1222,12 +1296,17 @@ class OpenCVCameraAdapter:
         state["identity"] = self._current_identity(
             session_id, primary is not None, monotonic_now
         )
+        self.performance.latency(
+            "vision_processing", time.monotonic() - processing_began
+        )
         stamped = _stamp(state)
         stamped["meta"].update({
             "captured_at": captured_at,
             "monotonic_at": source_monotonic,
             "frame_sequence": sequence,
         })
+        if frame_ref is not None:
+            stamped["meta"]["frame_ref"] = frame_ref
         self.performance.event("inference")
         self.performance.latency("vision_total", time.monotonic() - inference_began)
         stamped["meta"]["performance"] = self.performance.snapshot(
@@ -1241,6 +1320,41 @@ class OpenCVCameraAdapter:
             self.overlay_updated_monotonic = time.monotonic()
         return stamped, None
 
+
+def reconnect_camera_capture(
+    adapter: OpenCVCameraAdapter,
+    camera_config: dict,
+    profile_config: dict,
+    publish,
+    stop_event,
+    *,
+    initial: bool = False,
+) -> bool:
+    """Reconnect only the capture transport while keeping all ML models warm."""
+    reconnect_delay = float(camera_config["reconnect_min_seconds"])
+    while not stop_event.is_set():
+        try:
+            adapter.reopen_capture(count_restart=not initial)
+            return True
+        except Exception as error:
+            reconnecting = neutral_state(
+                "reconnecting",
+                f"{type(error).__name__}: {error}",
+                identity_status=(
+                    "pending"
+                    if profile_config.get("enabled", False)
+                    else "disabled"
+                ),
+            )
+            reconnecting["stale"] = True
+            reconnecting["meta"]["performance"] = adapter.performance.snapshot()
+            publish(reconnecting)
+            stop_event.wait(reconnect_delay)
+            reconnect_delay = min(
+                float(camera_config["reconnect_max_seconds"]),
+                reconnect_delay * 2.0,
+            )
+    return False
 
 
 def camera_worker(
@@ -1303,6 +1417,7 @@ def camera_worker(
     single_frame_error_limit = max(
         1, int(camera_config.get("single_frame_error_limit", 5))
     )
+    model_loads = 0
 
     while not stop_event.is_set():
         adapter = None
@@ -1315,7 +1430,18 @@ def camera_worker(
                 identity_queue,
                 profile_result_queue,
             )
-            adapter.open()
+            model_loads += 1
+            adapter.performance.set_counter("model_loads", model_loads)
+            adapter.performance.set_counter("model_reloads", model_loads - 1)
+            if not reconnect_camera_capture(
+                adapter,
+                camera_config,
+                profile_config,
+                publish,
+                stop_event,
+                initial=True,
+            ):
+                break
             delay = float(camera_config["reconnect_min_seconds"])
 
             if camera_config.get("share_annotated_frames", True):
@@ -1349,8 +1475,16 @@ def camera_worker(
                         identity_status="pending" if profile_config.get("enabled", False) else "disabled",
                     )
                     degraded["meta"]["performance"] = adapter.performance.snapshot()
+                    degraded["stale"] = True
                     publish(degraded)
-                    adapter.reopen_capture()
+                    if not reconnect_camera_capture(
+                        adapter,
+                        camera_config,
+                        profile_config,
+                        publish,
+                        stop_event,
+                    ):
+                        break
                     consecutive_frame_errors = 0
                     continue
                 except Exception as error:

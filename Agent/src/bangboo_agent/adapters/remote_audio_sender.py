@@ -20,6 +20,7 @@ class RemoteAudioSender:
         self.endpoint = str(config.get("endpoint", "")).strip()
         self.source = str(config.get("source", "orin")).strip()
         self.token_env = str(config.get("token_env", "BANGBOO_AUDIO_TOKEN")).strip()
+        self.token_file = str(config.get("token_file", "")).strip()
         self.connect_timeout = max(0.1, float(config.get("connect_timeout_seconds", 1.0)))
         self.request_timeout = max(
             self.connect_timeout, float(config.get("request_timeout_seconds", 2.0))
@@ -47,8 +48,20 @@ class RemoteAudioSender:
         if not self.token_env:
             raise ValueError("remote audio token_env must not be empty")
         self.token = os.environ.get(self.token_env, "")
+        if not self.token and self.token_file:
+            token_path = os.path.expanduser(self.token_file)
+            try:
+                self.token = open(token_path, encoding="utf-8").read().strip()
+            except OSError as error:
+                raise ValueError(f"cannot read remote audio token file: {token_path}: {error}") from error
         if not self.token:
-            raise ValueError(f"remote audio token environment variable is not set: {self.token_env}")
+            if not self.token_file:
+                raise ValueError(
+                    f"remote audio token environment variable is not set: {self.token_env}"
+                )
+            raise ValueError(
+                f"remote audio token is unavailable: env={self.token_env} file={self.token_file or '-'}"
+            )
         self.thread = threading.Thread(
             target=self._run, name="remote-audio-http", daemon=True
         )

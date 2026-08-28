@@ -1,0 +1,16 @@
+[Unit]
+Description=Bangboo automatic microphone ASR and Ethernet result sender
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/onana/ONANA/Sitting_Bangboo_Agent/Agent
+ExecStart=/home/onana/ONANA/Sitting_Bangboo_Agent/Agent/start_audio_service.sh
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

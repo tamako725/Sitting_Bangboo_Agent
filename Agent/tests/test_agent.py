@@ -801,6 +801,30 @@ def test_camera_uses_bombu_async_visual_order_and_horizontal_mirror():
     assert "str(inference_imgsz)" in worker_source
 
 
+def test_yolo_pending_slot_replaces_the_old_frame_with_the_newest():
+    import queue
+    import bangboo_agent.adapters.camera as camera
+
+    class RunningProcess:
+        returncode = None
+
+        @staticmethod
+        def poll():
+            return None
+
+    worker = object.__new__(camera.YoloInferenceWorker)
+    worker._io_error = None
+    worker._process = RunningProcess()
+    worker._requests = queue.Queue(maxsize=1)
+    older = np.zeros((2, 2, 3), dtype=np.uint8)
+    newest = np.ones((2, 2, 3), dtype=np.uint8)
+
+    assert worker.submit(older) is True
+    assert worker.submit(newest) is False
+    queued, _submitted_at = worker._requests.get_nowait()
+    assert np.array_equal(queued, newest)
+
+
 def test_runtime_source_has_no_old_project_reference():
     root = Path(load_config(CONFIG)["agent_root"])
     forbidden = ("test_workspacce/Bangboo_Rule_Based_Agent-Head_with_sim",

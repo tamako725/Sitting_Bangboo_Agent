@@ -18,6 +18,7 @@ from bangboo_agent.adapters.camera import (
     VisionPerformance,
     face_target_screen,
     neutral_state,
+    reconnect_camera_capture,
 )
 
 
@@ -50,6 +51,94 @@ def test_default_vision_configuration_requires_fp16_tensorrt_engines():
         path = Path(camera[name])
         assert path.suffix == ".engine"
         assert path.is_file(), name
+
+
+def test_camera_reconnect_keeps_adapter_and_loaded_models_alive():
+    published = []
+
+    class FakeStopEvent:
+        def __init__(self):
+            self.waits = []
+
+        def is_set(self):
+            return False
+
+        def wait(self, seconds):
+            self.waits.append(seconds)
+            return False
+
+    class FakeAdapter:
+        def __init__(self):
+            self.performance = VisionPerformance()
+            self.calls = []
+
+        def reopen_capture(self, *, count_restart=True):
+            self.calls.append(count_restart)
+            self.performance.increment("camera_reconnect_attempts")
+            if len(self.calls) < 3:
+                error = RuntimeError("camera still unavailable")
+                self.performance.increment("camera_reconnect_failures", error)
+                raise error
+            if count_restart:
+                self.performance.increment("camera_restarts")
+
+    adapter = FakeAdapter()
+    stop_event = FakeStopEvent()
+    connected = reconnect_camera_capture(
+        adapter,
+        {"reconnect_min_seconds": 0.5, "reconnect_max_seconds": 2.0},
+        {"enabled": True},
+        published.append,
+        stop_event,
+    )
+
+    assert connected is True
+    assert adapter.calls == [True, True, True]
+    assert stop_event.waits == [0.5, 1.0]
+    assert len(published) == 2
+    assert all(value["meta"]["status"] == "reconnecting" for value in published)
+    assert all(value["stale"] is True for value in published)
+    performance = adapter.performance.snapshot()
+    assert performance["camera_reconnect_attempts"] == 3
+    assert performance["camera_reconnect_failures"] == 2
+    assert performance["camera_restarts"] == 1
+
+
+def test_initial_camera_wait_does_not_count_as_camera_restart():
+    class StopAfterOneWait:
+        def __init__(self):
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, _seconds):
+            self.stopped = True
+            return True
+
+    class MissingCameraAdapter:
+        def __init__(self):
+            self.performance = VisionPerformance()
+            self.count_restart = None
+
+        def reopen_capture(self, *, count_restart=True):
+            self.count_restart = count_restart
+            self.performance.increment("camera_reconnect_attempts")
+            raise RuntimeError("no stream yet")
+
+    adapter = MissingCameraAdapter()
+    connected = reconnect_camera_capture(
+        adapter,
+        {"reconnect_min_seconds": 0.5, "reconnect_max_seconds": 2.0},
+        {"enabled": True},
+        lambda _value: None,
+        StopAfterOneWait(),
+        initial=True,
+    )
+
+    assert connected is False
+    assert adapter.count_restart is False
+    assert adapter.performance.snapshot()["camera_restarts"] == 0
 
 
 def test_primary_user_selection_and_distance_use_face_area():

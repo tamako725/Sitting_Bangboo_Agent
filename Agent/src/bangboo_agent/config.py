@@ -29,11 +29,19 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
             "gesture_classifier_engine",
             "hsemotion_model",
         ),
-        "audio_input": ("asr_model", "intent_model"),
+        "audio_input": (
+            "asr_model",
+            "asr_online_model",
+            "asr_hotword_model",
+            "asr_tensorrt_engine",
+            "intent_model",
+        ),
         "user_library": ("arcface_model_dir",),
     }
     for section, names in model_fields.items():
         for name in names:
+            if not config.get(section, {}).get(name):
+                continue
             model = Path(config[section][name]).expanduser()
             config[section][name] = str(
                 (root / model).resolve() if not model.is_absolute() else model.resolve()
@@ -42,6 +50,12 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
     if remote_vision.get("snapshot"):
         snapshot = Path(remote_vision["snapshot"]).expanduser()
         remote_vision["snapshot"] = str(
+            (root / snapshot).resolve() if not snapshot.is_absolute() else snapshot.resolve()
+        )
+    remote_audio_input = config.get("remote_audio_input", {})
+    if remote_audio_input.get("snapshot"):
+        snapshot = Path(remote_audio_input["snapshot"]).expanduser()
+        remote_audio_input["snapshot"] = str(
             (root / snapshot).resolve() if not snapshot.is_absolute() else snapshot.resolve()
         )
     config["config_path"] = str(config_path)

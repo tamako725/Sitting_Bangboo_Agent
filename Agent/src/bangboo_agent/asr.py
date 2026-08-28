@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import gc
 import queue
 import re
 import sys
@@ -81,6 +82,34 @@ def _install_torchaudio_compat() -> None:
 
     compliance.kaldi = kaldi_impl
     sys.modules["torchaudio.compliance.kaldi"] = kaldi_impl
+
+
+def _align_floating_module_inputs(model, dtype):
+    """Cast floating inputs to the dtype of reduced-precision SeACo modules."""
+    import torch
+
+    def cast(value):
+        if torch.is_tensor(value) and value.is_floating_point():
+            return value.to(dtype=dtype)
+        if isinstance(value, tuple) and hasattr(value, "_fields"):
+            return type(value)(*(cast(item) for item in value))
+        if isinstance(value, tuple):
+            return tuple(cast(item) for item in value)
+        if isinstance(value, list):
+            return [cast(item) for item in value]
+        if isinstance(value, dict):
+            return {key: cast(item) for key, item in value.items()}
+        return value
+
+    def hook(_module, args, kwargs):
+        return cast(args), cast(kwargs)
+
+    handles = []
+    for module in model.modules():
+        state = (*module.parameters(recurse=False), *module.buffers(recurse=False))
+        if any(tensor.is_floating_point() for tensor in state):
+            handles.append(module.register_forward_pre_hook(hook, with_kwargs=True))
+    return handles
 
 
 EMOTION_TAGS = {
@@ -282,6 +311,20 @@ class AsyncParaformerASR:
         self.status = "loading"
         self.error: str | None = None
         self.dropped = 0
+        legacy_device = str(config.get("asr_device", "cpu"))
+        self.online_device = str(config.get("asr_online_device", legacy_device))
+        self.hotword_requested_device = str(
+            config.get("asr_hotword_device", legacy_device)
+        )
+        self.hotword_device = self.hotword_requested_device
+        self.hotword_fallback_device = str(
+            config.get("asr_hotword_fallback_device", "cpu")
+        )
+        self.hotword_precision = str(
+            config.get("asr_hotword_precision", "fp32")
+        ).lower()
+        self.intent_device = str(config.get("intent_device", legacy_device))
+        self.device_fallback_reason: str | None = None
         self._next_utterance_id = 0
         self._final_submitted: set[int] = set()
         self._model_factory = model_factory
@@ -298,7 +341,24 @@ class AsyncParaformerASR:
 
     def info(self) -> dict:
         with self.lock:
-            return {"status": self.status, "error": self.error, "dropped": self.dropped}
+            return {
+                "status": self.status,
+                "error": self.error,
+                "dropped": self.dropped,
+                "online_device": self.online_device,
+                "hotword_requested_device": self.hotword_requested_device,
+                "hotword_device": self.hotword_device,
+                "hotword_precision": self.hotword_precision,
+                "intent_device": self.intent_device,
+                "device_fallback_reason": self.device_fallback_reason,
+            }
+
+    def _set_hotword_device(
+        self, device: str, fallback_reason: str | None = None
+    ) -> None:
+        with self.lock:
+            self.hotword_device = device
+            self.device_fallback_reason = fallback_reason
 
     def _enqueue(self, command: _ASRCommand, *, final: bool = False) -> bool:
         try:
@@ -397,9 +457,42 @@ class AsyncParaformerASR:
                 torch.set_num_interop_threads(1)
             except RuntimeError:
                 pass
-            device = str(self.config.get("asr_device", "cpu"))
-            if device.startswith("cuda") and not torch.cuda.is_available():
-                raise RuntimeError(f"configured ASR device {device!r} is unavailable")
+            for label, device in (
+                ("online Paraformer", self.online_device),
+                ("BGE intent", self.intent_device),
+            ):
+                if device.startswith("cuda") and not torch.cuda.is_available():
+                    raise RuntimeError(
+                        f"configured {label} device {device!r} is unavailable"
+                    )
+            if self.hotword_precision not in {"fp32", "bf16"}:
+                raise ValueError("asr_hotword_precision must be fp32 or bf16")
+            if self.hotword_precision == "bf16":
+                if not self.hotword_device.startswith("cuda"):
+                    raise ValueError("SeACo BF16 requires asr_hotword_device=cuda")
+                if not self.hotword_fallback_device.startswith("cuda"):
+                    raise ValueError(
+                        "SeACo BF16 cannot use a CPU fallback; configure the "
+                        "fallback device as cuda"
+                    )
+                if not torch.cuda.is_available():
+                    raise RuntimeError("SeACo BF16 requires an available CUDA device")
+                if not torch.cuda.is_bf16_supported():
+                    raise RuntimeError("the configured CUDA device does not support BF16")
+            if (
+                self.hotword_device.startswith("cuda")
+                and not torch.cuda.is_available()
+            ):
+                if self.hotword_fallback_device == self.hotword_device:
+                    raise RuntimeError(
+                        f"configured SeACo device {self.hotword_device!r} is unavailable"
+                    )
+                self._set_hotword_device(
+                    self.hotword_fallback_device,
+                    f"CUDA unavailable; fell back from "
+                    f"{self.hotword_requested_device} to "
+                    f"{self.hotword_fallback_device}",
+                )
             if self._model_factory is None:
                 from funasr import AutoModel
 
@@ -407,22 +500,55 @@ class AsyncParaformerASR:
             else:
                 model_factory = self._model_factory
             common = {
-                "device": device,
                 "disable_update": True,
                 "disable_log": True,
                 "disable_pbar": True,
             }
-            online_model = model_factory(model=str(online_path), **common)
-            hotword_model = model_factory(model=str(hotword_path), **common)
+            hotword_common = {
+                **common,
+                "bf16": self.hotword_precision == "bf16",
+            }
+            online_model = model_factory(
+                model=str(online_path), device=self.online_device, **common
+            )
+            try:
+                hotword_model = model_factory(
+                    model=str(hotword_path),
+                    device=self.hotword_device,
+                    **hotword_common,
+                )
+            except Exception as error:
+                if self.hotword_device == self.hotword_fallback_device:
+                    raise
+                failed_device = self.hotword_device
+                hotword_model = model_factory(
+                    model=str(hotword_path),
+                    device=self.hotword_fallback_device,
+                    **hotword_common,
+                )
+                self._set_hotword_device(
+                    self.hotword_fallback_device,
+                    f"{type(error).__name__} while loading {failed_device}; "
+                    f"fell back to {self.hotword_fallback_device}",
+                )
+            hotword_precision_handles = []
+            if self.hotword_precision == "bf16":
+                hotword_precision_handles = _align_floating_module_inputs(
+                    hotword_model.model, torch.bfloat16
+                )
 
             if self._intent_factory is None:
                 from sentence_transformers import SentenceTransformer
 
                 intent_model = SentenceTransformer(
-                    str(intent_path), device=device, local_files_only=True
+                    str(intent_path),
+                    device=self.intent_device,
+                    local_files_only=True,
                 )
             else:
-                intent_model = self._intent_factory(str(intent_path), device=device)
+                intent_model = self._intent_factory(
+                    str(intent_path), device=self.intent_device
+                )
             if self._intent_classifier_factory is None:
                 from .legacy_audio import IntentClassifier
 
@@ -508,13 +634,35 @@ class AsyncParaformerASR:
             started = time.monotonic()
             self._status("recognizing")
             try:
-                result = hotword_model.generate(
-                    input=command.audio,
-                    cache={},
-                    language=language,
-                    use_itn=True,
-                    hotword=hotwords,
-                )
+                generate_args = {
+                    "input": command.audio,
+                    "cache": {},
+                    "language": language,
+                    "use_itn": True,
+                    "hotword": hotwords,
+                }
+                try:
+                    result = hotword_model.generate(**generate_args)
+                except Exception as gpu_error:
+                    if self.hotword_device == self.hotword_fallback_device:
+                        raise
+                    failed_device = self.hotword_device
+                    hotword_model = None
+                    gc.collect()
+                    if failed_device.startswith("cuda"):
+                        torch.cuda.empty_cache()
+                    hotword_model = model_factory(
+                        model=str(hotword_path),
+                        device=self.hotword_fallback_device,
+                        **hotword_common,
+                    )
+                    result = hotword_model.generate(**generate_args)
+                    self._set_hotword_device(
+                        self.hotword_fallback_device,
+                        f"{type(gpu_error).__name__} during inference on "
+                        f"{failed_device}; fell back to "
+                        f"{self.hotword_fallback_device}",
+                    )
                 text, keyword = normalize_keywords(self._model_text(result))
                 intent, confidence = intent_classifier.classify(text)
                 value = {
@@ -556,6 +704,208 @@ class AsyncParaformerASR:
         self.thread.join(timeout=2.0)
 
 
-# Retain the old import name for the adapter/API boundary while changing the
-# implementation from SenseVoice to the two-stage Paraformer stack.
-AsyncSenseVoice = AsyncParaformerASR
+class AsyncSenseVoiceASR:
+    """Run the complete local SenseVoice model behind the current C-line API."""
+
+    def __init__(self, config: dict):
+        self.config = config
+        self.input_queue: queue.Queue[tuple[int, np.ndarray] | None] = queue.Queue(maxsize=1)
+        self.result_queue: queue.Queue[dict] = queue.Queue(maxsize=2)
+        self.lock = threading.Lock()
+        self.status = "loading"
+        self.error: str | None = None
+        self.dropped = 0
+        self._next_utterance_id = 0
+        self.thread = threading.Thread(
+            target=self._run, name="sensevoice-asr", daemon=True
+        )
+        self.thread.start()
+
+    def _status(self, value: str, error: str | None = None) -> None:
+        with self.lock:
+            self.status, self.error = value, error
+
+    def info(self) -> dict:
+        with self.lock:
+            return {"status": self.status, "error": self.error, "dropped": self.dropped}
+
+    def start(self, _audio: np.ndarray) -> int:
+        with self.lock:
+            self._next_utterance_id += 1
+            return self._next_utterance_id
+
+    def feed(self, _utterance_id: int, _audio: np.ndarray) -> bool:
+        return True
+
+    def finish(self, utterance_id: int, audio: np.ndarray) -> bool:
+        item = (int(utterance_id), np.ascontiguousarray(audio, dtype=np.float32))
+        try:
+            self.input_queue.put_nowait(item)
+            return True
+        except queue.Full:
+            try:
+                self.input_queue.get_nowait()
+            except queue.Empty:
+                pass
+            with self.lock:
+                self.dropped += 1
+            try:
+                self.input_queue.put_nowait(item)
+                return True
+            except queue.Full:
+                return False
+
+    def poll_all(self) -> list[dict]:
+        values = []
+        while True:
+            try:
+                values.append(self.result_queue.get_nowait())
+            except queue.Empty:
+                return values
+
+    def _put_result(self, value: dict) -> None:
+        try:
+            self.result_queue.put_nowait(value)
+        except queue.Full:
+            try:
+                self.result_queue.get_nowait()
+                self.result_queue.put_nowait(value)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def _run(self) -> None:
+        tensorrt_recognizer = None
+        try:
+            model_path = Path(self.config["asr_model"])
+            model_file = model_path / "model.pt"
+            if not model_file.is_file() or model_file.stat().st_size < 1_000_000:
+                raise FileNotFoundError(f"SenseVoice model is incomplete: {model_path}")
+            model = None
+            if self.config.get("asr_tensorrt_enabled", False):
+                try:
+                    from .adapters.tensorrt_sensevoice import TensorRTSenseVoice
+                    tensorrt_recognizer = TensorRTSenseVoice(
+                        self.config["asr_tensorrt_engine"], model_path
+                    )
+                    print(
+                        "SenseVoice backend=tensorrt frontend=cuFFT device=Orin",
+                        flush=True,
+                    )
+                except Exception as error:
+                    print(
+                        "SenseVoice TensorRT unavailable; falling back to CPU: "
+                        f"{type(error).__name__}: {error}",
+                        flush=True,
+                    )
+            import torch
+            _install_torchaudio_compat()
+            from funasr.utils.postprocess_utils import rich_transcription_postprocess
+
+            torch.set_num_threads(max(1, int(self.config.get("asr_threads", 4))))
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
+            if tensorrt_recognizer is None:
+                import funasr.models.sense_voice.model  # noqa: F401
+                from funasr import AutoModel
+                model = AutoModel(
+                    model=str(model_path),
+                    device=self.config.get("asr_fallback_device", "cpu"),
+                    disable_update=True,
+                    disable_log=True,
+                    disable_pbar=True,
+                )
+            from sentence_transformers import SentenceTransformer
+            from .legacy_audio import IntentClassifier
+
+            intent_path = Path(self.config["intent_model"])
+            if not (intent_path / "config.json").is_file():
+                raise FileNotFoundError(f"BGE intent model is incomplete: {intent_path}")
+            intent_model = SentenceTransformer(
+                str(intent_path), device="cpu", local_files_only=True
+            )
+            intent_classifier = IntentClassifier(intent_model)
+            self._status("ready")
+        except Exception as error:
+            self._status("error", f"{type(error).__name__}: {error}")
+            return
+
+        while True:
+            item = self.input_queue.get()
+            if item is None:
+                if tensorrt_recognizer is not None:
+                    tensorrt_recognizer.close()
+                return
+            utterance_id, audio = item
+            started = time.monotonic()
+            self._status("recognizing")
+            try:
+                if tensorrt_recognizer is not None:
+                    raw_text = tensorrt_recognizer.transcribe(
+                        audio,
+                        language=self.config.get("asr_language", "auto"),
+                        use_itn=True,
+                    )
+                else:
+                    result = model.generate(
+                        input=audio,
+                        cache={},
+                        language=self.config.get("asr_language", "auto"),
+                        use_itn=True,
+                    )
+                    raw_text = result[0].get("text", "") if result else ""
+                text = rich_transcription_postprocess(raw_text).strip()
+                text, keyword = normalize_keywords(text)
+                if keyword == "none":
+                    keyword = detect_keyword(text) or "none"
+                intent, confidence = intent_classifier.classify(text)
+                value = {
+                    "utterance_id": utterance_id,
+                    "final": True,
+                    "text": text,
+                    "emotion": extract_emotion(raw_text),
+                    "keyword": keyword,
+                    "intent": intent,
+                    "intent_confidence": confidence,
+                    "latency_seconds": round(time.monotonic() - started, 3),
+                    "audio_seconds": round(
+                        len(audio) / float(self.config.get("sample_rate", 16000)), 3
+                    ),
+                    "completed_at": time.monotonic(),
+                    "error": None,
+                }
+                self._status("ready")
+            except Exception as error:
+                value = {
+                    "utterance_id": utterance_id,
+                    "final": True,
+                    "text": "",
+                    "emotion": "unknown",
+                    "keyword": "none",
+                    "intent": "unknown",
+                    "intent_confidence": 0.0,
+                    "latency_seconds": round(time.monotonic() - started, 3),
+                    "audio_seconds": round(
+                        len(audio) / float(self.config.get("sample_rate", 16000)), 3
+                    ),
+                    "completed_at": time.monotonic(),
+                    "error": f"{type(error).__name__}: {error}",
+                }
+                self._status("ready", value["error"])
+            self._put_result(value)
+
+    def close(self) -> None:
+        try:
+            self.input_queue.put_nowait(None)
+        except queue.Full:
+            try:
+                self.input_queue.get_nowait()
+                self.input_queue.put_nowait(None)
+            except queue.Empty:
+                pass
+        self.thread.join(timeout=30.0)
+
+
+# Compatibility import retained for callers using the former class name.
+AsyncSenseVoice = AsyncSenseVoiceASR
