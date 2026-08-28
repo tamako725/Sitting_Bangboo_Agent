@@ -68,7 +68,12 @@ def generate_launch_description():
             executable='raspi_audio_node',
             parameters=[
                 audio_cfg,
-                {'device': LaunchConfiguration('audio_device')},
+                {
+                    'device': LaunchConfiguration('audio_device'),
+                    'realtime_cpu': ParameterValue(
+                        LaunchConfiguration('audio_realtime_cpu'), value_type=int
+                    ),
+                },
             ],
             condition=IfCondition(LaunchConfiguration('start_audio_node')),
             output='screen',
@@ -86,6 +91,9 @@ def generate_launch_description():
                     'command_topic': '/ear_servo/command',
                     'status_topic': '/ear_servo/status',
                     'open_control_terminal': False,
+                    'realtime_cpu': ParameterValue(
+                        LaunchConfiguration('ear_realtime_cpu'), value_type=int
+                    ),
                     'latency_recording_enabled': ParameterValue(
                         LaunchConfiguration('ear_latency_recording_enabled'),
                         value_type=bool,
@@ -144,6 +152,8 @@ def generate_launch_description():
         [
             DeclareLaunchArgument('can_interface', default_value='can0'),
             DeclareLaunchArgument('can_realtime_cpu', default_value='0'),
+            DeclareLaunchArgument('ear_realtime_cpu', default_value='1'),
+            DeclareLaunchArgument('audio_realtime_cpu', default_value='3'),
             DeclareLaunchArgument('esp32_port', default_value='auto'),
             DeclareLaunchArgument('baud_rate', default_value='115200'),
             DeclareLaunchArgument(

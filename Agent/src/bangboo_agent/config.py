@@ -60,6 +60,32 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
 
 
 def validate_runtime_config(config: dict) -> None:
+    realtime = config.get("realtime", {})
+    if bool(realtime.get("enabled", False)):
+        for name in ("ear_output", "physical_output"):
+            cpu = int(realtime.get(f"{name}_cpu", -1))
+            policy = str(realtime.get(f"{name}_policy", "")).lower()
+            priority = int(realtime.get(f"{name}_priority", 0))
+            if cpu < 0:
+                raise ValueError(f"realtime.{name}_cpu must be non-negative")
+            if policy != "rr":
+                raise ValueError(f"realtime.{name}_policy must be rr")
+            if priority < 1 or priority > 80:
+                raise ValueError(
+                    f"realtime.{name}_priority must be between 1 and 80"
+                )
+        preheat_cpu = int(realtime.get("preheat_cpu", -1))
+        preheat_nice = int(realtime.get("preheat_nice", 10))
+        if preheat_cpu < 0:
+            raise ValueError("realtime.preheat_cpu must be non-negative")
+        if preheat_nice < 0 or preheat_nice > 19:
+            raise ValueError("realtime.preheat_nice must be between 0 and 19")
+        if int(realtime["ear_output_priority"]) <= int(
+            realtime["physical_output_priority"]
+        ):
+            raise ValueError(
+                "realtime.ear_output_priority must exceed physical_output_priority"
+            )
     neck_tracking = config.get("physical_input", {}).get(
         "neck_tracking_error", {}
     )
@@ -228,6 +254,8 @@ def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
     result = deepcopy(config)
     if enable_hardware:
         result["output"]["enabled"] = True
+        if "realtime" in result:
+            result["realtime"]["enabled"] = True
     if no_camera:
         result["camera"]["enabled"] = False
     if no_audio:

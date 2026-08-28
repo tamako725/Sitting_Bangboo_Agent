@@ -122,6 +122,52 @@ def _controller(*, azimuth=-20.0, elevation=8.0):
     return controller
 
 
+def test_capture_alignment_emits_one_shadow_event_without_changing_target():
+    controller = FaceAttentionController(_config(), random_seed=7)
+    perception = _perception(
+        1,
+        azimuth=4.0,
+        elevation=2.0,
+        now=10.3,
+        frame_at=10.0,
+        frame_timestamp_exact=True,
+    )
+    perception["lines"]["B"]["data"]["meta"].update({
+        "sequence": 9,
+        "frame_ref": {"stream_session_id": "stream", "frame_id": 17},
+    })
+    capture_pose = (0.0, 0.0, math.radians(5.0))
+    match = {
+        "status": "interpolated_actual_feedback",
+        "pose": capture_pose,
+        "before_monotonic_at": 9.99,
+        "after_monotonic_at": 10.01,
+        "gap_seconds": 0.02,
+        "interpolation_fraction": 0.5,
+    }
+    controller.update_from_perception(
+        perception,
+        now=10.4,
+        actual_pose_lookup=lambda _: match,
+        apply_actual_pose={
+            "pitch": 0.0,
+            "roll": 0.0,
+            "yaw": math.radians(15.0),
+            "monotonic_at": 10.39,
+            "motor_state_normal": True,
+        },
+        require_actual_pose=True,
+    )
+
+    event = controller.take_alignment_shadow_event()
+
+    assert event is not None
+    assert event["capture_pose_rad"] == capture_pose
+    assert event["apply_pose_rad"][2] == math.radians(15.0)
+    assert math.degrees(event["aligned_target_rad"][1]) == 9.0
+    assert controller.take_alignment_shadow_event() is None
+
+
 def test_every_logical_action_has_an_explicit_face_tracking_policy():
     expected = {
         f"M{m}U{u}I{i}E{e}"

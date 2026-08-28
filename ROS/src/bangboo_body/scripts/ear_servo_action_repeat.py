@@ -500,6 +500,10 @@ def build_summary(
             "success": len(iterations) == args.repetitions,
         },
         "configuration": {
+            "trajectory_mode": args.trajectory_mode,
+            "ear_trajectory_enabled": bool(
+                config["output"].get("ear_trajectory_enabled", False)
+            ),
             "agent_velocity_limit_enabled": bool(
                 config["output"].get("ear_velocity_limit_enabled", False)
             ),
@@ -571,6 +575,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--action", default="M2U0I1E1")
     parser.add_argument("--repetitions", type=int, default=20)
     parser.add_argument("--loop-count", type=int, default=1)
+    parser.add_argument(
+        "--trajectory-mode",
+        choices=("config", "hermite", "linear"),
+        default="config",
+        help=(
+            "config keeps agent.toml; hermite enables the production PCHIP/Hermite "
+            "trajectory and q/v/a bridges; linear bypasses them without editing config"
+        ),
+    )
     parser.add_argument("--inter-iteration-hold-seconds", type=float, default=1.0)
     parser.add_argument("--iteration-timeout-seconds", type=float, default=30.0)
     parser.add_argument("--plan-only", action="store_true")
@@ -594,6 +607,10 @@ def main() -> int:
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     config = load_config(args.config)
+    if args.trajectory_mode != "config":
+        config["output"]["ear_trajectory_enabled"] = (
+            args.trajectory_mode == "hermite"
+        )
     library = make_library_and_validate(config, args.action)
     if args.plan_only:
         return run_plan_only(args, config, library, output_dir)

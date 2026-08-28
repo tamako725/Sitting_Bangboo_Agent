@@ -28,6 +28,8 @@ ear_servo_control_node:
     auto_recovery_home_duration_seconds: 3.0
     control_rate_hz: 50.0
     control_fifo_priority: 60
+    # Keep the ear USB serial closed loop off the CAN-only CPU0.
+    realtime_cpu: 1
     # Isolated test topics: the Agent publishes /ear_servo/target and cannot arm this node.
     target_topic: /ear_servo/test_target
     command_topic: /ear_servo/test_command

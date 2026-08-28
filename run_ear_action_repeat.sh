@@ -6,8 +6,9 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ACTION="${1:-M2U0I1E1}"
 REPETITIONS="${2:-20}"
 LOOP_COUNT="${3:-1}"
+TRAJECTORY_MODE="${4:-config}"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
-OUTPUT_DIR="$ROOT/runtime/logs/ear-action-${ACTION}-${TIMESTAMP}"
+OUTPUT_DIR="$ROOT/runtime/logs/ear-action-${ACTION}-${TRAJECTORY_MODE}-${TIMESTAMP}"
 RECORDER_PID=""
 EAR_STARTED=0
 
@@ -21,6 +22,13 @@ if ! [[ "$REPETITIONS" =~ ^[1-9][0-9]*$ ]] || ((REPETITIONS > 100)); then
 fi
 if ! [[ "$LOOP_COUNT" =~ ^[1-9][0-9]*$ ]] || ((LOOP_COUNT > 20)); then
   echo "每轮loop次数必须是1..20。" >&2
+  exit 2
+fi
+if [[ "$TRAJECTORY_MODE" != "config" && "$TRAJECTORY_MODE" != "hermite" &&
+  "$TRAJECTORY_MODE" != "linear" ]]
+then
+  echo "轨迹模式必须是config、hermite或linear。" >&2
+  echo "用法：$0 [动作码] [重复次数] [每轮loop次数] [config|hermite|linear]" >&2
   exit 2
 fi
 if pgrep -f '/ear_servo_control_node' >/dev/null 2>&1; then
@@ -56,7 +64,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "隔离耳朵动作测试：action=$ACTION repetitions=$REPETITIONS loops=$LOOP_COUNT"
+echo "隔离耳朵动作测试：action=$ACTION repetitions=$REPETITIONS loops=$LOOP_COUNT trajectory=$TRAJECTORY_MODE"
 echo "每轮按生产轨迹执行 entry -> loop($LOOP_COUNT次) -> exit，然后回中。"
 echo "Ctrl+C会先尝试回中、发送三次off并停止隔离节点。"
 
@@ -120,6 +128,7 @@ python3 "$ROOT/ROS/src/bangboo_body/scripts/ear_servo_action_repeat.py" \
   --action "$ACTION" \
   --repetitions "$REPETITIONS" \
   --loop-count "$LOOP_COUNT" \
+  --trajectory-mode "$TRAJECTORY_MODE" \
   2>&1 | tee "$OUTPUT_DIR/action-repeat.log"
 TEST_STATUS=${PIPESTATUS[0]}
 set -e

@@ -643,6 +643,8 @@ public:
     control_rate_hz_ = declare_parameter<double>("control_rate_hz", 50.0);
     control_fifo_priority_ = static_cast<int>(std::clamp<int64_t>(
       declare_parameter<int64_t>("control_fifo_priority", 60), 1, 99));
+    realtime_cpu_ = static_cast<int>(std::clamp<int64_t>(
+      declare_parameter<int64_t>("realtime_cpu", 1), 0, CPU_SETSIZE - 1));
     transition_seconds_ = declare_parameter<double>("transition_seconds", 0.05);
     agent_target_amplitude_scale_ = std::clamp(declare_parameter<double>(
       "agent_target_amplitude_scale", 1.0), 0.1, 2.0);
@@ -1987,6 +1989,16 @@ private:
   void control_loop()
   {
     pthread_setname_np(pthread_self(), "ear_control");
+    cpu_set_t affinity;
+    CPU_ZERO(&affinity);
+    CPU_SET(realtime_cpu_, &affinity);
+    const int affinity_error = pthread_setaffinity_np(
+      pthread_self(), sizeof(affinity), &affinity);
+    if (affinity_error != 0) {
+      RCLCPP_ERROR(
+        get_logger(), "ear control could not pin to CPU%d: %s",
+        realtime_cpu_, std::strerror(affinity_error));
+    }
     sched_param scheduling{};
     scheduling.sched_priority = control_fifo_priority_;
     const int scheduling_error =
@@ -1997,8 +2009,8 @@ private:
         control_fifo_priority_, std::strerror(scheduling_error));
     } else {
       RCLCPP_INFO(
-        get_logger(), "ear 50 Hz control uses SCHED_FIFO priority %d",
-        control_fifo_priority_);
+        get_logger(), "ear 50 Hz control uses SCHED_FIFO priority %d pinned_cpu=%d",
+        control_fifo_priority_, realtime_cpu_);
     }
     const auto period = std::chrono::duration<double>(1.0 / std::max(1.0, control_rate_hz_));
     auto next = std::chrono::steady_clock::now();
@@ -2872,6 +2884,7 @@ private:
   double dm_feedback_timeout_seconds_{1.0};
   double control_rate_hz_{50.0};
   int control_fifo_priority_{60};
+  int realtime_cpu_{1};
   double transition_seconds_{0.05};
   double agent_target_amplitude_scale_{1.0};
   double max_setpoint_velocity_deg_s_{120.0};

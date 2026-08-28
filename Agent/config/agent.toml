@@ -186,6 +186,11 @@ actual_pose_history_seconds = 5.0
 actual_pose_max_interpolation_gap_seconds = 0.05
 actual_pose_clock_tolerance_seconds = 1.0
 require_actual_pose_when_hardware = true
+# Full-load hardware startup overrides this with an environment switch and a
+# timestamped output path. Shadow calculation never controls the robot; it only
+# compares the production capture-time solution with a receive-time pose.
+alignment_shadow_recording_enabled = false
+alignment_shadow_max_samples = 200000
 # A lost face keeps its last robot-base angular anchor until reacquisition.
 # SAFETY_OVERRIDE and COMMAND_STOP clear the anchor immediately.
 # Run a critically damped target follower on every output tick so 15 Hz face
@@ -241,6 +246,9 @@ gaze_publish_fps = 30.0
 # advances q/v/a as one state, so runtime action interruption cannot replace
 # velocity or acceleration independently of position.
 ear_filter_seconds = 0.04
+# Never compress a source-loop scheduling stall into one catch-up command.
+# The filter advances by at most one 50 Hz motor publication period per update.
+ear_filter_max_step_seconds = 0.02
 # Legacy/discrete pose commands use this once. Streaming points do not restart it.
 ear_transition_seconds = 0.05
 motion_blend_seconds = 0.35
@@ -267,6 +275,29 @@ ear_pitch_peak_velocity_deg_s = 200.0
 ear_pitch_peak_acceleration_deg_s2 = 6000.0
 ear_pitch_peak_jerk_deg_s3 = 150000.0
 ear_pitch_peak_window_seconds = 0.20
+# Validate the q/v/a tuple on the actual 50 Hz publication clock. Normal
+# samples pass through unchanged; only a large integration discontinuity opens
+# a short per-axis minimum-jerk reconstruction window. These are trigger
+# tolerances, not global velocity or acceleration limits.
+ear_final_continuity_guard_enabled = true
+ear_final_reconstruction_seconds = 0.10
+ear_final_position_residual_deg = 5.0
+ear_final_velocity_residual_deg_s = 150.0
+ear_final_acceleration_step_deg_s2 = 6000.0
+# These two bounds apply only after the guard has found a discontinuity. They
+# prevent the repair polynomial itself from creating a larger acceleration
+# spike; they do not clamp accepted Agent animation samples.
+ear_final_reconstruction_max_acceleration_deg_s2 = 6000.0
+ear_final_reconstruction_max_jerk_deg_s3 = 150000.0
+# A repair may preserve a faster authored entry state, but may not amplify a
+# slower one above this floor. Accepted samples outside repair are untouched.
+ear_final_reconstruction_velocity_envelope_deg_s = 200.0
+# A delayed Agent/ear-output wake-up advances only one motor tick. The first
+# command after a stall therefore cannot jump straight to the wall-clock pose.
+ear_final_max_step_seconds = 0.02
+# Preserve normal 4-5 degree fast-motion steps while rebuilding the measured
+# 9-11 degree outliers. This is a per-command bound, not a frame-rate change.
+ear_final_max_position_step_deg = 6.0
 sleep_loop_seam_seconds = 0.40
 loop_position_seam_seconds = 0.40
 # Uniformly enlarge authored head motion. Ear axes override this below.
@@ -332,3 +363,19 @@ video_stale_seconds = 2.0
 restart_min_seconds = 0.5
 restart_max_seconds = 8.0
 shutdown_timeout_seconds = 3.0
+
+[realtime]
+# Enabled automatically only by --enable-hardware. Simulation and asset tools
+# remain ordinary SCHED_OTHER processes.
+enabled = false
+strict = true
+ear_output_cpu = 2
+ear_output_policy = "rr"
+ear_output_priority = 40
+# physical-output stays SCHED_OTHER until background action preheat completes;
+# only its bounded 100 Hz main thread then enters RR35.
+physical_output_cpu = 2
+physical_output_policy = "rr"
+physical_output_priority = 35
+preheat_cpu = 3
+preheat_nice = 10

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import threading
@@ -12,6 +13,7 @@ import numpy as np
 
 from .adapters.physical import NeckTrackingErrorDetector
 from .face_attention import EyeGazeController, FaceAttentionController
+from .face_alignment_diagnostics import BufferedFaceAlignmentRecorder
 from .head_pose_history import ActualHeadPoseHistory
 from .ipc import drain_latest, put_latest
 from .motion import (
@@ -25,6 +27,12 @@ from .motion import (
     authored_head_angular_speed_statistics,
     display_frame,
     validate_lottie_catalog,
+)
+from .realtime import (
+    apply_current_thread_schedule,
+    current_thread_schedule,
+    realtime_section,
+    set_current_thread_name,
 )
 from .state_io import ChangeAwareWriter, read_json
 from .touch_interaction import TouchInteractionController
@@ -258,6 +266,7 @@ class EarTrajectoryLowPass:
         time_constant_seconds: float,
         max_velocity_deg_s: float | None = None,
         max_acceleration_deg_s2: float | None = None,
+        max_step_seconds: float = 0.02,
     ):
         self.time_constant_seconds = max(0.0, float(time_constant_seconds))
         self.max_velocity_deg_s = (
@@ -273,6 +282,7 @@ class EarTrajectoryLowPass:
         if (not math.isfinite(self.max_acceleration_deg_s2)
                 and max_acceleration_deg_s2 is not None):
             raise ValueError("ear acceleration limit must be finite")
+        self.max_step_seconds = max(1e-4, float(max_step_seconds))
         self._position: dict[str, float] | None = None
         self._velocity: dict[str, float] | None = None
         self._acceleration: dict[str, float] | None = None
@@ -316,7 +326,13 @@ class EarTrajectoryLowPass:
             self._updated_at = float(now)
             return self.snapshot()
 
-        dt = min(max(float(now) - self._updated_at, 0.0), 0.1)
+        # A scheduler stall must not authorize several animation periods of
+        # catch-up in one motor command. Advance at most one publication
+        # period and converge over subsequent 50 Hz commands instead.
+        dt = min(
+            max(float(now) - self._updated_at, 0.0),
+            self.max_step_seconds,
+        )
         if dt <= 0.0:
             return self.snapshot()
         correction_tau = max(self.time_constant_seconds, dt)
@@ -389,6 +405,368 @@ class EarTrajectoryLowPass:
         if self._position is None or self._velocity is None or self._acceleration is None:
             raise RuntimeError("ear trajectory filter has not received a sample")
         return dict(self._position), dict(self._velocity), dict(self._acceleration)
+
+
+class EarFinalContinuityGuard:
+    """Validate and locally rebuild the q/v/a state actually sent at 50 Hz."""
+
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+
+    def __init__(
+        self,
+        reconstruction_seconds: float,
+        position_residual_deg: float,
+        velocity_residual_deg_s: float,
+        acceleration_step_deg_s2: float,
+        reconstruction_max_acceleration_deg_s2: float = 6000.0,
+        reconstruction_max_jerk_deg_s3: float = 150000.0,
+        reconstruction_velocity_envelope_deg_s: float = 200.0,
+        max_step_seconds: float = 0.02,
+        max_position_step_deg: float = 6.0,
+    ):
+        self.reconstruction_seconds = max(0.04, float(reconstruction_seconds))
+        self.position_residual_deg = max(0.0, float(position_residual_deg))
+        self.velocity_residual_deg_s = max(0.0, float(velocity_residual_deg_s))
+        self.acceleration_step_deg_s2 = max(0.0, float(acceleration_step_deg_s2))
+        self.reconstruction_max_acceleration_deg_s2 = max(
+            1.0, abs(float(reconstruction_max_acceleration_deg_s2))
+        )
+        self.reconstruction_max_jerk_deg_s3 = max(
+            1.0, abs(float(reconstruction_max_jerk_deg_s3))
+        )
+        self.reconstruction_velocity_envelope_deg_s = max(
+            1.0, abs(float(reconstruction_velocity_envelope_deg_s))
+        )
+        self.max_step_seconds = max(1e-4, float(max_step_seconds))
+        self.max_position_step_deg = max(
+            0.1, abs(float(max_position_step_deg))
+        )
+        self._position: dict[str, float] | None = None
+        self._velocity: dict[str, float] | None = None
+        self._acceleration: dict[str, float] | None = None
+        self._updated_at: float | None = None
+        self._trajectory_time: float | None = None
+        self._segments: dict[str, dict[str, float]] = {}
+        self._repair_count = 0
+        self._repaired_samples = 0
+        self._repaired_axis_samples = {axis: 0 for axis in self.axes}
+        self._bypass_count = 0
+        self._axis_trigger_counts = {axis: 0 for axis in self.axes}
+        self._last_trigger_axes: list[str] = []
+        self._last_residuals = self._empty_residuals()
+        self._maximum_residuals = self._empty_residuals()
+        self._maximum_output_step_deg = {axis: 0.0 for axis in self.axes}
+        self._time_step_clamp_count = 0
+
+    def _empty_residuals(self) -> dict[str, dict[str, float]]:
+        return {
+            name: {axis: 0.0 for axis in self.axes}
+            for name in ("position_deg", "velocity_deg_s", "acceleration_deg_s2")
+        }
+
+    def _values(
+        self,
+        positions: dict[str, float],
+        velocities: dict[str, float],
+        accelerations: dict[str, float],
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+        values = (
+            {axis: float(positions[axis]) for axis in self.axes},
+            {axis: float(velocities.get(axis, 0.0)) for axis in self.axes},
+            {axis: float(accelerations.get(axis, 0.0)) for axis in self.axes},
+        )
+        if not all(
+            math.isfinite(value) for group in values for value in group.values()
+        ):
+            raise ValueError("final ear q/v/a must contain finite values")
+        return values
+
+    def _residuals(
+        self,
+        incoming: tuple[dict[str, float], dict[str, float], dict[str, float]],
+        dt: float,
+    ) -> dict[str, dict[str, float]]:
+        assert self._position is not None
+        assert self._velocity is not None
+        assert self._acceleration is not None
+        q1, v1, a1 = incoming
+        result = self._empty_residuals()
+        for axis in self.axes:
+            q0 = self._position[axis]
+            v0 = self._velocity[axis]
+            a0 = self._acceleration[axis]
+            jerk = (a1[axis] - a0) / dt
+            expected_position = (
+                q0 + v0 * dt + 0.5 * a0 * dt * dt
+                + jerk * dt * dt * dt / 6.0
+            )
+            expected_velocity = v0 + 0.5 * (a0 + a1[axis]) * dt
+            result["position_deg"][axis] = abs(q1[axis] - expected_position)
+            result["velocity_deg_s"][axis] = abs(v1[axis] - expected_velocity)
+            result["acceleration_deg_s2"][axis] = abs(a1[axis] - a0)
+        return result
+
+    def _violates(
+        self,
+        residuals: dict[str, dict[str, float]],
+        incoming: tuple[dict[str, float], dict[str, float], dict[str, float]],
+        axis: str,
+    ) -> bool:
+        assert self._position is not None
+        return (
+            residuals["position_deg"][axis] > self.position_residual_deg
+            or residuals["velocity_deg_s"][axis] > self.velocity_residual_deg_s
+            or residuals["acceleration_deg_s2"][axis]
+            > self.acceleration_step_deg_s2
+            or abs(incoming[0][axis] - self._position[axis])
+            > self.max_position_step_deg
+        )
+
+    @staticmethod
+    def _quintic_coefficients(
+        q0: float, v0: float, a0: float,
+        q1: float, v1: float, a1: float,
+        duration: float,
+    ) -> tuple[float, float, float, float, float, float]:
+        c0, c1, c2 = q0, v0, 0.5 * a0
+        position_delta = q1 - (c0 + c1 * duration + c2 * duration * duration)
+        velocity_delta = v1 - (c1 + 2.0 * c2 * duration)
+        acceleration_delta = a1 - 2.0 * c2
+        c3 = (
+            10.0 * position_delta / duration ** 3
+            - 4.0 * velocity_delta / duration ** 2
+            + 0.5 * acceleration_delta / duration
+        )
+        c4 = (
+            -15.0 * position_delta / duration ** 4
+            + 7.0 * velocity_delta / duration ** 3
+            - acceleration_delta / duration ** 2
+        )
+        c5 = (
+            6.0 * position_delta / duration ** 5
+            - 3.0 * velocity_delta / duration ** 4
+            + 0.5 * acceleration_delta / duration ** 3
+        )
+        return c0, c1, c2, c3, c4, c5
+
+    @staticmethod
+    def _quintic_sample(
+        coefficients: tuple[float, float, float, float, float, float],
+        elapsed: float,
+    ) -> tuple[float, float, float, float]:
+        c0, c1, c2, c3, c4, c5 = coefficients
+        t = elapsed
+        position = c0 + c1 * t + c2 * t ** 2 + c3 * t ** 3 + c4 * t ** 4 + c5 * t ** 5
+        velocity = c1 + 2.0 * c2 * t + 3.0 * c3 * t ** 2 + 4.0 * c4 * t ** 3 + 5.0 * c5 * t ** 4
+        acceleration = 2.0 * c2 + 6.0 * c3 * t + 12.0 * c4 * t ** 2 + 20.0 * c5 * t ** 3
+        jerk = 6.0 * c3 + 24.0 * c4 * t + 60.0 * c5 * t ** 2
+        return position, velocity, acceleration, jerk
+
+    def _start_segment(
+        self,
+        axis: str,
+        incoming: tuple[dict[str, float], dict[str, float], dict[str, float]],
+        now: float,
+        dt: float,
+        repair_until: float | None = None,
+    ) -> None:
+        assert self._position is not None
+        assert self._velocity is not None
+        assert self._acceleration is not None
+        target_q, target_v, target_a = incoming
+        duration = max(self.reconstruction_seconds, 2.0 * dt)
+        maximum_duration = max(0.40, 4.0 * duration)
+        endpoint_q = target_q[axis]
+        requested_endpoint_v = target_v[axis]
+        endpoint_a = target_a[axis]
+        local_position_limits = (
+            min(self._position[axis], endpoint_q) - 2.0,
+            max(self._position[axis], endpoint_q) + 2.0,
+        )
+        velocity_bound = max(
+            self.reconstruction_velocity_envelope_deg_s,
+            abs(self._velocity[axis]),
+            abs(requested_endpoint_v),
+        )
+        acceleration_bound = max(
+            self.reconstruction_max_acceleration_deg_s2,
+            abs(self._acceleration[axis]),
+            abs(endpoint_a),
+        )
+        while True:
+            # A boundary velocity much larger than the local displacement can
+            # force even a long quintic to overshoot and reverse again. Keep
+            # its direction, but cap it to what this repair distance can carry.
+            endpoint_velocity_bound = (
+                2.0 * abs(endpoint_q - self._position[axis]) / duration
+            )
+            endpoint_v = _clamp(
+                requested_endpoint_v,
+                (
+                    -min(endpoint_velocity_bound, velocity_bound),
+                    min(endpoint_velocity_bound, velocity_bound),
+                ),
+            )
+            coefficients = self._quintic_coefficients(
+                self._position[axis], self._velocity[axis], self._acceleration[axis],
+                endpoint_q, endpoint_v, endpoint_a, duration,
+            )
+            acceptable = True
+            first_step_q = self._quintic_sample(
+                coefficients, min(dt, duration)
+            )[0]
+            if (
+                abs(first_step_q - self._position[axis])
+                > self.max_position_step_deg * 1.001
+            ):
+                acceptable = False
+            for index in range(101):
+                q, v, a, jerk = self._quintic_sample(
+                    coefficients, duration * index / 100.0
+                )
+                if (
+                    not local_position_limits[0] <= q <= local_position_limits[1]
+                    or abs(v) > velocity_bound * 1.001
+                    or abs(a) > acceleration_bound * 1.001
+                    or abs(jerk) > self.reconstruction_max_jerk_deg_s3 * 1.001
+                ):
+                    acceptable = False
+                    break
+            if acceptable or duration >= maximum_duration - 1e-9:
+                break
+            duration = min(maximum_duration, duration * 1.20)
+        self._segments[axis] = {
+            "started_at": now - dt,
+            "duration": duration,
+            "repair_until": (
+                now - dt + duration if repair_until is None else repair_until
+            ),
+            **{f"c{index}": value for index, value in enumerate(coefficients)},
+        }
+
+    def _reconstruct_axis(self, axis: str, now: float) -> tuple[float, float, float]:
+        segment = self._segments[axis]
+        elapsed = min(max(0.0, now - segment["started_at"]), segment["duration"])
+        new_q, new_v, new_a, _ = self._quintic_sample(
+            tuple(segment[f"c{index}"] for index in range(6)),
+            elapsed,
+        )
+        if now >= segment["repair_until"] - 1e-9:
+            del self._segments[axis]
+        return new_q, new_v, new_a
+
+    def update(
+        self,
+        positions: dict[str, float],
+        velocities: dict[str, float],
+        accelerations: dict[str, float],
+        now: float,
+        *,
+        bypass: bool = False,
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+        incoming = self._values(positions, velocities, accelerations)
+        now = float(now)
+        if bypass or self._position is None or self._updated_at is None:
+            self._position, self._velocity, self._acceleration = (
+                dict(group) for group in incoming
+            )
+            self._updated_at = now
+            self._trajectory_time = now
+            self._segments.clear()
+            if bypass:
+                self._bypass_count += 1
+            return self.snapshot()
+
+        actual_dt = max(now - self._updated_at, 1e-4)
+        dt = min(actual_dt, self.max_step_seconds)
+        if actual_dt > self.max_step_seconds * 1.001:
+            self._time_step_clamp_count += 1
+        assert self._trajectory_time is not None
+        trajectory_now = self._trajectory_time + dt
+        residuals = self._residuals(incoming, dt)
+        self._last_residuals = residuals
+        for name, values in residuals.items():
+            for axis, value in values.items():
+                self._maximum_residuals[name][axis] = max(
+                    self._maximum_residuals[name][axis], value
+                )
+
+        triggered = [
+            axis for axis in self.axes
+            if axis not in self._segments
+            and self._violates(residuals, incoming, axis)
+        ]
+        if triggered:
+            self._repair_count += 1
+            self._last_trigger_axes = list(triggered)
+            for axis in triggered:
+                self._axis_trigger_counts[axis] += 1
+                self._start_segment(axis, incoming, trajectory_now, dt)
+
+        for axis in tuple(self._segments):
+            if axis not in triggered:
+                repair_until = self._segments[axis]["repair_until"]
+                self._start_segment(
+                    axis, incoming, trajectory_now, dt,
+                    repair_until=repair_until,
+                )
+
+        output = tuple(dict(group) for group in incoming)
+        repaired_this_sample = False
+        for axis in tuple(self._segments):
+            q, v, a = self._reconstruct_axis(axis, trajectory_now)
+            output[0][axis], output[1][axis], output[2][axis] = q, v, a
+            self._repaired_axis_samples[axis] += 1
+            repaired_this_sample = True
+        if repaired_this_sample:
+            self._repaired_samples += 1
+
+        previous_position = self._position
+        self._position, self._velocity, self._acceleration = (
+            dict(group) for group in output
+        )
+        for axis in self.axes:
+            self._maximum_output_step_deg[axis] = max(
+                self._maximum_output_step_deg[axis],
+                abs(self._position[axis] - previous_position[axis]),
+            )
+        self._updated_at = now
+        self._trajectory_time = trajectory_now
+        return self.snapshot()
+
+    def snapshot(self) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+        if self._position is None or self._velocity is None or self._acceleration is None:
+            raise RuntimeError("final ear continuity guard has not received a sample")
+        return dict(self._position), dict(self._velocity), dict(self._acceleration)
+
+    def diagnostics(self) -> dict:
+        return {
+            "repair_active": bool(self._segments),
+            "active_axes": sorted(self._segments),
+            "repair_count": self._repair_count,
+            "repaired_samples": self._repaired_samples,
+            "repaired_axis_samples": dict(self._repaired_axis_samples),
+            "bypass_count": self._bypass_count,
+            "last_trigger_axes": list(self._last_trigger_axes),
+            "axis_trigger_counts": dict(self._axis_trigger_counts),
+            "last_residuals": {
+                name: dict(values) for name, values in self._last_residuals.items()
+            },
+            "maximum_residuals": {
+                name: dict(values) for name, values in self._maximum_residuals.items()
+            },
+            "reconstruction_max_acceleration_deg_s2": (
+                self.reconstruction_max_acceleration_deg_s2
+            ),
+            "reconstruction_max_jerk_deg_s3": self.reconstruction_max_jerk_deg_s3,
+            "reconstruction_velocity_envelope_deg_s": (
+                self.reconstruction_velocity_envelope_deg_s
+            ),
+            "max_step_seconds": self.max_step_seconds,
+            "max_position_step_deg": self.max_position_step_deg,
+            "maximum_output_step_deg": dict(self._maximum_output_step_deg),
+            "time_step_clamp_count": self._time_step_clamp_count,
+        }
 
 def ear_stream_payload(
     ears: dict[str, float], velocities: dict[str, float],
@@ -651,6 +1029,9 @@ class Ros2Publisher:
                     "pitch": float(message.pitch),
                     "roll": float(message.roll),
                     "yaw": float(message.yaw),
+                    "pitch_velocity": float(getattr(message, "pitch_velocity", 0.0)),
+                    "roll_velocity": float(getattr(message, "roll_velocity", 0.0)),
+                    "yaw_velocity": float(getattr(message, "yaw_velocity", 0.0)),
                     "target_pitch": float(getattr(message, "target_pitch", 0.0)),
                     "target_roll": float(getattr(message, "target_roll", 0.0)),
                     "target_yaw": float(getattr(message, "target_yaw", 0.0)),
@@ -735,8 +1116,38 @@ def ear_output_worker(config: dict, target_queue, stop_event) -> None:
     publisher = Ros2EarPublisher(output_config) if output_config["enabled"] else None
     runtime = Path(config["paths"]["runtime"])
     snapshot_sink = _AsyncSnapshotSink(runtime / "ear_output_snapshot.json", 1.0)
+    realtime = realtime_section(config)
+    scheduling = current_thread_schedule()
+    if realtime:
+        scheduling = apply_current_thread_schedule(
+            "ear-output",
+            cpu=int(realtime["ear_output_cpu"]),
+            policy=str(realtime["ear_output_policy"]),
+            priority=int(realtime["ear_output_priority"]),
+            strict=bool(realtime.get("strict", True)),
+        )
     period = 1.0 / max(1.0, float(output_config["ear_publish_fps"]))
     transition_seconds = float(output_config["ear_transition_seconds"])
+    continuity_guard = EarFinalContinuityGuard(
+        float(output_config.get("ear_final_reconstruction_seconds", 0.10)),
+        float(output_config.get("ear_final_position_residual_deg", 5.0)),
+        float(output_config.get("ear_final_velocity_residual_deg_s", 150.0)),
+        float(output_config.get("ear_final_acceleration_step_deg_s2", 6000.0)),
+        float(output_config.get(
+            "ear_final_reconstruction_max_acceleration_deg_s2", 6000.0
+        )),
+        float(output_config.get(
+            "ear_final_reconstruction_max_jerk_deg_s3", 150000.0
+        )),
+        float(output_config.get(
+            "ear_final_reconstruction_velocity_envelope_deg_s", 200.0
+        )),
+        float(output_config.get("ear_final_max_step_seconds", period)),
+        float(output_config.get("ear_final_max_position_step_deg", 6.0)),
+    )
+    continuity_guard_enabled = bool(
+        output_config.get("ear_final_continuity_guard_enabled", True)
+    )
     monitor = EarSendIntervalMonitor(period)
     desired = None
     target_updates = 0
@@ -766,9 +1177,26 @@ def ear_output_worker(config: dict, target_queue, stop_event) -> None:
             next_publish += (missed + 1) * period
             sequence += 1
             steady_timestamp_ns = time.monotonic_ns()
+            published_ears = desired["ears"]
+            published_velocities = desired.get("velocities", {})
+            published_accelerations = desired.get("accelerations", {})
+            if continuity_guard_enabled:
+                (
+                    published_ears,
+                    published_velocities,
+                    published_accelerations,
+                ) = continuity_guard.update(
+                    published_ears,
+                    published_velocities,
+                    published_accelerations,
+                    now,
+                    bypass=desired.get("action") in {
+                        "COMMAND_STOP", "SAFETY_OVERRIDE",
+                    },
+                )
             last_payload = ear_stream_payload(
-                desired["ears"], desired.get("velocities", {}),
-                desired.get("accelerations", {}), desired.get("raw_ears", desired["ears"]),
+                published_ears, published_velocities,
+                published_accelerations, desired.get("raw_ears", desired["ears"]),
                 sequence, steady_timestamp_ns,
                 desired.get("action"), desired.get("phase"),
                 int(desired.get("frame", 0) or 0),
@@ -784,7 +1212,7 @@ def ear_output_worker(config: dict, target_queue, stop_event) -> None:
                     if target_generated_at is not None else None
                 )
                 snapshot_sink.submit({
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "instance_id": config.get("_instance", {}).get("instance_id"),
                     "hardware_enabled": bool(publisher),
                     "topic": output_config["ear_topic"],
@@ -799,12 +1227,20 @@ def ear_output_worker(config: dict, target_queue, stop_event) -> None:
                     "desired_ears": desired["ears"],
                     "desired_velocities_deg_s": desired.get("velocities", {}),
                     "desired_accelerations_deg_s2": desired.get("accelerations", {}),
+                    "published_ears": published_ears,
+                    "published_velocities_deg_s": published_velocities,
+                    "published_accelerations_deg_s2": published_accelerations,
+                    "final_continuity_guard": {
+                        "enabled": continuity_guard_enabled,
+                        **continuity_guard.diagnostics(),
+                    },
                     "raw_continuous_ears": desired.get("raw_ears", desired["ears"]),
                     "action": desired.get("action"),
                     "phase": desired.get("phase"),
                     "frame": desired.get("frame"),
                     "payload": last_payload,
                     "timing": monitor.snapshot(),
+                    "scheduling": scheduling,
                     "updated_at": time.time(),
                     "monotonic_at": now,
                 }, now)
@@ -846,12 +1282,14 @@ class _ActionLibraryPreheater:
         *,
         on_complete=None,
         initial_delay_seconds: float = 0.25,
+        realtime: dict | None = None,
     ):
         self.library = library
         self.player = player
         self.stop_event = stop_event
         self.on_complete = on_complete
         self.initial_delay_seconds = max(0.0, float(initial_delay_seconds))
+        self.realtime = dict(realtime or {})
         self._normal = deque(
             code for code in sorted(library.actions) if code != IDLE_MOTION_CODE
         )
@@ -933,6 +1371,16 @@ class _ActionLibraryPreheater:
             return None
 
     def _run(self) -> None:
+        set_current_thread_name("action-preheat")
+        if self.realtime:
+            apply_current_thread_schedule(
+                "action-preheat",
+                cpu=int(self.realtime["preheat_cpu"]),
+                policy="other",
+                priority=0,
+                nice=int(self.realtime.get("preheat_nice", 10)),
+                strict=bool(self.realtime.get("strict", True)),
+            )
         if self._local_stop.wait(self.initial_delay_seconds) or self.stop_event.is_set():
             return
         began = time.monotonic()
@@ -1126,12 +1574,54 @@ def output_worker(config: dict, ear_target_queue, neck_feedback_queue, stop_even
         perception_path, float(face_tracking_config.get("perception_poll_seconds", 0.05))
     )
     ear_snapshot_reader = _AsyncJsonReader(ear_output_path, 0.2)
+    realtime = realtime_section(config)
+    shadow_enabled = bool(
+        output_config["enabled"]
+        and (
+            face_tracking_config.get("alignment_shadow_recording_enabled", False)
+            or os.environ.get("BANGBOO_FACE_ALIGNMENT_SHADOW") == "1"
+        )
+    )
+    shadow_path = os.environ.get("BANGBOO_FACE_ALIGNMENT_CSV")
+    if not shadow_path:
+        shadow_path = str(runtime / "logs" / "face-alignment-full-load.csv")
+    alignment_recorder = (
+        BufferedFaceAlignmentRecorder(
+            shadow_path,
+            max_samples=int(
+                face_tracking_config.get("alignment_shadow_max_samples", 200000)
+            ),
+            background_cpu=int(realtime["preheat_cpu"]) if realtime else None,
+            background_nice=(
+                int(realtime.get("preheat_nice", 10)) if realtime else 10
+            ),
+        )
+        if shadow_enabled else None
+    )
+    if alignment_recorder is not None:
+        print(
+            f"[physical-output] face alignment shadow CSV buffered path={shadow_path}",
+            flush=True,
+        )
+    scheduling = current_thread_schedule()
+    physical_realtime_active = not bool(realtime)
+    if realtime:
+        # Pin only the main output thread now. It remains SCHED_OTHER while the
+        # in-process preheater is alive, so heavy parsing can never inherit RR35.
+        scheduling = apply_current_thread_schedule(
+            "physical-output",
+            cpu=int(realtime["physical_output_cpu"]),
+            policy="other",
+            priority=0,
+            strict=bool(realtime.get("strict", True)),
+        )
     ear_filter = EarTrajectoryLowPass(
         float(output_config.get("ear_filter_seconds", 0.04)),
         (float(output_config.get("ear_max_velocity_deg_s", 120.0))
          if output_config.get("ear_velocity_limit_enabled", False) else None),
         (float(output_config.get("ear_max_acceleration_deg_s2", 600.0))
          if output_config.get("ear_acceleration_limit_enabled", False) else None),
+        float(output_config.get("ear_filter_max_step_seconds", 0.02)),
     )
     display_period = 1.0 / float(output_config["display_publish_fps"])
     gaze_period = 1.0 / float(output_config.get("gaze_publish_fps", 30.0))
@@ -1153,21 +1643,36 @@ def output_worker(config: dict, ear_target_queue, neck_feedback_queue, stop_even
         on_complete=lambda statistics: setattr(
             head_velocity_limiter, "authored_statistics", statistics
         ),
+        realtime=realtime,
     )
     preheater.start()
     try:
         while not stop_event.is_set():
             started = time.monotonic()
+            if not physical_realtime_active and preheater.snapshot()["status"] == "complete":
+                scheduling = apply_current_thread_schedule(
+                    "physical-output",
+                    cpu=int(realtime["physical_output_cpu"]),
+                    policy=str(realtime["physical_output_policy"]),
+                    priority=int(realtime["physical_output_priority"]),
+                    strict=bool(realtime.get("strict", True)),
+                )
+                physical_realtime_active = True
             decision = decision_reader.latest()
             perception = perception_reader.latest()
+            apply_actual_pose = (
+                publisher.latest_actual_head_pose() if publisher is not None else None
+            )
             face_attention.update_from_perception(
                 perception,
                 started,
                 actual_pose_lookup=(
                     publisher.actual_head_pose_at if publisher is not None else None
                 ),
+                apply_actual_pose=apply_actual_pose,
                 require_actual_pose=require_actual_pose,
             )
+            alignment_event = face_attention.take_alignment_shadow_event()
             decision_age = started - float(decision.get("monotonic_at", started))
             requested = decision.get("action_code", "M4U0I0E1")
             requested_variant = decision.get("motion_variant")
@@ -1182,6 +1687,13 @@ def output_worker(config: dict, ear_target_queue, neck_feedback_queue, stop_even
                 if player.code is None:
                     player.request(IDLE_MOTION_CODE, started)
             sample = player.sample(started)
+            if alignment_event is not None and alignment_recorder is not None:
+                alignment_event.update({
+                    "action": sample.get("code"),
+                    "phase": sample.get("phase"),
+                    "frame": sample.get("frame"),
+                })
+                alignment_recorder.submit(alignment_event)
             motion_touch_area = str(
                 decision.get("motion_touch_area", decision.get("touch_area", "none"))
             )
@@ -1303,6 +1815,12 @@ def output_worker(config: dict, ear_target_queue, neck_feedback_queue, stop_even
                 "requested_action": requested, "active_action": sample.get("code"),
                 "requested_action_ready": requested_ready,
                 "action_preheat": preheater.snapshot(),
+                "scheduling": {
+                    **scheduling,
+                    "realtime_deferred_until_preheat_complete": bool(
+                        realtime and not physical_realtime_active
+                    ),
+                },
                 "requested_variant": requested_variant, "active_variant": sample.get("variant"),
                 "phase": sample["phase"], "frame": sample["frame"], "fps": sample["fps"],
                 "motion_path": sample["motion_path"], "expression_path": legacy_expression,
@@ -1382,6 +1900,14 @@ def output_worker(config: dict, ear_target_queue, neck_feedback_queue, stop_even
         perception_reader.close()
         ear_snapshot_reader.close()
         snapshot_sink.close()
+        if alignment_recorder is not None:
+            summary = alignment_recorder.close()
+            print(
+                "[physical-output] face alignment shadow CSV written "
+                f"path={summary['path']} samples={summary['samples']} "
+                f"dropped={summary['queue_dropped']} invalid={summary['invalid']}",
+                flush=True,
+            )
         if publisher:
             try:
                 publisher.send("speaker", "stop")

@@ -34,7 +34,8 @@ install -o root -g root -m 0644 \
 install -o root -g root -m 0644 \
   "$SCRIPT_DIR/99-bangboo-realtime.conf" /etc/security/limits.d/99-bangboo-realtime.conf
 chmod 0755 "$SCRIPT_DIR/bangboo_boot_preflight.sh" \
-  "$SCRIPT_DIR/configure_can_realtime.sh" "$PROJECT_ROOT/start_all.sh" \
+  "$SCRIPT_DIR/configure_can_realtime.sh" \
+  "$SCRIPT_DIR/configure_usb_irq_affinity.sh" "$PROJECT_ROOT/start_all.sh" \
   "$PROJECT_ROOT/stop_all.sh"
 
 loginctl enable-linger onana
@@ -49,7 +50,7 @@ if [[ "$START_NOW" == true ]]; then
 fi
 
 echo "Bangboo开机自启已安装。"
-echo "实时保护: CAN RX/TX=FIFO 80/79、slcand=FIFO 75；跟随CANable USB IRQ使用CPU0，普通负载隔离到CPU1-3。"
+echo "实时保护: CAN=CPU0 FIFO80/79/75；耳朵=CPU1 FIFO60；Agent发布=CPU2 RR40/35；音频=CPU3 RR18。"
 echo "手动启动需注销并重新登录后使rtprio/memlock限制生效。"
 echo "状态: systemctl status bangboo-can0.service bangboo-autostart.service"
 echo "日志: journalctl -u bangboo-can0.service -u bangboo-autostart.service -f"

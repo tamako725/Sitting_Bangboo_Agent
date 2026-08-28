@@ -8,12 +8,28 @@ if [[ "$MODE" != "safe" && "$MODE" != "hardware" ]]; then
 fi
 
 CAN_RT_CPU="${BANGBOO_CAN_RT_CPU:-0}"
+EAR_RT_CPU="${BANGBOO_EAR_RT_CPU:-1}"
+AGENT_RT_CPU="${BANGBOO_AGENT_RT_CPU:-2}"
+BACKGROUND_CPU="${BANGBOO_BACKGROUND_CPU:-3}"
+AUDIO_RT_CPU="${BANGBOO_AUDIO_RT_CPU:-3}"
 CAN_RT_STATUS_FILE="/run/bangboo-can-realtime.status"
+EAR_USB_RT_STATUS_FILE="/run/bangboo-ear-usb-realtime.status"
 if [[ "$MODE" == "hardware" ]]; then
   CPU_COUNT="$(nproc)"
-  if [[ ! "$CAN_RT_CPU" =~ ^[0-9]+$ ]] || \
-     (( CPU_COUNT < 2 || CAN_RT_CPU >= CPU_COUNT )); then
-    echo "CAN实时CPU无效: cpu=$CAN_RT_CPU online=$CPU_COUNT" >&2
+  if (( CPU_COUNT < 4 )); then
+    echo "当前实时分层要求至少4个CPU，实际仅有$CPU_COUNT个。" >&2
+    exit 1
+  fi
+  for realtime_cpu in "$CAN_RT_CPU" "$EAR_RT_CPU" "$AGENT_RT_CPU" \
+      "$BACKGROUND_CPU" "$AUDIO_RT_CPU"; do
+    if [[ ! "$realtime_cpu" =~ ^[0-9]+$ ]] || (( realtime_cpu >= CPU_COUNT )); then
+      echo "实时CPU配置无效: cpu=$realtime_cpu online=$CPU_COUNT" >&2
+      exit 1
+    fi
+  done
+  if [[ "$CAN_RT_CPU" == "$EAR_RT_CPU" || "$CAN_RT_CPU" == "$AGENT_RT_CPU" || \
+        "$CAN_RT_CPU" == "$BACKGROUND_CPU" || "$EAR_RT_CPU" == "$AGENT_RT_CPU" ]]; then
+    echo "CAN、耳朵控制、Agent发布CPU必须按0/1/2分离。" >&2
     exit 1
   fi
   HOUSEKEEPING_CPUS=""
@@ -258,7 +274,7 @@ if [[ "$MODE" == "hardware" ]]; then
   if [[ "$RT_HARD_LIMIT" == "unlimited" || "$RT_HARD_LIMIT" -ge 80 ]]; then
     ulimit -Sr 80
   else
-    echo "实时优先级硬上限为 $RT_HARD_LIMIT，无法应用 FIFO 80/70/60 和 RR 18。" >&2
+    echo "实时优先级硬上限为 $RT_HARD_LIMIT，无法应用 FIFO 80/79/75/60 和 RR 40/35/18。" >&2
     echo "请执行 sudo ./deploy/install_boot_autostart.sh，注销并重新登录；" >&2
     echo "或通过 sudo systemctl start bangboo-autostart.service 启动。" >&2
     exit 1
@@ -414,6 +430,30 @@ if [[ "$MODE" == "hardware" ]]; then
     exit 1
   fi
   cp "$CAN_RT_STATUS_FILE" "$ROOT/runtime/logs/can-realtime-transport.log"
+  if [[ ! -r "$EAR_USB_RT_STATUS_FILE" ]]; then
+    echo "耳朵USB IRQ分核证据不存在，拒绝启动真机。" >&2
+    echo "请执行 sudo ./deploy/install_boot_autostart.sh 后重启 bangboo-can0.service。" >&2
+    exit 1
+  fi
+  EAR_USB_REQUESTED_CPU="$(awk -F= '$1 == "requested_cpu" {print $2}' \
+    "$EAR_USB_RT_STATUS_FILE")"
+  EAR_USB_ALLOWED_CPUS="$(awk -F= '$1 == "usb_irq_allowed_cpus" {print $2}' \
+    "$EAR_USB_RT_STATUS_FILE")"
+  EAR_USB_AFFINITY_MODE="$(awk -F= '$1 == "usb_irq_affinity_mode" {print $2}' \
+    "$EAR_USB_RT_STATUS_FILE")"
+  if [[ "$EAR_USB_REQUESTED_CPU" != "$EAR_RT_CPU" ]]; then
+    echo "耳朵USB IRQ请求CPU不匹配: expected=$EAR_RT_CPU recorded=$EAR_USB_REQUESTED_CPU" >&2
+    exit 1
+  fi
+  if [[ "$EAR_USB_AFFINITY_MODE" == "configured" && \
+        "$EAR_USB_ALLOWED_CPUS" != "$EAR_RT_CPU" ]]; then
+    echo "耳朵USB IRQ亲和性校验失败: expected=$EAR_RT_CPU allowed=$EAR_USB_ALLOWED_CPUS" >&2
+    exit 1
+  fi
+  if [[ "$EAR_USB_AFFINITY_MODE" == "kernel-managed-unmovable" ]]; then
+    echo "警告: RP1内核拒绝移动耳朵USB IRQ；控制线程仍固定CPU$EAR_RT_CPU，IRQ实际归属将在日志中保留。" >&2
+  fi
+  cp "$EAR_USB_RT_STATUS_FILE" "$ROOT/runtime/logs/ear-usb-realtime-transport.log"
 fi
 
 project_ros_process_pids() {
@@ -500,12 +540,23 @@ fi
 if [[ "$MODE" == "hardware" ]]; then
   EAR_LATENCY_TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
   EAR_LATENCY_CSV="$ROOT/runtime/logs/ear-servo-full-latency-$EAR_LATENCY_TIMESTAMP.csv"
+  FACE_ALIGNMENT_CSV="$ROOT/runtime/logs/face-alignment-full-load-$EAR_LATENCY_TIMESTAMP.csv"
+  FACE_ALIGNMENT_SUMMARY="${FACE_ALIGNMENT_CSV%.csv}.summary.json"
   HARDWARE_EVENTS_DIR="$ROOT/runtime/logs/hardware-events-$EAR_LATENCY_TIMESTAMP"
   printf '%s\n' "$EAR_LATENCY_CSV" > \
     "$ROOT/runtime/logs/ear-servo-full-latency-latest.path"
   ln -sfn "${EAR_LATENCY_CSV##*/}" \
     "$ROOT/runtime/logs/ear-servo-full-latency-latest.csv"
   echo "耳朵真机时延记录已启用；正常停止后写入: $EAR_LATENCY_CSV"
+  printf '%s\n' "$FACE_ALIGNMENT_CSV" > \
+    "$ROOT/runtime/logs/face-alignment-full-load-latest.path"
+  ln -sfn "${FACE_ALIGNMENT_CSV##*/}" \
+    "$ROOT/runtime/logs/face-alignment-full-load-latest.csv"
+  ln -sfn "${FACE_ALIGNMENT_SUMMARY##*/}" \
+    "$ROOT/runtime/logs/face-alignment-full-load-latest.summary.json"
+  export BANGBOO_FACE_ALIGNMENT_SHADOW=1
+  export BANGBOO_FACE_ALIGNMENT_CSV="$FACE_ALIGNMENT_CSV"
+  echo "人脸时序对齐影子解算已启用；正常停止后写入: $FACE_ALIGNMENT_CSV"
   printf '%s\n' "$HARDWARE_EVENTS_DIR" > \
     "$ROOT/runtime/logs/hardware-events-latest.path"
   ln -sfn "${HARDWARE_EVENTS_DIR##*/}" \
@@ -521,6 +572,7 @@ if [[ "$MODE" == "hardware" ]]; then
   ros2 launch bangboo_body sitting_bangboo_hardware.launch.py \
     audio_device:="$AUDIO_DEVICE" start_audio_node:="$START_AUDIO_NODE" \
     can_realtime_cpu:="$CAN_RT_CPU" \
+    ear_realtime_cpu:="$EAR_RT_CPU" audio_realtime_cpu:="$AUDIO_RT_CPU" \
     start_camera_node:=false start_esp32_node:=false \
     ear_latency_recording_enabled:=true \
     ear_latency_csv_path:="$EAR_LATENCY_CSV" \
@@ -542,10 +594,22 @@ if [[ "$MODE" == "hardware" ]]; then
       "$RT_PRIORITY_LOG")"
     DM_CONTROL_TID="$(awk '$4 == "FF" && $5 == 79 && $6 == "dm_control" {print $2; exit}' \
       "$RT_PRIORITY_LOG")"
+    EAR_CONTROL_PID="$(awk '$4 == "FF" && $5 == 60 && $6 == "ear_control" {print $1; exit}' \
+      "$RT_PRIORITY_LOG")"
+    EAR_CONTROL_TID="$(awk '$4 == "FF" && $5 == 60 && $6 == "ear_control" {print $2; exit}' \
+      "$RT_PRIORITY_LOG")"
+    AUDIO_PID="$(awk '$4 == "RR" && $5 == 18 && $6 == "bangboo-audio" {print $1; exit}' \
+      "$RT_PRIORITY_LOG")"
+    AUDIO_TID="$(awk '$4 == "RR" && $5 == 18 && $6 == "bangboo-audio" {print $2; exit}' \
+      "$RT_PRIORITY_LOG")"
     DM_RX_ALLOWED="$(awk '/^Cpus_allowed_list:/ {print $2}' \
       "/proc/$DM_RX_PID/task/$DM_RX_TID/status" 2>/dev/null || true)"
     DM_CONTROL_ALLOWED="$(awk '/^Cpus_allowed_list:/ {print $2}' \
       "/proc/$DM_RX_PID/task/$DM_CONTROL_TID/status" 2>/dev/null || true)"
+    EAR_CONTROL_ALLOWED="$(awk '/^Cpus_allowed_list:/ {print $2}' \
+      "/proc/$EAR_CONTROL_PID/task/$EAR_CONTROL_TID/status" 2>/dev/null || true)"
+    AUDIO_ALLOWED="$(awk '/^Cpus_allowed_list:/ {print $2}' \
+      "/proc/$AUDIO_PID/task/$AUDIO_TID/status" 2>/dev/null || true)"
     DM_LOCKED_KIB="$(awk '/^VmLck:/ {print $2}' \
       "/proc/$DM_RX_PID/status" 2>/dev/null || true)"
     if awk '$4 == "FF" && $5 == 80 && $6 == "dm_can_rx" {found=1} END {exit !found}' \
@@ -560,6 +624,8 @@ if [[ "$MODE" == "hardware" ]]; then
         "$RT_PRIORITY_LOG" && \
        [[ "$DM_RX_ALLOWED" == "$CAN_RT_CPU" ]] && \
        [[ "$DM_CONTROL_ALLOWED" == "$CAN_RT_CPU" ]] && \
+       [[ "$EAR_CONTROL_ALLOWED" == "$EAR_RT_CPU" ]] && \
+       [[ "$AUDIO_ALLOWED" == "$AUDIO_RT_CPU" ]] && \
        [[ "${DM_LOCKED_KIB:-0}" -gt 0 ]]; then
       RT_PRIORITY_READY=true
       break
@@ -575,11 +641,15 @@ if [[ "$MODE" == "hardware" ]]; then
     echo "dm_rx_allowed_cpu=$DM_RX_ALLOWED"
     echo "dm_control_tid=$DM_CONTROL_TID"
     echo "dm_control_allowed_cpu=$DM_CONTROL_ALLOWED"
+    echo "ear_control_tid=$EAR_CONTROL_TID"
+    echo "ear_control_allowed_cpu=$EAR_CONTROL_ALLOWED"
+    echo "audio_tid=$AUDIO_TID"
+    echo "audio_allowed_cpu=$AUDIO_ALLOWED"
     echo "dm_locked_kib=${DM_LOCKED_KIB:-0}"
   } > "$CAN_PROTECTION_LOG"
   if [[ "$RT_PRIORITY_READY" != true ]]; then
-    echo "CAN实时保护未达到 RX FIFO80、TX FIFO79、slcand FIFO75、"\
-"CPU$CAN_RT_CPU专用及内存锁定；拒绝继续真机运行。" >&2
+    echo "实时保护未达到 CAN FIFO80/79/75@CPU$CAN_RT_CPU、"\
+"耳朵FIFO60@CPU$EAR_RT_CPU、音频RR18@CPU$AUDIO_RT_CPU及内存锁定；拒绝继续真机运行。" >&2
     echo "线程审计: $RT_PRIORITY_LOG" >&2
     cat "$ROOT/runtime/logs/realtime-threads.log" >&2
     cat "$CAN_PROTECTION_LOG" >&2
@@ -592,6 +662,29 @@ if [[ "$MODE" == "hardware" ]]; then
 fi
 "$ROOT/Agent/start.sh" "${AGENT_ARGS[@]}" >"$ROOT/runtime/logs/agent.log" 2>&1 &
 echo $! > "$ROOT/runtime/pids/agent.pid"
+if [[ "$MODE" == "hardware" ]]; then
+  AGENT_RT_READY=false
+  for attempt in {1..100}; do
+    ps -eLo pid=,tid=,psr=,cls=,rtprio=,comm=,args= \
+      > "$ROOT/runtime/logs/thread-priorities-with-agent.log"
+    EAR_OUTPUT_PID="$(awk '$4 == "RR" && $5 == 40 && $6 == "ear-output" {print $1; exit}' \
+      "$ROOT/runtime/logs/thread-priorities-with-agent.log")"
+    EAR_OUTPUT_TID="$(awk '$4 == "RR" && $5 == 40 && $6 == "ear-output" {print $2; exit}' \
+      "$ROOT/runtime/logs/thread-priorities-with-agent.log")"
+    EAR_OUTPUT_ALLOWED="$(awk '/^Cpus_allowed_list:/ {print $2}' \
+      "/proc/$EAR_OUTPUT_PID/task/$EAR_OUTPUT_TID/status" 2>/dev/null || true)"
+    if [[ "$EAR_OUTPUT_ALLOWED" == "$AGENT_RT_CPU" ]]; then
+      AGENT_RT_READY=true
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$AGENT_RT_READY" != true ]]; then
+    echo "Agent ear-output未达到RR40@CPU$AGENT_RT_CPU，拒绝继续真机运行。" >&2
+    tail -n 60 "$ROOT/runtime/logs/agent.log" >&2 || true
+    exit 1
+  fi
+fi
 SIMULATION_AUDIO_ARGS=(--audio-device "$AUDIO_DEVICE")
 if [[ "$MODE" == "hardware" || "$AUDIO_SERVICE_ACTIVE" == true ]]; then
   SIMULATION_AUDIO_ARGS=(--no-host-audio)
@@ -681,10 +774,12 @@ else
 fi
 if [[ "$MODE" == "hardware" ]]; then
   echo "触觉输入: 树莓派 BCM GPIO（头部右侧为 GPIO27）"
-  echo "CAN实时保护: RX FIFO80 / TX FIFO79 / slcand FIFO75 / CPU$CAN_RT_CPU专用 / 内存锁定"
+  echo "实时保护: CAN FIFO80/79/75@CPU$CAN_RT_CPU；耳朵FIFO60@CPU$EAR_RT_CPU；Agent RR40@CPU$AGENT_RT_CPU；音频RR18@CPU$AUDIO_RT_CPU"
+  echo "physical-output将在动作预热完成后自动进入RR35@CPU$AGENT_RT_CPU。"
   echo "CAN实时审计: $ROOT/runtime/logs/can-realtime-protection.log"
   echo "耳朵时延CSV（执行 ./stop_all.sh 后落盘）: $EAR_LATENCY_CSV"
   echo "耳朵时延CSV固定入口: $ROOT/runtime/logs/ear-servo-full-latency-latest.csv"
+  echo "人脸对齐影子CSV固定入口: $ROOT/runtime/logs/face-alignment-full-load-latest.csv"
   echo "实时线程审计: $ROOT/runtime/logs/realtime-threads.log"
 else
   echo "触觉输入: 网页仿真"

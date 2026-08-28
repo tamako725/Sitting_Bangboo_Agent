@@ -27,6 +27,7 @@ from bangboo_agent.motion import (ActionLibrary, JOINT_LIMITS,
                                   validate_expression_mapping,
                                   validate_lottie_animation, validate_lottie_catalog)
 from bangboo_agent.output_service import (ActionAudioTrigger, EarSendIntervalMonitor,
+                                          EarFinalContinuityGuard,
                                           EarTrajectoryLowPass, action_frame,
                                           ear_payload, ear_stream_payload,
                                           display_command, display_snapshot,
@@ -56,6 +57,24 @@ def test_paths_resolve_outside_agent_but_action_library_is_not_copied():
     assert Path(config["paths"]["action_library"]).name == "动作集"
     assert Path(config["paths"]["runtime"]).parent.name == "Agent"
     assert not any(Path(config["agent_root"]).rglob("*.bvh"))
+
+
+def test_realtime_scheduling_is_enabled_only_for_hardware():
+    config = load_config(CONFIG)
+    assert config["realtime"] == {
+        "enabled": False,
+        "strict": True,
+        "ear_output_cpu": 2,
+        "ear_output_policy": "rr",
+        "ear_output_priority": 40,
+        "physical_output_cpu": 2,
+        "physical_output_policy": "rr",
+        "physical_output_priority": 35,
+        "preheat_cpu": 3,
+        "preheat_nice": 10,
+    }
+    hardware = with_runtime_overrides(config, enable_hardware=True)
+    assert hardware["realtime"]["enabled"] is True
 
 
 def test_all_bvh_and_expression_assets_are_valid():
@@ -921,6 +940,8 @@ def test_gaze_protocol_keeps_independent_eyes_and_fixed_pixel_precision():
         "/body_control/actual_head_pose"
     assert config["face_tracking"]["actual_pose_history_seconds"] == 5.0
     assert config["face_tracking"]["require_actual_pose_when_hardware"] is True
+    assert config["face_tracking"]["alignment_shadow_recording_enabled"] is False
+    assert config["face_tracking"]["alignment_shadow_max_samples"] == 200000
 
 
 def test_gaze_ros_stream_republishes_current_and_zero_offsets():
@@ -1058,6 +1079,13 @@ def test_ear_stream_has_independent_timing_monitor_and_transition():
     assert output["ear_jerk_limit_enabled"] is False
     assert output["ear_endpoint_smoothing_seconds"] == 0.40
     assert output["ear_pitch_peak_smoothing_enabled"] is True
+    assert output["ear_final_continuity_guard_enabled"] is True
+    assert output["ear_final_position_residual_deg"] == 5.0
+    assert output["ear_final_velocity_residual_deg_s"] == 150.0
+    assert output["ear_final_acceleration_step_deg_s2"] == 6000.0
+    assert output["ear_filter_max_step_seconds"] == 0.02
+    assert output["ear_final_max_step_seconds"] == 0.02
+    assert output["ear_final_max_position_step_deg"] == 6.0
     assert output["ear_max_velocity_deg_s"] == 120.0
     assert output["ear_max_acceleration_deg_s2"] == 600.0
     assert ear_payload({
@@ -1176,6 +1204,212 @@ def test_ear_trajectory_low_pass_bridges_runtime_target_reversal_without_velocit
     )
 
 
+def test_ear_trajectory_low_pass_does_not_catch_up_in_one_step_after_stall():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    zero = {axis: 0.0 for axis in axes}
+    target = {axis: 30.0 for axis in axes}
+    velocity = {axis: 180.0 for axis in axes}
+    acceleration = {axis: 2000.0 for axis in axes}
+    stalled = EarTrajectoryLowPass(0.04, max_step_seconds=0.02)
+    reference = EarTrajectoryLowPass(0.04, max_step_seconds=0.02)
+
+    for trajectory_filter in (stalled, reference):
+        trajectory_filter.update(zero, zero, zero, 10.0)
+        trajectory_filter.update(target, velocity, acceleration, 10.01)
+
+    stalled_output = stalled.update(
+        target, velocity, acceleration, 10.36
+    )
+    reference_output = reference.update(
+        target, velocity, acceleration, 10.03
+    )
+
+    # A 350 ms scheduling delay advances exactly one capped 20 ms state step,
+    # rather than compressing the missing animation time into one command.
+    for stalled_values, reference_values in zip(stalled_output, reference_output):
+        for axis in axes:
+            assert math.isclose(
+                stalled_values[axis], reference_values[axis], abs_tol=1e-12
+            )
+
+
+def _final_ear_guard() -> EarFinalContinuityGuard:
+    return EarFinalContinuityGuard(
+        0.10, 5.0, 150.0, 6000.0,
+    )
+
+
+def test_final_ear_continuity_guard_leaves_valid_stream_unchanged():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    guard = _final_ear_guard()
+    position = {axis: 0.0 for axis in axes}
+    velocity = {axis: 10.0 for axis in axes}
+    acceleration = {axis: 0.0 for axis in axes}
+    guard.update(position, velocity, acceleration, 10.0)
+    for step in range(1, 11):
+        incoming_position = {axis: 0.2 * step for axis in axes}
+        output = guard.update(
+            incoming_position, velocity, acceleration, 10.0 + 0.02 * step
+        )
+        assert output == (incoming_position, velocity, acceleration)
+    diagnostics = guard.diagnostics()
+    assert diagnostics["repair_count"] == 0
+    assert diagnostics["repaired_samples"] == 0
+
+
+def test_final_ear_continuity_guard_locally_rebuilds_large_reversal_as_one_qva_state():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    guard = _final_ear_guard()
+    initial_q = {axis: 0.0 for axis in axes}
+    initial_v = {axis: 100.0 for axis in axes}
+    initial_a = {axis: 0.0 for axis in axes}
+    guard.update(initial_q, initial_v, initial_a, 10.0)
+
+    reversed_q = {axis: -10.0 for axis in axes}
+    reversed_v = {axis: -100.0 for axis in axes}
+    reversed_a = {axis: 0.0 for axis in axes}
+    position, velocity, acceleration = guard.update(
+        reversed_q, reversed_v, reversed_a, 10.02
+    )
+
+    assert position != reversed_q
+    assert velocity != reversed_v
+    for axis in axes:
+        segment = guard._segments[axis]
+        coefficients = tuple(segment[f"c{index}"] for index in range(6))
+        boundary = guard._quintic_sample(coefficients, 0.0)
+        published = guard._quintic_sample(coefficients, 0.02)
+        assert boundary[:3] == (
+            initial_q[axis], initial_v[axis], initial_a[axis]
+        )
+        assert math.isclose(position[axis], published[0], abs_tol=1e-10)
+        assert math.isclose(velocity[axis], published[1], abs_tol=1e-10)
+        assert math.isclose(acceleration[axis], published[2], abs_tol=1e-10)
+    diagnostics = guard.diagnostics()
+    assert diagnostics["repair_active"] is True
+    assert diagnostics["repair_count"] == 1
+    assert diagnostics["repaired_samples"] == 1
+    assert diagnostics["last_trigger_axes"] == list(axes)
+    assert max(abs(value) for value in acceleration.values()) <= 6000.0
+    assert all(
+        max(
+            abs(guard._quintic_sample(
+                tuple(guard._segments[axis][f"c{index}"] for index in range(6)),
+                guard._segments[axis]["duration"] * sample / 100.0,
+            )[3])
+            for sample in range(101)
+        ) <= 150000.0 * 1.001
+        for axis in axes
+    )
+
+
+def test_final_ear_continuity_guard_safety_bypass_is_immediate_and_resets_repair():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    guard = _final_ear_guard()
+    zero = {axis: 0.0 for axis in axes}
+    fast = {axis: 180.0 for axis in axes}
+    guard.update(zero, fast, zero, 10.0)
+    guard.update({axis: -20.0 for axis in axes}, {axis: -180.0 for axis in axes}, zero, 10.02)
+    safe = {axis: 1.0 for axis in axes}
+    assert guard.update(safe, zero, zero, 10.04, bypass=True) == (safe, zero, zero)
+    diagnostics = guard.diagnostics()
+    assert diagnostics["repair_active"] is False
+    assert diagnostics["bypass_count"] == 1
+
+
+def test_final_ear_continuity_guard_repairs_only_the_violating_axis():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    guard = _final_ear_guard()
+    zero = {axis: 0.0 for axis in axes}
+    guard.update(zero, zero, zero, 10.0)
+    positions = dict(zero)
+    velocities = dict(zero)
+    positions["left_pitch"] = -20.0
+    velocities["left_pitch"] = -180.0
+
+    output = guard.update(positions, velocities, zero, 10.02)
+
+    assert output[0]["left_pitch"] != positions["left_pitch"]
+    assert output[1]["left_pitch"] != velocities["left_pitch"]
+    for axis in ("left_roll", "right_roll", "right_pitch"):
+        assert output[0][axis] == positions[axis]
+        assert output[1][axis] == velocities[axis]
+        assert output[2][axis] == zero[axis]
+    assert guard.diagnostics()["active_axes"] == ["left_pitch"]
+
+
+def test_final_ear_reconstruction_does_not_amplify_reversal_velocity():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    guard = _final_ear_guard()
+    zero = {axis: 0.0 for axis in axes}
+    forward = {axis: 180.0 for axis in axes}
+    reverse = {axis: -180.0 for axis in axes}
+    guard.update(zero, forward, zero, 10.0)
+    peak_velocity = 0.0
+    for step in range(1, 21):
+        _, velocity, _ = guard.update(
+            {axis: -10.0 for axis in axes},
+            reverse,
+            zero,
+            10.0 + 0.02 * step,
+        )
+        peak_velocity = max(
+            peak_velocity, *(abs(value) for value in velocity.values())
+        )
+    assert peak_velocity <= 200.0 + 1e-6
+
+
+def test_final_ear_guard_caps_each_large_command_step_without_changing_rate():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    guard = _final_ear_guard()
+    zero = {axis: 0.0 for axis in axes}
+    positive = {axis: 30.0 for axis in axes}
+    negative = {axis: -30.0 for axis in axes}
+    forward = {axis: 250.0 for axis in axes}
+    reverse = {axis: -250.0 for axis in axes}
+    previous_position, _, _ = guard.update(zero, forward, zero, 10.0)
+
+    for step in range(1, 31):
+        target = positive if step % 2 else negative
+        target_velocity = forward if step % 2 else reverse
+        position, velocity, _ = guard.update(
+            target, target_velocity, zero, 10.0 + step * 0.02
+        )
+        for axis in axes:
+            assert abs(position[axis] - previous_position[axis]) <= 6.0 * 1.001
+            assert abs(velocity[axis]) <= 260.0
+        previous_position = position
+
+    diagnostics = guard.diagnostics()
+    assert diagnostics["repair_count"] >= 1
+    assert set(diagnostics["maximum_output_step_deg"]) == set(axes)
+    assert max(diagnostics["maximum_output_step_deg"].values()) <= 6.0 * 1.001
+
+
+def test_final_ear_guard_does_not_catch_up_after_publisher_stall():
+    axes = ("left_roll", "left_pitch", "right_roll", "right_pitch")
+    guard = _final_ear_guard()
+    zero = {axis: 0.0 for axis in axes}
+    positive = {axis: 30.0 for axis in axes}
+    negative = {axis: -30.0 for axis in axes}
+    forward = {axis: 180.0 for axis in axes}
+    reverse = {axis: -180.0 for axis in axes}
+
+    guard.update(zero, zero, zero, 10.0)
+    previous_position, _, _ = guard.update(
+        positive, forward, zero, 10.02
+    )
+    position, velocity, acceleration = guard.update(
+        negative, reverse, zero, 10.37
+    )
+
+    for axis in axes:
+        assert abs(position[axis] - previous_position[axis]) <= 6.0 * 1.001
+        assert abs(velocity[axis]) <= 200.0 * 1.001
+        assert abs(acceleration[axis]) <= 6000.0 * 1.001
+    assert guard.diagnostics()["time_step_clamp_count"] == 1
+
+
 def test_ear_stream_is_owned_by_a_separate_supervised_process():
     import bangboo_agent.output_service as output_service
     import bangboo_agent.supervisor as supervisor
@@ -1188,6 +1422,19 @@ def test_ear_stream_is_owned_by_a_separate_supervised_process():
     assert "EarSendIntervalMonitor(period)" in ear_source
     assert 'ear_output_snapshot.json' in ear_source
     assert 'ProcessSpec("ear-output", ear_output_worker' in supervisor_source
+    assert 'apply_current_thread_schedule(\n            "ear-output"' in ear_source
+    assert 'policy=str(realtime["ear_output_policy"])' in ear_source
+    assert 'priority=int(realtime["ear_output_priority"])' in ear_source
+
+
+def test_physical_output_defers_rr_until_action_preheat_completes():
+    import bangboo_agent.output_service as output_service
+
+    source = inspect.getsource(output_service.output_worker)
+    assert 'policy="other"' in source
+    assert 'preheater.snapshot()["status"] == "complete"' in source
+    assert 'policy=str(realtime["physical_output_policy"])' in source
+    assert '"realtime_deferred_until_preheat_complete"' in source
 
 
 def test_ear_target_log_is_throttled_and_visual_load_is_reduced():

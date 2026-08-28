@@ -26,7 +26,8 @@ RestartSec=20
 TimeoutStopSec=45
 KillMode=control-group
 # Allow only explicitly configured worker threads to select real-time
-# scheduling. Agent, simulation, ROS executors and logging remain SCHED_OTHER.
+# scheduling. CAN/ear control use FIFO; bounded Agent command loops use RR;
+# simulation, ROS executors, preheat and logging remain SCHED_OTHER.
 LimitRTPRIO=80
 LimitMEMLOCK=infinity
 # On Raspberry Pi 5/RP1 the CANable xHCI interrupt is observed on CPU0 and its

@@ -148,6 +148,8 @@ public:
       integer_parameter("decoder_queue_blocks", 10), 2, 50);
     keepalive_silence_ = declare_parameter<bool>("keepalive_silence", true);
     rt_priority_ = std::clamp(integer_parameter("rt_priority", 18), 0, 30);
+    realtime_cpu_ = std::clamp(
+      integer_parameter("realtime_cpu", 3), 0, CPU_SETSIZE - 1);
     enable_driver_rebind_ = declare_parameter<bool>("enable_driver_rebind", true);
     rebind_helper_ = declare_parameter<std::string>(
       "rebind_helper", "/usr/local/libexec/bangboo-audio-rebind");
@@ -890,6 +892,16 @@ private:
 
   void enable_realtime_priority()
   {
+    cpu_set_t affinity;
+    CPU_ZERO(&affinity);
+    CPU_SET(realtime_cpu_, &affinity);
+    const int affinity_error = pthread_setaffinity_np(
+      pthread_self(), sizeof(affinity), &affinity);
+    if (affinity_error != 0) {
+      RCLCPP_WARN(
+        get_logger(), "failed to pin ALSA writer to CPU%d: %s",
+        realtime_cpu_, std::strerror(affinity_error));
+    }
     if (rt_priority_ <= 0) {
       return;
     }
@@ -901,7 +913,9 @@ private:
         get_logger(), "failed to enable SCHED_RR priority %d: %s",
         rt_priority_, std::strerror(error));
     } else {
-      RCLCPP_INFO(get_logger(), "ALSA writer uses SCHED_RR priority %d", rt_priority_);
+      RCLCPP_INFO(
+        get_logger(), "ALSA writer uses SCHED_RR priority %d pinned_cpu=%d",
+        rt_priority_, realtime_cpu_);
     }
   }
 
@@ -1004,6 +1018,7 @@ private:
   int poll_timeout_ms_{20};
   int decoder_queue_blocks_{10};
   int rt_priority_{18};
+  int realtime_cpu_{3};
   bool keepalive_silence_{true};
   bool enable_driver_rebind_{true};
 

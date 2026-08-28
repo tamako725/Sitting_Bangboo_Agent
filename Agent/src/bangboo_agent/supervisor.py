@@ -14,6 +14,7 @@ from .config import validate_runtime_config
 from .decision_service import decision_worker
 from .output_service import ear_output_worker, output_worker
 from .profile_service import profile_worker
+from .realtime import set_current_thread_name
 from .remote_audio_receiver import remote_audio_receiver_worker
 
 
@@ -31,6 +32,7 @@ def _child_entry(name: str, target, args: tuple) -> None:
     # The terminal sends Ctrl+C to the whole foreground process group. Children
     # leave SIGINT ownership to the supervisor and stop through the shared event.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    set_current_thread_name(name)
     try:
         target(*args)
     except KeyboardInterrupt:

@@ -904,6 +904,7 @@ class FaceAttentionController:
         self._capture_monotonic_at: float | None = None
         self._capture_age_seconds: float | None = None
         self._capture_pose_match_status = "unavailable"
+        self._latest_alignment_shadow_event: dict | None = None
         self._last_exact_capture_monotonic_at: float | None = None
         self._last_apply_at: float | None = None
         self._current_weight = 0.0
@@ -1009,6 +1010,7 @@ class FaceAttentionController:
         self._capture_monotonic_at = None
         self._capture_age_seconds = None
         self._capture_pose_match_status = "unavailable"
+        self._latest_alignment_shadow_event = None
         self._last_exact_capture_monotonic_at = None
         self._reset_angle_follower(float(now))
 
@@ -1018,6 +1020,7 @@ class FaceAttentionController:
         now: float,
         *,
         actual_pose_lookup=None,
+        apply_actual_pose: dict | None = None,
         require_actual_pose: bool = False,
     ) -> None:
         if not self.enabled or not isinstance(snapshot, dict):
@@ -1029,6 +1032,7 @@ class FaceAttentionController:
         if sequence == self._last_sequence:
             return
         self._last_sequence = sequence
+        self._latest_alignment_shadow_event = None
         self._latest_observation_visible = False
 
         try:
@@ -1220,6 +1224,73 @@ class FaceAttentionController:
                 abs(anchor_yaw) >= self.max_yaw - 1e-7
             )
 
+        apply_pose = None
+        apply_pose_monotonic = None
+        if isinstance(apply_actual_pose, dict) and bool(
+            apply_actual_pose.get("motor_state_normal", False)
+        ):
+            try:
+                candidate = tuple(
+                    float(apply_actual_pose[name])
+                    for name in ("pitch", "roll", "yaw")
+                )
+                candidate_monotonic = float(apply_actual_pose["monotonic_at"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                candidate = ()
+                candidate_monotonic = float("nan")
+            if (
+                len(candidate) == 3
+                and all(math.isfinite(value) for value in candidate)
+                and math.isfinite(candidate_monotonic)
+            ):
+                apply_pose = candidate
+                apply_pose_monotonic = candidate_monotonic
+        if (
+            self._capture_pose_source == "actual_motor_feedback"
+            and apply_pose is not None
+        ):
+            frame_ref = (
+                capture_meta.get("frame_ref")
+                if isinstance(capture_meta, dict)
+                and isinstance(capture_meta.get("frame_ref"), dict)
+                else {}
+            )
+            self._latest_alignment_shadow_event = {
+                "perception_sequence": sequence,
+                "vision_sequence": (
+                    capture_meta.get("sequence", "")
+                    if isinstance(capture_meta, dict) else ""
+                ),
+                "frame_ref": dict(frame_ref),
+                "track_id": track_id,
+                "capture_timestamp_exact": timestamp_exact,
+                "capture_timestamp_source": timestamp_source,
+                "capture_pose_match_status": pose_match_status,
+                "capture_pose_match": dict(actual_match or {}),
+                "capture_monotonic": camera_captured,
+                "vision_received_monotonic": (
+                    capture_meta.get("monotonic_at")
+                    if isinstance(capture_meta, dict) else None
+                ),
+                "apply_monotonic": float(now),
+                "apply_pose_monotonic": apply_pose_monotonic,
+                "camera_ray_pitch_rad": camera_ray_pitch,
+                "camera_ray_yaw_rad": camera_ray_yaw,
+                "capture_pose_rad": tuple(capture_pose),
+                "apply_pose_rad": apply_pose,
+                "aligned_target_rad": (anchor_pitch, anchor_yaw),
+                "aligned_target_point_m": target_point.tolist(),
+                "aligned_solution_error_deg": self._target_solution_error_degrees,
+                "aligned_target_reachable": self._target_solution_reachable,
+                "aligned_target_pitch_saturated": self._target_pitch_saturated,
+                "aligned_target_yaw_saturated": self._target_yaw_saturated,
+                "camera_coordinate_frame": self.camera_coordinate_frame,
+                "target_distance_meters": self.target_distance_meters,
+                "fixed_camera_origin": self.fixed_camera_origin.tolist(),
+                "max_pitch_rad": self.max_pitch,
+                "max_yaw_rad": self.max_yaw,
+            }
+
         first_anchor = not self._spatial_anchor_valid
         track_changed = self._track_id != track_id
         if first_anchor:
@@ -1272,6 +1343,12 @@ class FaceAttentionController:
         self._capture_pose_match_status = pose_match_status
         if timestamp_exact:
             self._last_exact_capture_monotonic_at = camera_captured
+
+    def take_alignment_shadow_event(self) -> dict | None:
+        """Return one immutable shadow input without affecting face control."""
+        event = self._latest_alignment_shadow_event
+        self._latest_alignment_shadow_event = None
+        return dict(event) if event is not None else None
 
     def _target_gain(self, now: float) -> tuple[float, str]:
         if not self.enabled or not self._spatial_anchor_valid:

@@ -18,6 +18,7 @@ WatchdogSec=5
 NotifyAccess=main
 LimitRTPRIO=30
 LimitMEMLOCK=infinity
+CPUAffinity=3
 RuntimeDirectory=bangboo-audio
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=restart

@@ -20,6 +20,7 @@ raspi_audio_node:
     # This avoids repeatedly stopping the RP1 I2S DMA channel between prompts.
     keepalive_silence: true
     rt_priority: 18
+    realtime_cpu: 3
 
     # Installed by deploy/install_audio_service.sh. It only unbinds the platform
     # driver discovered through the MAX98357A card's own sysfs device link.
