@@ -26,7 +26,7 @@
 | 耳朵 | 4 个 HLS3606M 舵机，USB 串口 1 Mbps，50 Hz 同步读写、电流 PD 与单轴保护 |
 | 音频 | MAX98357A 独占播放、I2S DMA 保活和自动恢复 |
 | 可视化 | 7 轴 3D 模型、B/C/D/决策/输出面板、独立表情页和远程浏览器访问 |
-| 运行保障 | 单实例、进程监管、启动自检、实时线程审计、低写盘事件采集和 systemd 自启 |
+| 运行保障 | 单实例、进程监管、启动自检、实时线程审计、可选专项采集和 systemd 自启 |
 
 ## 当前版本重点（2026-08-28）
 
@@ -34,8 +34,8 @@
   Orin 原样回传帧引用，Agent 由此恢复真实采集时刻；帧历史仅保存在内存中。
 - 人脸跟踪按画面采集时刻插值 DM 三轴实际姿态。会话、时间戳或姿态反馈不可靠时，
   真机模式会拒绝错误视觉更新，不使用推理返回时的头姿替代采集时头姿。
-- 真机启动自动开启“采集时刻解算 vs 接收时刻解算”影子分支，影子结果不控制机器人，
-  正常停止后一次性落盘 CSV 和摘要，便于量化网络/推理延迟造成的注视误差。
+- “采集时刻解算 vs 接收时刻解算”影子分支及耳朵时延 CSV 能力仍保留给专项测试，
+  但生产真机启动默认全部关闭，只保留基础运行、运动和实时保护日志。
 - 实时任务按 CPU0–3 分层：CAN FIFO80/79/75、耳朵 FIFO60、Agent RR40/35、音频 RR18；
   预热、日志、ROS executor、Firefox 和网页保持普通调度。
 - 耳朵最终 50 Hz 命令增加 q/v/a 连续性检测。正常样本保持原样，仅在积分残差或大跳变
@@ -459,7 +459,7 @@ Firefox 和日志任务不会进入 FIFO/RR 实时调度。
 | CPU0 | `dm_can_rx` / `dm_control` / `slcand` | FIFO 80 / 79 / 75 | CAN 接收最高，控制发送其次；普通负载避开 CPU0 |
 | CPU1 | `ear_control` | FIFO 60 | 四轴同步读写与电流控制；耳朵 USB IRQ 请求落在 CPU1 |
 | CPU2 | `ear-output` / `physical-output` | RR 40 / 35 | Agent 50 Hz 耳朵发布；物理输出完成预热后进入 RR35 |
-| CPU3 | `bangboo-audio` | RR 18 | 音频保活与播放；模型预热/影子计算使用普通调度和 nice 10 |
+| CPU3 | `bangboo-audio` | RR 18 | 音频保活与播放；模型预热及可选诊断任务使用普通调度和 nice 10 |
 
 可通过以下环境变量覆盖 CPU，但 CAN、耳朵控制和 Agent 发布 CPU 必须分离，而且所有编号必须
 对应在线 CPU：
@@ -559,31 +559,31 @@ tail -f runtime/logs/agent.log runtime/logs/ros.log runtime/logs/simulation.log
 - 本机纯表情：<http://127.0.0.1:8890/expression.html>
 - 远程浏览器：`http://<树莓派局域网IP>:8890/`
 
-## 真机数据记录与离线分析
+## 真机基础日志与专项采集
 
-`./start_all.sh hardware` 会为每次真机运行创建统一时间戳，并自动启用三类低干扰记录：
+当前生产策略是“基础日志常开，专项测试采集关闭”。`./start_all.sh hardware` 不再自动创建
+耳朵全链路时延 CSV、不运行硬件事件窗口采集器，也不会启用人脸采集时刻/接收时刻影子对比。
+这样可避免长期真机运行积累测试数据，并消除影子计算对生产负载的影响。
 
-| 记录 | 固定入口 | 用途 |
-|---|---|---|
-| 耳朵端到端时延 | `runtime/logs/ear-servo-full-latency-latest.csv` | 区分 Agent 发布、ROS、控制器接收和串口执行延迟 |
-| 人脸时序对齐影子解算 | `runtime/logs/face-alignment-full-load-latest.csv` | 对比采集时姿态与接收时姿态带来的目标角误差 |
-| 硬件事件窗口 | `runtime/logs/hardware-events-latest/` | 保存异常摘要和受控 CAN 事件窗口，避免持续高频写盘 |
+真机仍保留以下基础运行、运动和实时保护日志：
 
-影子解算只做旁路比较，不修改生产人脸目标，也不会控制机器人。它记录帧会话、帧号、
-采集/接收/应用时刻、实际姿态插值区间、姿态差、目标角差、可达性和计算耗时。记录器在后台
-普通优先级线程中计算，并在正常停止时一次性写入 CSV 和 `.summary.json`。
-
-完成真机采集后应使用统一停止入口，让缓冲数据正常落盘：
-
-```bash
-./stop_all.sh
-Agent/.venv/bin/python Agent/scripts/analyze_face_alignment_csv.py \
-  runtime/logs/face-alignment-full-load-latest.csv
+```text
+runtime/logs/agent.log
+runtime/logs/ros.log
+runtime/logs/simulation.log
+runtime/logs/launcher.log
+runtime/logs/can-realtime-transport.log
+runtime/logs/ear-usb-realtime-transport.log
+runtime/logs/can-realtime-protection.log
+runtime/logs/realtime-threads.log
+runtime/logs/thread-priorities.log
+runtime/logs/thread-priorities-with-agent.log
 ```
 
-分析脚本输出样本数、精确采集时间戳比例，以及延迟、姿态差、目标角差等指标的平均值、
-P50、P95、P99 和最大值。不要把 `runtime/` 中的短期日志当作长期资料；需要保留的结论应整理
-到 [`测试分析数据/`](./测试分析数据/) 或 `docs/`。
+专项采集代码和独立脚本仍保留在仓库中，包括耳朵动作/时延采集、DM 正弦和三轴数据采集、
+硬件指标采集及人脸对齐离线分析。需要专项测试时应在受控机械环境中显式运行对应脚本；
+测试结束后使用 `./stop_all.sh` 正常停止，并将需要长期保留的结论整理到
+[`测试分析数据/`](./测试分析数据/) 或 `docs/`。不要把 `runtime/` 中的短期日志当作长期资料。
 
 ### 测试分析数据目录
 

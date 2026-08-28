@@ -236,7 +236,6 @@ BODY_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/body_control_node"
 EAR_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/ear_servo_control_node"
 MOTOR_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/dm_motors_node"
 AUDIO_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/raspi_audio_node"
-EVENTS_EXEC="$RESOLVED_BODY_PREFIX/lib/bangboo_body/hardware_event_collector.py"
 if [[ "$RESOLVED_BODY_PREFIX" != "$EXPECTED_BODY_PREFIX" ]]; then
   echo "bangboo_body resolved to wrong workspace: $RESOLVED_BODY_PREFIX" >&2
   echo "expected: $EXPECTED_BODY_PREFIX" >&2
@@ -246,8 +245,7 @@ if [[ ! -x "$BODY_EXEC" ]] || ! strings "$BODY_EXEC" | grep -F "startup alignmen
   echo "body_control_node does not contain the startup alignment state machine; refusing hardware start." >&2
   exit 1
 fi
-if [[ ! -x "$EAR_EXEC" || ! -x "$MOTOR_EXEC" || ! -x "$AUDIO_EXEC" || \
-      ! -x "$EVENTS_EXEC" ]]; then
+if [[ ! -x "$EAR_EXEC" || ! -x "$MOTOR_EXEC" || ! -x "$AUDIO_EXEC" ]]; then
   echo "ROS hardware executables are missing; rebuild the ROS workspace." >&2
   exit 1
 fi
@@ -255,8 +253,7 @@ for source_binary in \
   "$ROOT/ROS/src/bangboo_body/src/body_control_node.cpp:$BODY_EXEC" \
   "$ROOT/ROS/src/bangboo_body/src/ear_servo_control_node.cpp:$EAR_EXEC" \
   "$ROOT/ROS/src/bangboo_body/src/dm_motors_node.cpp:$MOTOR_EXEC" \
-  "$ROOT/ROS/src/bangboo_body/src/raspi_audio_node.cpp:$AUDIO_EXEC" \
-  "$ROOT/ROS/src/bangboo_body/scripts/hardware_event_collector.py:$EVENTS_EXEC"; do
+  "$ROOT/ROS/src/bangboo_body/src/raspi_audio_node.cpp:$AUDIO_EXEC"; do
   source_file="${source_binary%%:*}"
   binary_file="${source_binary#*:}"
   if [[ "$source_file" -nt "$binary_file" ]]; then
@@ -538,30 +535,12 @@ if systemctl is-active --quiet bangboo-audio.service 2>/dev/null; then
   START_AUDIO_NODE=false
 fi
 if [[ "$MODE" == "hardware" ]]; then
-  EAR_LATENCY_TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
-  EAR_LATENCY_CSV="$ROOT/runtime/logs/ear-servo-full-latency-$EAR_LATENCY_TIMESTAMP.csv"
-  FACE_ALIGNMENT_CSV="$ROOT/runtime/logs/face-alignment-full-load-$EAR_LATENCY_TIMESTAMP.csv"
-  FACE_ALIGNMENT_SUMMARY="${FACE_ALIGNMENT_CSV%.csv}.summary.json"
-  HARDWARE_EVENTS_DIR="$ROOT/runtime/logs/hardware-events-$EAR_LATENCY_TIMESTAMP"
-  printf '%s\n' "$EAR_LATENCY_CSV" > \
-    "$ROOT/runtime/logs/ear-servo-full-latency-latest.path"
-  ln -sfn "${EAR_LATENCY_CSV##*/}" \
-    "$ROOT/runtime/logs/ear-servo-full-latency-latest.csv"
-  echo "耳朵真机时延记录已启用；正常停止后写入: $EAR_LATENCY_CSV"
-  printf '%s\n' "$FACE_ALIGNMENT_CSV" > \
-    "$ROOT/runtime/logs/face-alignment-full-load-latest.path"
-  ln -sfn "${FACE_ALIGNMENT_CSV##*/}" \
-    "$ROOT/runtime/logs/face-alignment-full-load-latest.csv"
-  ln -sfn "${FACE_ALIGNMENT_SUMMARY##*/}" \
-    "$ROOT/runtime/logs/face-alignment-full-load-latest.summary.json"
-  export BANGBOO_FACE_ALIGNMENT_SHADOW=1
-  export BANGBOO_FACE_ALIGNMENT_CSV="$FACE_ALIGNMENT_CSV"
-  echo "人脸时序对齐影子解算已启用；正常停止后写入: $FACE_ALIGNMENT_CSV"
-  printf '%s\n' "$HARDWARE_EVENTS_DIR" > \
-    "$ROOT/runtime/logs/hardware-events-latest.path"
-  ln -sfn "${HARDWARE_EVENTS_DIR##*/}" \
-    "$ROOT/runtime/logs/hardware-events-latest"
-  echo "低写盘硬件事件采集已启用；异常、摘要与事件CAN窗口将写入: $HARDWARE_EVENTS_DIR"
+  # Production hardware runs keep only the normal process, motion and realtime
+  # audit logs. Full-load latency CSVs, hardware event windows and the face
+  # alignment shadow branch are test instrumentation and stay disabled.
+  unset BANGBOO_FACE_ALIGNMENT_SHADOW BANGBOO_FACE_ALIGNMENT_CSV
+  echo "专项测试采集已关闭：不记录耳朵时延CSV、硬件事件窗口或人脸影子对比。"
+  echo "基础运行/运动日志继续写入: $ROOT/runtime/logs"
   echo "正在启动 ROS 2 discovery daemon。"
   if ! timeout "$ROS_DAEMON_START_TIMEOUT_SECONDS" ros2 daemon start \
       >"$ROOT/runtime/logs/ros-daemon.log" 2>&1; then
@@ -574,10 +553,8 @@ if [[ "$MODE" == "hardware" ]]; then
     can_realtime_cpu:="$CAN_RT_CPU" \
     ear_realtime_cpu:="$EAR_RT_CPU" audio_realtime_cpu:="$AUDIO_RT_CPU" \
     start_camera_node:=false start_esp32_node:=false \
-    ear_latency_recording_enabled:=true \
-    ear_latency_csv_path:="$EAR_LATENCY_CSV" \
-    hardware_event_recording_enabled:=true \
-    hardware_event_output_dir:="$HARDWARE_EVENTS_DIR" \
+    ear_latency_recording_enabled:=false \
+    hardware_event_recording_enabled:=false \
     >"$ROOT/runtime/logs/ros.log" 2>&1 &
   echo $! > "$ROOT/runtime/pids/ros.pid"
 
@@ -777,9 +754,7 @@ if [[ "$MODE" == "hardware" ]]; then
   echo "实时保护: CAN FIFO80/79/75@CPU$CAN_RT_CPU；耳朵FIFO60@CPU$EAR_RT_CPU；Agent RR40@CPU$AGENT_RT_CPU；音频RR18@CPU$AUDIO_RT_CPU"
   echo "physical-output将在动作预热完成后自动进入RR35@CPU$AGENT_RT_CPU。"
   echo "CAN实时审计: $ROOT/runtime/logs/can-realtime-protection.log"
-  echo "耳朵时延CSV（执行 ./stop_all.sh 后落盘）: $EAR_LATENCY_CSV"
-  echo "耳朵时延CSV固定入口: $ROOT/runtime/logs/ear-servo-full-latency-latest.csv"
-  echo "人脸对齐影子CSV固定入口: $ROOT/runtime/logs/face-alignment-full-load-latest.csv"
+  echo "专项测试CSV、硬件事件窗口和人脸影子对比: 已关闭"
   echo "实时线程审计: $ROOT/runtime/logs/realtime-threads.log"
 else
   echo "触觉输入: 网页仿真"
