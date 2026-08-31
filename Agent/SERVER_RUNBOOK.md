@@ -17,9 +17,10 @@ cd /root/autodl-tmp/Sitting_Bangboo_Agent/Agent
   --port 8001 \
   --dtype bfloat16 \
   --max-model-len 8192 \
-  --gpu-memory-utilization 0.55 \
-  --enforce-eager
+  --gpu-memory-utilization 0.55
 ```
+
+不要添加`--enforce-eager`；当前配置使用CUDA Graph降低稳定推理延迟。
 
 ## 云机终端 2：音频/VAD/ASR
 
@@ -37,6 +38,12 @@ PYTHONPATH=src python server.py --host 0.0.0.0 --character eous
 ```bash
 cd /root/autodl-tmp/Sitting_Bangboo_Agent/Agent
 PYTHONPATH=src python vision_server.py --host 0.0.0.0 --llm --character eous
+```
+
+视觉服务启动后应打印`[vision-affinity]`。默认将全部MediaPipe/XNNPACK/YOLO原生线程限制在自动选择的8个CPU核；需要调整时使用：
+
+```bash
+BANGBOO_VISION_CPU_CORES=8 PYTHONPATH=src python vision_server.py --host 0.0.0.0 --llm --character eous
 ```
 
 测试06或18时，将上述`eous`分别替换为`06`或`18`，并与6006保持一致。

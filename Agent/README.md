@@ -2,7 +2,7 @@
 
 本目录是 Bangboo 的独立运行 Agent，当前版本为 `0.3.0`。它负责B/C/D感知采集、2026-07规则决策、可选用户身份/友好度/熟悉度、动作资源解析、7电机目标、动态表情、音频命令、ROS2发布和只读状态服务。
 
-当前 `agent/llm-cs` 分支还提供 Windows 本机采集、云端推理的联调链路：6006独立处理VAD/ASR，6008独立处理原始摄像头帧、视觉识别和B/C/D融合，8001上的Qwen3-VL-4B从合法候选中选择最终动作。4B同时接收结构化感知和一张未经YOLO裁剪的完整画面；画面仅在内存中等比缩放后提交，不落盘。
+当前 `agent/llm-cs` 分支还提供 Windows 本机采集、云端推理的联调链路：6006独立处理VAD/ASR，6008独立处理原始摄像头帧、视觉识别和B/C/D融合，8001上的Qwen3-VL-4B为合法候选提供共享场景语义评分，最终动作由本地人格融合选择。4B同时接收结构化感知和一张未经YOLO裁剪的完整画面；画面仅在内存中等比缩放后提交，不落盘。
 
 ## Windows云端联调快速启动
 
@@ -11,11 +11,13 @@
 ```bash
 /root/miniconda3/bin/vllm serve /root/autodl-tmp/models/Qwen/Qwen3-VL-4B-Instruct \
   --served-model-name qwen3-vl-4b-instruct --host 127.0.0.1 --port 8001 \
-  --dtype bfloat16 --max-model-len 8192 --gpu-memory-utilization 0.55 --enforce-eager
+  --dtype bfloat16 --max-model-len 8192 --gpu-memory-utilization 0.55
 
 python server.py --host 0.0.0.0 --character eous
 python vision_server.py --host 0.0.0.0 --llm --character eous
 ```
+
+视觉服务默认把 MediaPipe、XNNPACK 和 YOLO 的全部原生线程限制在自动选择的 8 个 CPU 核上，避免与 vLLM 图像预处理争用。可在启动前通过 `BANGBOO_VISION_CPU_CORES` 调整核数。
 
 本机建立双端口隧道：
 
