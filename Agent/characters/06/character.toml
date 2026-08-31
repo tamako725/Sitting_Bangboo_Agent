@@ -1,7 +1,59 @@
-schema_version = 1
+schema_version = 2
 id = "06"
 display_name = "06号"
-revision = "0.1.0"
+revision = "0.2.0"
+
+[traits]
+initiative = 0.35
+expressiveness = 0.35
+sociability = 0.55
+shyness = 0.08
+vigilance = 0.65
+warmth = 0.62
+playfulness = 0.25
+touch_affinity = 0.42
+boundary_strength = 0.78
+novelty_preference = 0.35
+
+[thresholds]
+greeting_delay_seconds = 0.65
+response_confidence = 0.58
+boundary_evidence = 0.62
+touch_reaction_seconds = 0.18
+farewell_absence_seconds = 2.0
+idle_action_seconds = 12.0
+
+[budgets]
+high_intensity_actions = 1
+shy_actions = 0
+initiative_actions = 1
+interaction_saturation = 0.75
+
+[history]
+repeat_window = 4
+repeat_penalty = 0.45
+high_intensity_cooldown_seconds = 35
+shy_cooldown_seconds = 90
+
+[rhythm]
+action_tempo_scale = 0.88
+response_hold_scale = 1.15
+transition_patience = 0.75
+idle_motion_interval_scale = 1.2
+
+[recovery]
+unease_half_life_seconds = 22
+engagement_half_life_seconds = 24
+boundary_hold_seconds = 8
+social_recovery_rate = 0.55
+
+[fusion]
+semantic_weight = 0.45
+personality_weight = 0.25
+context_weight = 0.20
+history_weight = 0.07
+transition_weight = 0.03
+dynamic_state_weight = 0.10
 
 [selection]
 initiative = 0.35

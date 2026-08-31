@@ -15,6 +15,35 @@ FALLBACK_KEYS = frozenset({
     "face_present",
     "idle",
 })
+TRAIT_KEYS = (
+    "initiative", "expressiveness", "sociability", "shyness", "vigilance",
+    "warmth", "playfulness", "touch_affinity", "boundary_strength",
+    "novelty_preference",
+)
+
+
+def _unit_table(raw: object, field: str, defaults: dict[str, float]) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{field} must be a table")
+    result = {}
+    for key, default in defaults.items():
+        value = float(raw.get(key, default))
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"{field}.{key} must be between 0 and 1")
+        result[key] = value
+    return result
+
+
+def _positive_table(raw: object, field: str, defaults: dict[str, float]) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{field} must be a table")
+    result = {}
+    for key, default in defaults.items():
+        value = float(raw.get(key, default))
+        if value < 0.0:
+            raise ValueError(f"{field}.{key} must be non-negative")
+        result[key] = value
+    return result
 
 
 def _string_list(value: object, field: str) -> list[str]:
@@ -41,7 +70,8 @@ def load_character_profile(root: str | Path, character_id: str) -> dict:
 
     with config_path.open("rb") as stream:
         raw = tomllib.load(stream)
-    if int(raw.get("schema_version", 0)) != 1:
+    schema_version = int(raw.get("schema_version", 0))
+    if schema_version not in {1, 2}:
         raise ValueError(f"unsupported character schema in {config_path}")
     if str(raw.get("id", "")).strip().lower() != normalized_id:
         raise ValueError(f"character id mismatch in {config_path}")
@@ -83,7 +113,7 @@ def load_character_profile(root: str | Path, character_id: str) -> dict:
     if not persona:
         raise ValueError(f"character persona is empty: {persona_path}")
     return {
-        "schema_version": 1,
+        "schema_version": schema_version,
         "id": normalized_id,
         "display_name": display_name,
         "revision": revision,
@@ -100,6 +130,41 @@ def load_character_profile(root: str | Path, character_id: str) -> dict:
         },
         "candidate_bias": normalized_bias,
         "fallback": normalized_fallback,
+        "traits": _unit_table(raw.get("traits", {}), "traits", {
+            key: 0.5 for key in TRAIT_KEYS
+        }),
+        "thresholds": _positive_table(raw.get("thresholds", {}), "thresholds", {
+            "greeting_delay_seconds": 0.4, "response_confidence": 0.5,
+            "boundary_evidence": 0.7, "touch_reaction_seconds": 0.1,
+            "farewell_absence_seconds": 2.0, "idle_action_seconds": 10.0,
+        }),
+        "budgets": {
+            "high_intensity_actions": max(0, int(raw.get("budgets", {}).get(
+                "high_intensity_actions", selection.get("max_high_intensity_actions", 2)))),
+            "shy_actions": max(0, int(raw.get("budgets", {}).get(
+                "shy_actions", selection.get("max_shy_actions", 1)))),
+            "initiative_actions": max(0, int(raw.get("budgets", {}).get(
+                "initiative_actions", 2))),
+            "interaction_saturation": float(raw.get("budgets", {}).get(
+                "interaction_saturation", 0.85)),
+        },
+        "history": _positive_table(raw.get("history", {}), "history", {
+            "repeat_window": 5.0, "repeat_penalty": 0.7,
+            "high_intensity_cooldown_seconds": 20.0, "shy_cooldown_seconds": 60.0,
+        }),
+        "rhythm": _positive_table(raw.get("rhythm", {}), "rhythm", {
+            "action_tempo_scale": 1.0, "response_hold_scale": 1.0,
+            "transition_patience": 0.5, "idle_motion_interval_scale": 1.0,
+        }),
+        "recovery": _positive_table(raw.get("recovery", {}), "recovery", {
+            "unease_half_life_seconds": 15.0, "engagement_half_life_seconds": 20.0,
+            "boundary_hold_seconds": 5.0, "social_recovery_rate": 0.7,
+        }),
+        "fusion": _positive_table(raw.get("fusion", {}), "fusion", {
+            "semantic_weight": 0.45, "personality_weight": 0.25,
+            "context_weight": 0.20, "history_weight": 0.07,
+            "transition_weight": 0.03, "dynamic_state_weight": 0.10,
+        }),
     }
 
 

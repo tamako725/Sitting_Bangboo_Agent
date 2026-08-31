@@ -73,7 +73,7 @@ intent_model = "models/bge-small-zh-v1.5"
 # not set per-model devices.
 asr_device = "cpu"
 asr_online_device = "cpu"
-asr_hotword_device = "cuda"
+asr_hotword_device = "cpu"
 asr_intent_device = "cpu"
 asr_hotword_precision = "bf16"
 asr_threads = 4

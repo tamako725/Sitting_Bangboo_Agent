@@ -211,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--no-camera", action="store_true")
     run.add_argument("--no-audio", action="store_true")
     run.add_argument("--no-api", action="store_true")
+    run.add_argument("--character", choices=("eous", "06", "18"),
+                     help="本次启动使用的人格（默认读取 agent.toml）")
     run.add_argument("--physical-simulation", action="store_true",
                      help="subscribe to the web simulator's D-line touch input")
     run.add_argument("--physical-gpio", action="store_true",
@@ -237,7 +239,8 @@ def main(argv: list[str] | None = None) -> int:
                                         no_camera=args.no_camera, no_audio=args.no_audio,
                                         no_api=args.no_api,
                                         physical_simulation=args.physical_simulation,
-                                        physical_gpio=args.physical_gpio)
+                                        physical_gpio=args.physical_gpio,
+                                        character_id=args.character)
         Path(config["paths"]["runtime"]).mkdir(parents=True, exist_ok=True)
         try:
             with AgentSingleInstance(config, args.duration) as instance:

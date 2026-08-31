@@ -458,11 +458,22 @@ class AsyncParaformerASR:
                 if device.startswith("cuda") and not torch.cuda.is_available():
                     raise RuntimeError(f"configured {role} device {device!r} is unavailable")
             if self.hotword_precision == "bf16":
-                if not self.hotword_device.startswith("cuda"):
-                    raise ValueError("SeACo BF16 requires asr_hotword_device=cuda")
-                bf16_supported = getattr(torch.cuda, "is_bf16_supported", None)
-                if bf16_supported is None or not bf16_supported():
-                    raise RuntimeError("configured CUDA device does not support BF16")
+                if self.hotword_device.startswith("cuda"):
+                    bf16_supported = getattr(torch.cuda, "is_bf16_supported", None)
+                    if bf16_supported is None or not bf16_supported():
+                        raise RuntimeError("configured CUDA device does not support BF16")
+                elif self.hotword_device == "cpu":
+                    try:
+                        probe = torch.ones((2, 2), dtype=torch.bfloat16)
+                        torch.matmul(probe, probe)
+                    except (RuntimeError, TypeError) as error:
+                        raise RuntimeError(
+                            "configured CPU/PyTorch does not support BF16"
+                        ) from error
+                else:
+                    raise ValueError(
+                        "SeACo BF16 supports only cpu or cuda devices"
+                    )
             if self._model_factory is None:
                 from funasr import AutoModel
 

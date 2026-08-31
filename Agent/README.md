@@ -13,8 +13,8 @@
   --served-model-name qwen3-vl-4b-instruct --host 127.0.0.1 --port 8001 \
   --dtype bfloat16 --max-model-len 8192 --gpu-memory-utilization 0.55 --enforce-eager
 
-python server.py --host 0.0.0.0
-python vision_server.py --host 0.0.0.0 --llm
+python server.py --host 0.0.0.0 --character eous
+python vision_server.py --host 0.0.0.0 --llm --character eous
 ```
 
 本机建立双端口隧道：
@@ -34,6 +34,12 @@ py windows_client\bombu_windows_client.py
 
 ```bash
 python vision_server.py --host 0.0.0.0 --llm --no-llm-image
+```
+
+三人格同输入对比（一次4B请求、三套本地融合）：
+
+```bash
+python vision_server.py --host 0.0.0.0 --llm --character eous --compare-characters
 ```
 
 最小服务端命令见 `SERVER_RUNBOOK.md`，触觉D线的后续硬件接入见 `docs/TACTILE_LINE_TODO.md`。

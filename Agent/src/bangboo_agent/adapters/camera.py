@@ -516,7 +516,8 @@ class OpenCVCameraAdapter:
 
         face_options = legacy.mp_vision.FaceLandmarkerOptions(
             base_options=legacy.mp_tasks.BaseOptions(
-                model_asset_path=str(config["face_landmarker_model"])
+                model_asset_path=str(config["face_landmarker_model"]),
+                delegate=legacy.mp_tasks.BaseOptions.Delegate.CPU,
             ),
             running_mode=legacy.mp_vision.RunningMode.VIDEO,
             num_faces=1,
@@ -528,7 +529,8 @@ class OpenCVCameraAdapter:
 
         face_scout_options = legacy.mp_vision.FaceLandmarkerOptions(
             base_options=legacy.mp_tasks.BaseOptions(
-                model_asset_path=str(config["face_landmarker_model"])
+                model_asset_path=str(config["face_landmarker_model"]),
+                delegate=legacy.mp_tasks.BaseOptions.Delegate.CPU,
             ),
             running_mode=legacy.mp_vision.RunningMode.IMAGE,
             num_faces=1,
@@ -540,7 +542,8 @@ class OpenCVCameraAdapter:
         )
         gesture_options = legacy.mp_vision.GestureRecognizerOptions(
             base_options=legacy.mp_tasks.BaseOptions(
-                model_asset_path=str(config["gesture_recognizer_model"])
+                model_asset_path=str(config["gesture_recognizer_model"]),
+                delegate=legacy.mp_tasks.BaseOptions.Delegate.CPU,
             ),
             running_mode=legacy.mp_vision.RunningMode.VIDEO,
             num_hands=1,

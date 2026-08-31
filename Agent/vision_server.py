@@ -15,12 +15,41 @@ import time
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
+# MediaPipe/XNNPACK ignores the usual OpenMP thread limits and can leave more
+# than twenty native workers spinning while the 4B request is in flight. Keep
+# the complete vision pipeline on a small CPU set; YOLO inherits this affinity.
+VISION_CPU_LIMIT = max(1, int(os.environ.get("BANGBOO_VISION_CPU_CORES", "8")))
+try:
+    available_cpus = sorted(os.sched_getaffinity(0))
+    vision_cpus = set(available_cpus[-min(VISION_CPU_LIMIT, len(available_cpus)):])
+    os.sched_setaffinity(0, vision_cpus)
+except (AttributeError, OSError, ValueError):
+    vision_cpus = set()
+
+def enforce_vision_thread_affinity() -> int:
+    """Re-pin native workers that override their inherited CPU affinity."""
+    if not vision_cpus:
+        return 0
+    pinned = 0
+    try:
+        tasks = Path("/proc/self/task").iterdir()
+        for task in tasks:
+            try:
+                os.sched_setaffinity(int(task.name), vision_cpus)
+                pinned += 1
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
+    return pinned
+
 # Bound native pools before importing OpenCV/MediaPipe. YOLO remains in the
 # dedicated worker already owned by OpenCVCameraAdapter.
 for name, value in {
     "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
     "NUMEXPR_NUM_THREADS": "1", "TF_NUM_INTRAOP_THREADS": "1",
-    "TF_NUM_INTEROP_THREADS": "1",
+    "TF_NUM_INTEROP_THREADS": "1", "OMP_WAIT_POLICY": "PASSIVE",
+    "KMP_BLOCKTIME": "0",
 }.items():
     os.environ.setdefault(name, value)
 
@@ -30,7 +59,8 @@ import cv2
 import numpy as np
 
 from bangboo_agent.adapters.camera import OpenCVCameraAdapter
-from bangboo_agent.config import load_config
+from bangboo_agent.config import load_config, with_runtime_overrides
+from bangboo_agent.character import load_character_profile
 from bangboo_agent.experience import ExperienceEngine, OpenAICompatibleSelector
 from bangboo_agent.adapters.physical import neutral_state
 
@@ -58,7 +88,7 @@ class RemoteCapture:
 class VisionService:
     def __init__(self, config: dict, *, llm: bool, llm_endpoint: str, llm_model: str,
                  llm_timeout: float, audio_state_url: str,
-                 llm_image_enabled: bool):
+                 llm_image_enabled: bool, compare_characters: bool = False):
         camera_config = dict(config["camera"])
         camera_config.update({"enabled": True, "backend": "opencv", "device": "remote"})
         profile_config = dict(config["user_library"])
@@ -69,10 +99,31 @@ class VisionService:
         )
         self.adapter.capture = self.capture
         self.adapter.device = "windows-websocket"
+        pinned_threads = enforce_vision_thread_affinity()
+        print(
+            f"[vision-affinity] cpus={sorted(vision_cpus)} threads={pinned_threads}",
+            flush=True,
+        )
         selector = (
             OpenAICompatibleSelector(llm_endpoint, llm_model, llm_timeout) if llm else None
         )
-        self.engine = ExperienceEngine(selector, config["character"]["profile"])
+        self.compare_characters = bool(compare_characters)
+        self.primary_character_id = config["character"]["profile"]["id"]
+        self.semantic_selector = selector
+        self.engine = ExperienceEngine(
+            None if self.compare_characters else selector,
+            config["character"]["profile"],
+        )
+        self.compare_engines = {}
+        if self.compare_characters:
+            character_root = config["character"]["root"]
+            self.compare_engines = {
+                character_id: ExperienceEngine(
+                    None, load_character_profile(character_root, character_id)
+                )
+                for character_id in ("eous", "06", "18")
+            }
+        self.last_shared_model_result = None
         self.audio_state_url = audio_state_url
         self.llm_image_enabled = bool(llm_image_enabled)
         experience_config = config.get("experience", {})
@@ -177,8 +228,8 @@ class VisionService:
                     bool((physical_data.get("safety_state") or {}).get("emergency_stop")
                          or (physical_data.get("physical_state") or {}).get("fall_detected")),
                 )
-                signature_changed = decision_signature != self.last_decision_signature
                 previous = self.last_decision_signature
+                signature_changed = decision_signature != previous
                 state_transition = (
                     previous is None
                     or decision_signature[:5] != previous[:5]
@@ -209,18 +260,121 @@ class VisionService:
                     )
                     if encoded_ok:
                         model_jpeg = encoded_model_frame.tobytes()
-                decision = await asyncio.to_thread(
-                    self.engine.update, snapshot, now, commit=False,
-                    allow_model_inference=should_infer,
-                    force_model_inference=should_infer,
-                    image_jpeg=model_jpeg,
-                )
+                comparison = None
+                if self.compare_characters:
+                    previews = {
+                        character_id: engine.update(
+                            snapshot, now, commit=False,
+                            allow_model_inference=False,
+                        )
+                        for character_id, engine in self.compare_engines.items()
+                    }
+                    union_allowed = []
+                    for character_id in ("eous", "06", "18"):
+                        for code in previews[character_id]["allowed_actions"]:
+                            if code not in union_allowed:
+                                union_allowed.append(code)
+                    shared_result = self.last_shared_model_result
+                    shared_error = None
+                    if (should_infer and self.semantic_selector is not None
+                            and not any(code in {"SAFETY_OVERRIDE", "COMMAND_STOP"}
+                                        for code in union_allowed)):
+                        base = previews["eous"]
+                        payload = {
+                            "phase": base["session"]["phase"],
+                            "visitor_seconds": (
+                                round(now - base["session"]["started_at"], 3)
+                                if base["session"]["started_at"] else 0.0
+                            ),
+                            "perception": base["facts"],
+                            "recent_actions": [],
+                            "allowed_actions": union_allowed,
+                            "allowed_action_cards": [
+                                {
+                                    "action_code": code,
+                                    "display_name": self.engine.cards[code].display_name,
+                                    "pool": self.engine.cards[code].pool,
+                                    "intensity": self.engine.cards[code].intensity,
+                                    "style_features": self.engine.cards[code].style_features,
+                                    "character_ids": [
+                                        character_id
+                                        for character_id in ("eous", "06", "18")
+                                        if code in previews[character_id]["allowed_actions"]
+                                    ],
+                                }
+                                for code in union_allowed if code in self.engine.cards
+                            ],
+                        }
+                        if model_jpeg:
+                            payload["_image_jpeg"] = model_jpeg
+                        try:
+                            enforce_vision_thread_affinity()
+                            request_cpu_started = time.process_time()
+                            shared_result = await asyncio.to_thread(
+                                self.semantic_selector, payload
+                            )
+                            request_cpu_ms = round(
+                                (time.process_time() - request_cpu_started) * 1000.0, 2
+                            )
+                            self.last_shared_model_result = shared_result
+                            print(
+                                "[4b] "
+                                f"seq={self.inference_count} "
+                                f"client_cpu_ms={request_cpu_ms} "
+                                f"latency_ms={shared_result.get('latency_ms')} "
+                                f"prompt_tokens={shared_result.get('prompt_tokens')} "
+                                f"completion_tokens={shared_result.get('completion_tokens')} "
+                                f"finish={shared_result.get('finish_reason')} "
+                                f"image_bytes={len(model_jpeg) if model_jpeg else 0} "
+                                f"ranked={[item.get('action_code') for item in shared_result.get('ranked_actions', [])]} "
+                                f"reason={shared_result.get('reason')}",
+                                flush=True,
+                            )
+                        except Exception as error:
+                            shared_result = None
+                            shared_error = f"{type(error).__name__}: {error}"
+                            print(
+                                f"[4b] seq={self.inference_count} error={shared_error}",
+                                flush=True,
+                            )
+                    decisions = {}
+                    if shared_result is not None or shared_error is not None:
+                        decisions = {
+                            character_id: engine.update(
+                                snapshot, now, commit=False,
+                                allow_model_inference=False,
+                                external_model_result=shared_result,
+                                external_model_error=shared_error,
+                                advance_state=False,
+                            )
+                            for character_id, engine in self.compare_engines.items()
+                        }
+                    else:
+                        decisions = previews
+                    decision = decisions[self.primary_character_id]
+                    comparison = {
+                        "schema_version": 1,
+                        "shared_perception_sequence": snapshot["sequence"],
+                        "shared_model_result": shared_result,
+                        "shared_model_error": shared_error,
+                        "llm_call_count": 1 if should_infer and shared_result is not None else 0,
+                        "characters": decisions,
+                    }
+                else:
+                    decision = await asyncio.to_thread(
+                        self.engine.update, snapshot, now, commit=False,
+                        allow_model_inference=should_infer,
+                        force_model_inference=should_infer,
+                        image_jpeg=model_jpeg,
+                    )
                 self.latest = {"status": "ready", "vision": vision, "decision": decision,
                                "audio_age_seconds": round(audio_age, 3),
                                "physical_age_seconds": (
                                    None if not physical_data else round(physical_age, 3)
                                ),
                                "llm_inference_count": self.inference_count}
+                if comparison is not None:
+                    self.latest["character_comparison"] = comparison
                 self.latest["llm_image_enabled"] = self.llm_image_enabled
                 self.latest["llm_image_dimensions"] = (
                     None if model_jpeg is None else
@@ -232,11 +386,23 @@ class VisionService:
                     await ws.send_json({"type": "vision_state", "state": vision})
                 except (ConnectionError, RuntimeError):
                     break
-                selected_action = decision.get("selected_action")
+                selected_action = (
+                    tuple(
+                        comparison["characters"][character_id].get("selected_action")
+                        for character_id in ("eous", "06", "18")
+                    ) if comparison is not None else decision.get("selected_action")
+                )
                 if should_infer or selected_action != self.last_sent_action:
                     self.last_sent_action = selected_action
                     try:
-                        await ws.send_json({"type": "agent_state", "result": decision})
+                        if comparison is not None:
+                            await ws.send_json({
+                                "type": "character_compare_state",
+                                "comparison": comparison,
+                                "primary_result": decision,
+                            })
+                        else:
+                            await ws.send_json({"type": "agent_state", "result": decision})
                     except (ConnectionError, RuntimeError):
                         break
 
@@ -246,6 +412,9 @@ async def health(request):
     return web.json_response({"ok": True, "service": "bangboo-vision-fusion",
                               "status": service.latest["status"],
                               "audio_state_url": service.audio_state_url,
+                              "character": service.engine.character["id"],
+                              "character_revision": service.engine.character["revision"],
+                              "compare_characters": service.compare_characters,
                               "llm_image_enabled": service.llm_image_enabled})
 
 
@@ -317,11 +486,16 @@ def main() -> int:
     parser.add_argument("--llm-endpoint", default="http://127.0.0.1:8001/v1")
     parser.add_argument("--llm-model", default="qwen3-vl-4b-instruct")
     parser.add_argument("--llm-timeout", type=float, default=8.0)
+    parser.add_argument("--character", choices=("eous", "06", "18"),
+                        help="启动时固定人格；运行中不可热切换")
+    parser.add_argument("--compare-characters", action="store_true",
+                        help="一次4B语义评分并排比较01、06、18本地人格决策")
     parser.add_argument("--llm-image", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="attach one full client frame to each real 4B call")
     args = parser.parse_args()
     config = load_config(args.config)
+    config = with_runtime_overrides(config, character_id=args.character)
     llm_image_enabled = (
         bool(config["experience"].get("multimodal_image_enabled", False))
         if args.llm_image is None else args.llm_image
@@ -329,7 +503,8 @@ def main() -> int:
     service = VisionService(config, llm=args.llm, llm_endpoint=args.llm_endpoint,
                             llm_model=args.llm_model, llm_timeout=args.llm_timeout,
                             audio_state_url=args.audio_state_url,
-                            llm_image_enabled=llm_image_enabled)
+                            llm_image_enabled=llm_image_enabled,
+                            compare_characters=args.compare_characters)
     app = web.Application(client_max_size=2 * 1024 * 1024)
     app["service"] = service
     app.router.add_get("/healthz", health)
@@ -339,7 +514,9 @@ def main() -> int:
     app.router.add_get("/ws/vision", vision_ws)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
-    print(f"[vision-fusion] http://{args.host}:{args.port} llm={args.llm}", flush=True)
+    print(f"[vision-fusion] http://{args.host}:{args.port} llm={args.llm} "
+          f"character={config['character']['profile']['id']} "
+          f"compare={args.compare_characters}", flush=True)
     web.run_app(app, host=args.host, port=args.port, access_log=None, print=None)
     return 0
 

@@ -1364,7 +1364,10 @@ def main():
 
     model = YOLO(MODEL_NAME)
 
-    face_base_options = mp_tasks.BaseOptions(model_asset_path=FACE_LANDMARKER_MODEL_PATH)
+    face_base_options = mp_tasks.BaseOptions(
+        model_asset_path=FACE_LANDMARKER_MODEL_PATH,
+        delegate=mp_tasks.BaseOptions.Delegate.CPU,
+    )
     face_landmarker_options = mp_vision.FaceLandmarkerOptions(
         base_options=face_base_options,
         running_mode=mp_vision.RunningMode.VIDEO,
@@ -1375,7 +1378,10 @@ def main():
     )
     face_landmarker = mp_vision.FaceLandmarker.create_from_options(face_landmarker_options)
 
-    pose_base_options = mp_tasks.BaseOptions(model_asset_path=POSE_LANDMARKER_MODEL_PATH)
+    pose_base_options = mp_tasks.BaseOptions(
+        model_asset_path=POSE_LANDMARKER_MODEL_PATH,
+        delegate=mp_tasks.BaseOptions.Delegate.CPU,
+    )
     pose_landmarker_options = mp_vision.PoseLandmarkerOptions(
         base_options=pose_base_options,
         running_mode=mp_vision.RunningMode.VIDEO,

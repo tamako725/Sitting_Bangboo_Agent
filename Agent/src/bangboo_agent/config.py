@@ -56,8 +56,14 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
 def with_runtime_overrides(config: dict, *, enable_hardware: bool = False,
                            no_camera: bool = False, no_audio: bool = False,
                            no_api: bool = False, physical_simulation: bool = False,
-                           physical_gpio: bool = False) -> dict:
+                           physical_gpio: bool = False,
+                           character_id: str | None = None) -> dict:
     result = deepcopy(config)
+    if character_id is not None:
+        result["character"]["id"] = character_id
+        result["character"]["profile"] = load_character_profile(
+            result["character"]["root"], character_id
+        )
     if enable_hardware:
         result["output"]["enabled"] = True
     if no_camera:
