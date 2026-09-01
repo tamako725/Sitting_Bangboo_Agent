@@ -23,12 +23,41 @@
     </header>
 
     <main class="workspace">
-      <section class="model-panel" aria-label="七电机三维模型">
-        <div id="viewport"></div>
+      <section class="model-panel" aria-label="Isaac Sim Viewer 状态">
+        <div id="viewport" class="viewer-handoff">
+          <div class="viewer-handoff-mark" aria-hidden="true">ISAAC</div>
+          <strong>机器人仅在 Isaac Sim Viewer 中渲染</strong>
+          <p>网页 Three.js / WebGL 实时模型已关闭，显卡算力集中用于 Isaac Sim。</p>
+        </div>
+        <section class="action-control" aria-labelledby="action-control-title">
+          <div class="action-control-heading">
+            <span>MANUAL MOTION</span>
+            <strong id="action-control-title">手动动作</strong>
+          </div>
+          <label for="action-select">选择动作</label>
+          <select id="action-select" disabled>
+            <option value="">正在读取动作库…</option>
+          </select>
+          <div class="action-control-buttons">
+            <button id="play-selected-action" type="button" disabled>播放 / 重播</button>
+            <button id="hold-neutral" type="button">机构归零</button>
+            <button id="restore-automatic" type="button">恢复自动</button>
+          </div>
+          <p id="action-control-status" class="waiting" aria-live="polite">等待 Agent 动作库
+          </p>
+          <p id="workspace-clip-alert" class="workspace-clip-alert ok" aria-live="polite">
+            动画未发生工作空间裁切
+          </p>
+          <details class="workspace-limits" open>
+            <summary>独立轴工作空间</summary>
+            <div id="workspace-ranges" class="workspace-ranges">等待 Isaac 工作空间数据</div>
+            <small>多轴同时运动仍受闭链耦合约束，仅裁切超界机构。</small>
+          </details>
+        </section>
         <div class="model-caption">
-          <span id="model-status">正在加载模型…</span>
+          <span id="model-status">等待 Isaac Sim Viewer 状态</span>
           <span id="active-motion">动作：—</span>
-          <span id="touch-model-hint">加载触摸点…</span>
+          <span id="touch-model-hint">使用右侧触摸按钮输入</span>
         </div>
         <div class="joint-strip" id="joint-strip"></div>
       </section>

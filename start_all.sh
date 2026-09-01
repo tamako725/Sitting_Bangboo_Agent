@@ -208,6 +208,22 @@ fi
 "$ROOT/仿真/start.sh" --host 0.0.0.0 --no-browser "${SIMULATION_AUDIO_ARGS[@]}" \
   >"$ROOT/runtime/logs/simulation.log" 2>&1 &
 echo $! > "$ROOT/runtime/pids/simulation.pid"
+ISAAC_VIEWER_MODE="disabled"
+if [[ "${BANGBOO_NO_ISAAC_SIM:-0}" != "1" ]]; then
+  load_graphical_environment
+  ISAAC_SIM_ARGS=(--zero-gravity)
+  if [[ "${BANGBOO_ISAAC_HEADLESS:-0}" == "1" || (-z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}") ]]; then
+    ISAAC_SIM_ARGS+=(--headless)
+    ISAAC_VIEWER_MODE="headless"
+  else
+    ISAAC_VIEWER_MODE="visible"
+  fi
+  "$ROOT/仿真/isaac/start_closed_chain_bridge.sh" "${ISAAC_SIM_ARGS[@]}" \
+    >"$ROOT/runtime/logs/isaac_sim.log" 2>&1 &
+  echo $! > "$ROOT/runtime/pids/isaac_sim.pid"
+else
+  echo "已通过 BANGBOO_NO_ISAAC_SIM=1 禁用闭链 Isaac Sim。"
+fi
 start_expression_browser
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo "Bangboo 已启动（模式: $MODE）"
@@ -215,6 +231,11 @@ echo "本机页面: http://127.0.0.1:8890"
 echo "纯表情页: $EXPRESSION_URL"
 [[ -n "$IP_ADDR" ]] && echo "远程页面: http://$IP_ADDR:8890"
 echo "日志目录: $ROOT/runtime/logs"
+if [[ "$ISAAC_VIEWER_MODE" == "visible" ]]; then
+  echo "Isaac Sim Viewer: 已打开（闭链 IK + PhysX + 动画动作）"
+elif [[ "$ISAAC_VIEWER_MODE" == "headless" ]]; then
+  echo "Isaac Sim Viewer: headless（设置 BANGBOO_ISAAC_HEADLESS=0 并使用图形会话可显示）"
+fi
 if [[ -n "${BANGBOO_AUDIO_TOKEN:-}" ]]; then
   echo "远程语音接收: 127.0.0.1:8878（Token 已加载）"
 else

@@ -1,0 +1,30 @@
+{
+  "generator": "/home/mytheo/project/并联测试耳朵_urdf1/scripts/build_complete_robot_mjcf.py",
+  "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/坐姿布-完整机器人_closed_chain.xml",
+  "source_urdfs": [
+    "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/urdf/坐姿布-总装装配体829.urdf",
+    "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/urdf/坐姿布-耳朵.urdf"
+  ],
+  "robot_bodies": 33,
+  "tree_joints": 32,
+  "hinge_joints": 23,
+  "ball_joints": 9,
+  "connect_equalities": 10,
+  "visual_meshes": 33,
+  "collision_meshes": 33,
+  "contact_exclusions": 95,
+  "minimum_dynamic_mass": 0.001,
+  "mass_regularizations": [
+    "Left_ear_roll:0.000616390625->0.001",
+    "Left_ear_1_2:0.000956057364->0.001",
+    "Left_ear_2_2:0.000956057367->0.001",
+    "Right_ear_roll:0.000616390625->0.001",
+    "Right_ear_1_2:0.000956057352->0.001",
+    "Right_ear_2_2:0.000956057351->0.001"
+  ],
+  "projected_inertias": [
+    "Right_ear_1_2",
+    "Right_ear_2_2",
+    "neck_2_2"
+  ]
+}

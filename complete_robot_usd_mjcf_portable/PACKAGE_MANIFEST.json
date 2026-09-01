@@ -1,0 +1,332 @@
+{
+  "bundle": "complete_robot_usd_mjcf_portable",
+  "file_count_excluding_this_manifest": 81,
+  "files": {
+    "README.md": {
+      "bytes": 2549,
+      "sha256": "0df3265790026843af9879ec685f0b32087838e68132171995a6b7d1664258e9"
+    },
+    "assets/collision_meshes/Left arm 1-1.STL": {
+      "bytes": 20084,
+      "sha256": "8be948db1bfa97f2f16f3ea5a8076809e5873379f634b25055b1f21fb3eff878"
+    },
+    "assets/collision_meshes/Left arm 1-2.STL": {
+      "bytes": 30084,
+      "sha256": "fd3a5f599dece90d9366f4333a7010a6d7f73063da83fa3ef5fdf89817c422a8"
+    },
+    "assets/collision_meshes/Left arm 1-3.STL": {
+      "bytes": 40084,
+      "sha256": "f556cd442193083b7da0e46cc3421a40d4421294275e4a0d29edf4f948445965"
+    },
+    "assets/collision_meshes/Left arm 2-1.STL": {
+      "bytes": 20084,
+      "sha256": "db382d4bb36552d58f0519e0c5fe2f2254825ce5bf16f1f5a8fdf9a641da3e39"
+    },
+    "assets/collision_meshes/Left arm 2-2.STL": {
+      "bytes": 30084,
+      "sha256": "fd3a5f599dece90d9366f4333a7010a6d7f73063da83fa3ef5fdf89817c422a8"
+    },
+    "assets/collision_meshes/Left arm roll.STL": {
+      "bytes": 18484,
+      "sha256": "97b64fb3d9ae213b7f3f896ceeb34c6e00b37b8770ba8f96f430b4454ab69744"
+    },
+    "assets/collision_meshes/Left ear 1-1.STL": {
+      "bytes": 30084,
+      "sha256": "66073312f14de2780e1b037601fe9181282da6239a04e9334fa8c6cf4f3a6c55"
+    },
+    "assets/collision_meshes/Left ear 1-2.STL": {
+      "bytes": 60084,
+      "sha256": "7a8cd44b918f42491037fe1b5b130d834d3683b5f2218b96f93a4dec5cd45dfb"
+    },
+    "assets/collision_meshes/Left ear 1-3.STL": {
+      "bytes": 45084,
+      "sha256": "87ee91fd744f69a7fa05b70bb3af0fb8e19915adf85745165df62ee106ccac02"
+    },
+    "assets/collision_meshes/Left ear 2-1.STL": {
+      "bytes": 30084,
+      "sha256": "7d41cd1677048a4e0fafa33b182b3180b21e50f625944684917d4f5d9de98f16"
+    },
+    "assets/collision_meshes/Left ear 2-2.STL": {
+      "bytes": 60084,
+      "sha256": "f1dbfbc1e08198273cdff628913a5e5a73591d66fdddf9efa63e6c95b014ccd4"
+    },
+    "assets/collision_meshes/Left ear roll.STL": {
+      "bytes": 20084,
+      "sha256": "890165bdc5bb81681c28d540991dda81ed741f0543b5d8e6a2794624bb4318a7"
+    },
+    "assets/collision_meshes/Right arm 1-1.STL": {
+      "bytes": 20084,
+      "sha256": "e204ec759043ff36c0e5c87420a9db78ef872397577aee4307c62be7820dbb71"
+    },
+    "assets/collision_meshes/Right arm 1-2.STL": {
+      "bytes": 30084,
+      "sha256": "4fc016a23f68610914e980a8a6d0c680aafb799fb12db3766bac018912a2a13b"
+    },
+    "assets/collision_meshes/Right arm 1-3.STL": {
+      "bytes": 40084,
+      "sha256": "f43c5628e525715650fb2e23f652d2438804a9052873474dd4741e4e4e411704"
+    },
+    "assets/collision_meshes/Right arm 2-1.STL": {
+      "bytes": 20084,
+      "sha256": "c934439d68990bc76cbf18e1d791b54ae3c29786aef95b626d4daa6a604c15de"
+    },
+    "assets/collision_meshes/Right arm 2-2.STL": {
+      "bytes": 30084,
+      "sha256": "7cac2af173802820f239c52e59f1f2b0994af0d1415df3cdbf84f5e1a604dc55"
+    },
+    "assets/collision_meshes/Right arm roll.STL": {
+      "bytes": 18484,
+      "sha256": "bbc384f487848b12dc96031a917703c9183d60ecabf2aeea9bd23b1c3c73f2b3"
+    },
+    "assets/collision_meshes/Right ear 1-1.STL": {
+      "bytes": 30084,
+      "sha256": "ce81f0a4530266abf4e7c3a82523467bcef93eb4a8c2e60f9371ae0ed0ecadbb"
+    },
+    "assets/collision_meshes/Right ear 1-2.STL": {
+      "bytes": 60084,
+      "sha256": "cd0e269e6e971c91ace38643bd71008b00c6fb2e3484abdaf0f7839de6c5f0e4"
+    },
+    "assets/collision_meshes/Right ear 1-3.STL": {
+      "bytes": 45084,
+      "sha256": "b81c2221cdbc4dca7f56360f0c078ede09ed6460cb6a5c3ef6acb9610871b2c1"
+    },
+    "assets/collision_meshes/Right ear 2-1.STL": {
+      "bytes": 30084,
+      "sha256": "7c948e45a58d9b88f7e33ca78465fa512d25c968c285d6f731f0ff96c46d1c1b"
+    },
+    "assets/collision_meshes/Right ear 2-2.STL": {
+      "bytes": 60084,
+      "sha256": "24ec1a00005da6ea3e652789ba731ef4cad568ff93ebae358979c0a827aa36ed"
+    },
+    "assets/collision_meshes/Right ear roll.STL": {
+      "bytes": 20084,
+      "sha256": "287ed23ad6413b947a672eb8e19e855a8b377496a95008b5389a29cb99c1dcf4"
+    },
+    "assets/collision_meshes/base_link.STL": {
+      "bytes": 125084,
+      "sha256": "a0cc795f4bceb54d4cbca41dfb23c6d5318a907afa960d7ed3d7a9739464437e"
+    },
+    "assets/collision_meshes/neck 1-1.STL": {
+      "bytes": 25084,
+      "sha256": "0ccc1a44d8f9a10cea537d3a93295f5ff5201b6e1b4de395e19739aef923f2db"
+    },
+    "assets/collision_meshes/neck 1-2.STL": {
+      "bytes": 35084,
+      "sha256": "4e73227fd1ccc6e7f4d67c9f3c34f506d876ba61eb5f2f7c3eef073d8687acbb"
+    },
+    "assets/collision_meshes/neck 1-3.STL": {
+      "bytes": 125084,
+      "sha256": "b803a4100df615d76a7a9a6592a65026b5f78c4a9d60e7d3d8232227e136eadc"
+    },
+    "assets/collision_meshes/neck 2-1.STL": {
+      "bytes": 25084,
+      "sha256": "a9f5f2453689598fe89010966416ce3717f4b889d35efc262f6fbf3324ff3908"
+    },
+    "assets/collision_meshes/neck 2-2.STL": {
+      "bytes": 35084,
+      "sha256": "61a827757904095a1fb608f831f3ff8882a9197e0cbc344bd25843abf5432869"
+    },
+    "assets/collision_meshes/neck 3-1.STL": {
+      "bytes": 25084,
+      "sha256": "998527cc8b7739d3db5563677c62535eb0a37a30ea4b2a9d248607bbb2839f3c"
+    },
+    "assets/collision_meshes/neck 3-2.STL": {
+      "bytes": 35084,
+      "sha256": "e8391c3ccd5c78f752ca71897933685d927c47d6afc6c5e16e1364fd794dc9e0"
+    },
+    "assets/collision_meshes/neck yaw.STL": {
+      "bytes": 120084,
+      "sha256": "b9d6b3bc0ee1562ae375fe6df106f35ca7546ad48436154325879b8e0342c98c"
+    },
+    "assets/visual_meshes/Left arm 1-1.STL": {
+      "bytes": 129984,
+      "sha256": "6af53776dfe041ca1d2c82616569e9422abc726744ba35a70fc14d36fafaea42"
+    },
+    "assets/visual_meshes/Left arm 1-2.STL": {
+      "bytes": 337884,
+      "sha256": "d95cc26866809f7baa652c511eaf0b5859114bf7ea1a779421e800306148127a"
+    },
+    "assets/visual_meshes/Left arm 1-3.STL": {
+      "bytes": 40484,
+      "sha256": "0afd5b39d98d8c52bd4e5d4bf54f70bb9dd9fc8cb45ce0ec0325a24b9c800043"
+    },
+    "assets/visual_meshes/Left arm 2-1.STL": {
+      "bytes": 129984,
+      "sha256": "ff48fa0144d6e851b73411545bb4cfaabbe5c4f887373506761a0a0d90d8235f"
+    },
+    "assets/visual_meshes/Left arm 2-2.STL": {
+      "bytes": 337884,
+      "sha256": "b9526d6e4b69439a2302cdf961b64075fd60dfaf99754ae4e2cb31699593acce"
+    },
+    "assets/visual_meshes/Left arm roll.STL": {
+      "bytes": 18484,
+      "sha256": "92b6d4f0141bb8d9c3a976c7052d9573cae7335cd182257ed3772c8ca4309bd6"
+    },
+    "assets/visual_meshes/Left ear 1-1.STL": {
+      "bytes": 128184,
+      "sha256": "69f5df64dbe2332d7fa4d7431e833c097ec218be741fc45e6b132b92e09ad6a7"
+    },
+    "assets/visual_meshes/Left ear 1-2.STL": {
+      "bytes": 332684,
+      "sha256": "af12f9e1cb0a1622982e370f68e3a8e035748060cf0742c893aa668d5fb4517e"
+    },
+    "assets/visual_meshes/Left ear 1-3.STL": {
+      "bytes": 57884,
+      "sha256": "5786e5cccc971e0d66ce76162b7c7caccb11cf0211501a816bc8f1216f91af36"
+    },
+    "assets/visual_meshes/Left ear 2-1.STL": {
+      "bytes": 128184,
+      "sha256": "24b526933b230e3469eeb4571fe34d2f4d37767207b5568097278f5d90f79661"
+    },
+    "assets/visual_meshes/Left ear 2-2.STL": {
+      "bytes": 332684,
+      "sha256": "1f069975e33b930360c7e9014b873d07414abe78a097034f43bb6c8e1b7744a9"
+    },
+    "assets/visual_meshes/Left ear roll.STL": {
+      "bytes": 25484,
+      "sha256": "aa52879aacc2206e3ee22888e505b75db6d4c640a478684a24920bdb979ebbdd"
+    },
+    "assets/visual_meshes/Right arm 1-1.STL": {
+      "bytes": 129984,
+      "sha256": "9bada045b68eca154a73fd481b9b714b1ed033b023c52ef4eb4cd944bee57f15"
+    },
+    "assets/visual_meshes/Right arm 1-2.STL": {
+      "bytes": 337884,
+      "sha256": "8a96187b5aa7e84f4b5e226d7f0b4b018fb173df511bfa38979a42ff3def271f"
+    },
+    "assets/visual_meshes/Right arm 1-3.STL": {
+      "bytes": 40484,
+      "sha256": "e8757ea9ef0922177032b922664a58fc9419defa0f51a322a5b0128b3bbf6674"
+    },
+    "assets/visual_meshes/Right arm 2-1.STL": {
+      "bytes": 129984,
+      "sha256": "2289bc4d6625ab0f4f63967d862e961a7369c1e48eb268791558321979aac833"
+    },
+    "assets/visual_meshes/Right arm 2-2.STL": {
+      "bytes": 337884,
+      "sha256": "b6b992f87a06541547b133cd05d39dd4de82a613baa6a6e86f2323e5e7ba0514"
+    },
+    "assets/visual_meshes/Right arm roll.STL": {
+      "bytes": 18484,
+      "sha256": "35d724f90fa4a08488a842da4224ffef850f3013df6bf7a7a458d23c42dca01b"
+    },
+    "assets/visual_meshes/Right ear 1-1.STL": {
+      "bytes": 128184,
+      "sha256": "8da3da55745d066ff89e05b430a605adeb1c7149a53f7f01f9a42787cd2dd3cd"
+    },
+    "assets/visual_meshes/Right ear 1-2.STL": {
+      "bytes": 332684,
+      "sha256": "2fe2875f514836e6e400121706449d55c5bf00bfb0b33ff4fda1d9480d42ced7"
+    },
+    "assets/visual_meshes/Right ear 1-3.STL": {
+      "bytes": 57884,
+      "sha256": "77b119996f76ec088b8179698b9fbf237d89e576b2b2b92accb5e2f15f592035"
+    },
+    "assets/visual_meshes/Right ear 2-1.STL": {
+      "bytes": 128184,
+      "sha256": "ec6ff4e3d8e4318776cc1584d301f3897aa2a76f590604144c28479498c89e6a"
+    },
+    "assets/visual_meshes/Right ear 2-2.STL": {
+      "bytes": 332684,
+      "sha256": "a0fcf4e881d75fabeb43a658fdf0cee3b5da9f428b8a4a2b346538e8f34e7bca"
+    },
+    "assets/visual_meshes/Right ear roll.STL": {
+      "bytes": 25484,
+      "sha256": "6d40c6b6a0c93e26abd71523101e8a283e9986f36068ba165fc0392d25f25365"
+    },
+    "assets/visual_meshes/base_link.STL": {
+      "bytes": 375284,
+      "sha256": "e778d2d0481c226085715b49cbde4ca4b6ca4fc02813222eeb92bafd2ddb0810"
+    },
+    "assets/visual_meshes/neck 1-1.STL": {
+      "bytes": 119184,
+      "sha256": "039e19bed124bfe09dc75125923a969bd833e14fe51d3ecd5a9ae31ad1a2e745"
+    },
+    "assets/visual_meshes/neck 1-2.STL": {
+      "bytes": 253084,
+      "sha256": "a30d598a899172231d8224b096fbb3f418277c679c5b515cb9193d44492a5b6e"
+    },
+    "assets/visual_meshes/neck 1-3.STL": {
+      "bytes": 5329184,
+      "sha256": "da7b3373c93bc1b0cf4654629903008a6ea3feab6426d2f95cde3d395db6f97c"
+    },
+    "assets/visual_meshes/neck 2-1.STL": {
+      "bytes": 119184,
+      "sha256": "b3aa52abd6531d104f2d5b8c89056ea4df68c2644251248ea935e637a8ee0099"
+    },
+    "assets/visual_meshes/neck 2-2.STL": {
+      "bytes": 253084,
+      "sha256": "52d32e0b6709671d0870d3e0f0d880ac5285ba017e7f4828ef25644828ef6885"
+    },
+    "assets/visual_meshes/neck 3-1.STL": {
+      "bytes": 119184,
+      "sha256": "1cd4cb8c66fa6153b3008708590a448580af3095be5b6f83dbd815d703d1fd9f"
+    },
+    "assets/visual_meshes/neck 3-2.STL": {
+      "bytes": 253084,
+      "sha256": "13f53ce3fe8e9ce346373201a82c8777c6112fdea060eda0453db844e97b2eb3"
+    },
+    "assets/visual_meshes/neck yaw.STL": {
+      "bytes": 282384,
+      "sha256": "6f77501c22da8905b79890d300cdc5cc58dac16063124a726016797f4453894d"
+    },
+    "metadata/collision_manifest.json": {
+      "bytes": 98802,
+      "sha256": "cbc3761535751372aaf8672bbaf2cc4d32ce7b8dc4302d172bae84d5d8b115d1"
+    },
+    "metadata/mjcf_gravity_report.json": {
+      "bytes": 1196,
+      "sha256": "b6bb509758e0993ae979b03f1fb6a529fcee7bad2a0758c75c8d02c0d28cfe3a"
+    },
+    "metadata/mjcf_manifest.json": {
+      "bytes": 1093,
+      "sha256": "99162b8a92b2db1114bdc2521475b988edc17e223ba8be8e81607b59cdfc4e54"
+    },
+    "metadata/mjcf_sine_gravity_report.json": {
+      "bytes": 1441,
+      "sha256": "d299152a62735af79cc7e1d4bcc62ca66b0177ababbcf5c3e2158fe32defd104"
+    },
+    "metadata/mjcf_stationary_report.json": {
+      "bytes": 1201,
+      "sha256": "7220a5f0653a2fa3f0f0cede8ec7e6c60c0d8ab6281c3e5fc082abbbbad8eb0c"
+    },
+    "metadata/portable_mjcf_load_report.json": {
+      "bytes": 202,
+      "sha256": "d79b349d6a35720e672de03eaef69121a81f29ad68b0729e061ab6f7b4247e28"
+    },
+    "metadata/usd_portability_report.json": {
+      "bytes": 291,
+      "sha256": "fa9bb38b1b2b3636ec46e267e0b879ee2f61f4dbd66faf25329f5375fb3387b7"
+    },
+    "metadata/visual_manifest.json": {
+      "bytes": 5851,
+      "sha256": "4bced9c4e98d49236ff503e3c8263198b21d0118251f5e2c485fd22fa650eae1"
+    },
+    "models/complete_robot_closed_chain.usd": {
+      "bytes": 17951360,
+      "sha256": "f9a78ddb1156146341096e9a0a3f93ba2dff216ccd126acabcea15ad293c3380"
+    },
+    "models/complete_robot_closed_chain.xml": {
+      "bytes": 41801,
+      "sha256": "8771887a130284c31742f878da446724efa05d1a576c6d6af0d8474afe97f21e"
+    },
+    "models/complete_robot_closed_chain_calibrated_zero.usd": {
+      "bytes": 17948909,
+      "sha256": "61da9aeea6da64ead42f6b74b15a19fcb65963eefb4fe9069b8e0b51df637f22"
+    },
+    "models/complete_robot_closed_chain_rebased_zero.usd": {
+      "bytes": 17949720,
+      "sha256": "1f4cf0d55a5822938016289d721c5de49c5acebadacd8e5b6640114fa9a4550e"
+    },
+    "tools/update_package_manifest.py": {
+      "bytes": 1140,
+      "sha256": "e1487442845a09cb79dfa4b67857ea324215d14407b2e07242ebd9846d5fd7b2"
+    },
+    "tools/validate_mjcf.py": {
+      "bytes": 6716,
+      "sha256": "d3dc4745fea6a7ee5eaa24c3b24996bdc26a8c3e46ca4a2dc0d81176a0f988c1"
+    }
+  },
+  "visual_mesh_count": 33,
+  "collision_mesh_count": 33
+}

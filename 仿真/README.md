@@ -2,14 +2,15 @@
 
 本目录是独立的机器人输出测试仿真，用于检查 Agent 新加入的动作、表情和音频包是否能够完成整条输出链。它不执行识别算法、不选择动作；仅在显式启用 Agent `--physical-simulation` 时，通过独立ROS2 topic提供模型触摸点测试输入。
 
-仿真代码、URDF、8个STL网格、网页前端和Python后端均位于本目录，不引用旧 `Bangboo_Rule_Based_Agent-Head_with_sim`。相邻的 `../Agent` 通过ROS2和只读HTTP接口提供运行数据；`../动作集` 与同级 `../邦布面部表情Lottie动画` 只作为表情、音频和共享 Lottie 源码的只读资源，仿真不会向其中写入文件。
+网页前端、Python后端与闭链解算代码均位于本目录，不在运行时依赖旧工程或 `并联测试耳朵_urdf1`。Isaac Sim 在 maximal coordinates 中解算闭链并作为唯一机器人渲染器；网页只保留控制与轻量状态面板，不再接收或渲染 33 个刚体位姿。相邻的 `../Agent` 通过ROS2和只读HTTP接口提供运行数据；`../动作集` 与同级 `../邦布面部表情Lottie动画` 保持只读。
 
 ## 数据来源与页面表现
 
 | 内容 | 来源 | 页面表现 |
 |---|---|---|
-| 头部3电机 | ROS2 `/body_control/target` | 模型 pitch/roll/yaw |
-| 双耳4电机 | ROS2 `/ear_servo/target` | 左右耳 pitch/roll |
+| 头部3轴 | ROS2 `/bangboo/simulation/animation_trajectory` | 100 Hz 位置/速度/加速度轨迹，转换为新闭链 roll/pitch/yaw |
+| 双耳4轴 | ROS2 `/bangboo/simulation/animation_trajectory` | 100 Hz 轨迹映射为左右耳 roll/pitch 任务坐标 |
+| 双臂4轴 | 新构型任务空间接口 | 旧BVH无手臂轨迹时保持中位；可由新动作独立控制 |
 | 耳舵机实际位置 | ROS2 `/ear_servo/status` | OUTPUT内与Agent下发角度同图对比 |
 | 动态表情 | ROS2 `/esp32/display_command` | PNG 或逐帧 Lottie 面屏贴图和 OUTPUT 预览 |
 | 音频 | ROS2 `/esp32/speaker_command` | 主机扬声器播放；可选浏览器播放 |
@@ -20,11 +21,16 @@
 | 输出状态 | Agent `/api/v1/output` | BVH阶段、7轴目标、表情和音频路径 |
 | D线抚摸输入 | ROS2 `/bangboo/simulation/physical_input` | 10个模型热点；仅肚子含力度；六轴IMU固定为零 |
 
-只有使用 `--enable-hardware` 启动 Agent 时，四个ROS2输出话题才会发布。该参数同时允许真实硬件订阅者接收命令，因此联调前应确认机械空间和急停状态，或确保实体电机、耳朵及ESP32接收节点未连接。
+仿真专用轨迹话题在 `output.simulation_trajectory_enabled=true` 时可独立发布，不会解除硬件安全门。只有使用 `--enable-hardware` 启动 Agent 时，实机 body/ears/display/speaker 输出话题才会发布。该参数同时允许真实硬件订阅者接收命令，因此联调前应确认机械空间和急停状态，或确保实体电机、耳朵及ESP32接收节点未连接。
 
 ## 目录组成
 
 - `src/simulation_server.py`：四个ROS2输出topic与耳舵机状态topic订阅、D线触摸topic发布、Agent只读API代理、MJPEG共享缓存、表情/音频校验和结束接口。
+- `src/closed_chain_command.py`：将原有7轴BVH目标适配为新构型的完整任务空间命令。
+- `isaac/kinematics/closed_chain_kinematics.py`：从 `并联测试耳朵_urdf1` 迁入的五杆与3-RRS非线性解算库。
+- `isaac/task_space_control.py`：连续装配支路、任务限速和12主动铰链目标生成。
+- `isaac/trajectory_buffer.py`：对 100 Hz 任务轨迹做 25 ms 延时 Hermite 插值，丢包时最多外推 30 ms。
+- `isaac/closed_chain_ros_bridge.py`：将插值后的任务空间动画写入USD DriveAPI，监测闭合误差，并仅向网页输出低频控制器状态。
 - `src/main.js`：五个监控面板、3D触摸热点、50 Hz 状态轮询、视频流、浏览器音频和结束按钮。
 - `src/expression-display.js`：兼容 PNG 的 Lottie Canvas 加载、逐帧定位和预览渲染。
 - `src/face-display.js`：将 PNG 或 Lottie Canvas 同步到机器人面屏的 Three.js CanvasTexture。
@@ -60,6 +66,21 @@ cd /home/zero/桌面/bangboo_sitting_sp/仿真
 ROS_DOMAIN_ID=77 ./start.sh
 ```
 
+终端三启动 Isaac Sim 闭链解算桥与原生 Viewer（根目录 `./start_all.sh`会自动启动）：
+
+```bash
+cd /home/mytheo/project/Sitting_Bangboo_Agent/仿真
+./isaac/start_closed_chain_bridge.sh --zero-gravity
+```
+
+Agent 以 100 Hz 通过 ROS2 发布完整 q/v/a，Web 服务以 60 Hz 将任务轨迹发送至本机 UDP `8893`。Isaac 使用 25 ms Hermite 插值驱动闭链，并仅以 2 Hz 向 UDP `8892` 返回轻量控制器状态（`links={}`）。这两个端口默认仅绑定/target `127.0.0.1`。
+
+Isaac Sim Viewer 现在是机器人的主显示界面，启动后会自动将相机对准完整机器人，并在 `/World/BangbooGround` 渲染一块 20 × 20 米的碰撞网格地面；地面高度固定为 `z=-0.035 m`，与当前闭链模型保持安全间隙。网页继续保留动作、决策、触摸和输出遥测。无图形会话时会自动回退为 headless；也可显式设置：
+
+```bash
+BANGBOO_ISAAC_HEADLESS=1 ./start_all.sh
+```
+
 默认页面为 <http://127.0.0.1:8890>。启动脚本会自动加载ROS Jazzy、打开浏览器，并使用系统 `gst-play-1.0` 播放Agent下发的MP3。
 启动脚本固定使用 `/usr/bin/python3`，避免 Conda Python 与 ROS Jazzy 的 `rclpy`
 二进制版本不一致。
@@ -93,6 +114,10 @@ B线、C线、D线、DECISION、OUTPUT五个监控窗都可以独立缩小和恢
 - **D线**：左右侧脸、头顶、左右后脑勺、肚子、左右屁股和左右手，共10个按钮及同位置3D热点。仅肚子使用0–1力度滑杆；其他位置仅提供区域与持续时间。按住期间每100毫秒发送心跳，后端超过0.5秒未收到时自动释放。`M3U0I0E0` 中，左右后脑勺和左右屁股播放后摸变体，其他触摸点播放前摸变体。
 - **DECISION**：显示B/C/D与身份判定证据、感知序号、M判定原因、身份友好度调制、E/U/I数值及分维度氛围/事件来源、本帧刺激、候选动作和最终动作；不重复显示视频。
 - **OUTPUT**：显示7电机输出、动作播放阶段、动态表情和音频状态；可切换左右耳 pitch/roll，在12秒滚动时间轴上叠加Agent下发角度与舵机实际角度。
+- **手动动作**：从 Isaac 模型面板选择动作并点击“播放 / 重播”即可进入持久手动模式。循环动作会持续循环，单次动作会保持末帧；再次播放同一动作会从头重播。只有选择另一个动作或点击“恢复自动”才退出当前手动动作。`COMMAND_STOP` 与 `SAFETY_OVERRIDE` 始终拥有更高优先级。
+- **机构归零**：点击“机构归零”后，网页服务持续向 Isaac 发送全零任务空间轨迹，忽略 Agent 动画和 idle overlay。选择动作或点击“恢复自动”会先释放归零覆盖。颈部零位以 `neck 1-3.STL` 与 `neck yaw.STL` 共用的面积最大安装面为几何标准，由 RSS 三支链主动找平平台，yaw 子件与平台保持零相对旋转。页面状态栏会同时显示 `RSS面倾角` 和 `Yaw面倾角`。
+- **耳片语义零位**：左右耳分别以 `Left/Right ear 1-3.STL` 面积最大平面内的视觉主长轴为基准。`roll=0°, pitch=0°` 时两个耳片的长轴均对齐世界 Z 轴，因而真正直立且所在平面与地面垂直；校准仅在五杆 IK 内部转换为非零主动关节角，Agent、ROS、动作资产和页中的 roll/pitch 数值不变。
+- **USD 机械零位**：默认加载 `complete_robot_closed_chain_rebased_zero.usd`，已将上述理想姿态烘焙为 33 个刚体的默认变换，并将 12 个主动关节在该姿态下重定义为 `0°`。每个关节保留求解器零偏元数据，桥接器自动换算；方案一回退文件为 `complete_robot_closed_chain_calibrated_zero.usd`。
 
 OUTPUT中的“网页声音”默认关闭，需用户点击开启，以符合浏览器自动播放限制。主机声音和网页声音可以同时启用，联调时避免造成重复播放。
 
@@ -127,7 +152,7 @@ B线画面在 Agent 中完成处理，仿真只转发，不会再次打开摄像
 
 ## 资源与安全边界
 
-PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作集` 或其同级共享根目录 `../邦布面部表情Lottie动画`；其他路径、符号链接越界、错误扩展名和不存在的文件都会被拒绝。Lottie 仍只接受自包含 JSON：后端会校验大小、画布、帧率、`ip/op`、命令绝对帧和图层，并拒绝引用外部图片的动画；`.lottie`/dotLottie 容器不在当前协议范围内。资源 HTTP 响应使用固定 MIME 和 `nosniff`。网页仅发布范围固定的仿真D线触觉状态，不能选择动作、写入决策或触发安全状态，所有反应仍经过 Agent 的 M3 决策与输出链路。
+PNG 和 MP3 路径必须位于 `../动作集`。Lottie JSON 可位于 `../动作集` 或其同级共享根目录 `../邦布面部表情Lottie动画`；其他路径、符号链接越界、错误扩展名和不存在的文件都会被拒绝。Lottie 仍只接受自包含 JSON：后端会校验大小、画布、帧率、`ip/op`、命令绝对帧和图层，并拒绝引用外部图片的动画；`.lottie`/dotLottie 容器不在当前协议范围内。资源 HTTP 响应使用固定 MIME 和 `nosniff`。网页只允许发布范围固定的仿真D线触觉状态，以及从 Agent 动作目录返回的合法动作代码；它不能写入决策或触发安全状态。手动动作通过 `/api/action-override` 转发到 Agent，所有动作仍经过同一运动学、限幅与安全输出链路。
 
 浏览器将触摸操作POST到本仿真服务的 `/api/touch-input`，再由后端发布固定 `schema_version=1` 的ROS2 JSON包。该接口不是Agent的 `8878` 只读API。结束仿真时会先发布释放状态。
 

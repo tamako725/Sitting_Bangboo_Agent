@@ -1,0 +1,41 @@
+{
+  "mjcf": "/home/mytheo/project/并联测试耳朵_urdf1/generated/坐姿布-完整机器人_closed_chain.xml",
+  "mujoco_version": "3.11.0",
+  "mode": "sine",
+  "duration_s": 1.9999999999998905,
+  "steps": 2000,
+  "gravity_m_s2": 9.81,
+  "driven_joints": [
+    "Left_arm_1_1",
+    "Left_arm_2_1",
+    "Right_arm_1_1",
+    "Right_arm_2_1",
+    "neck_1_1",
+    "neck_2_1",
+    "neck_3_1",
+    "neck_yaw",
+    "Left_ear_1_1",
+    "Left_ear_2_1",
+    "Right_ear_1_1",
+    "Right_ear_2_1"
+  ],
+  "finite": true,
+  "warning_count": 0,
+  "peak_closure_error_m": 3.395093431302348e-05,
+  "peak_closure_error_by_name_m": {
+    "Left_arm_1_1_to_1_2_Spherical": 1.0197880511322492e-05,
+    "Left_arm_2_1_to_2_2_Spherical": 1.4771339808014702e-05,
+    "Right_arm_1_1_to_1_2_Spherical": 1.0197878550807432e-05,
+    "Right_arm_2_1_to_2_2_Spherical": 1.4771343569908239e-05,
+    "Left_ear_1_1_to_1_2_Spherical": 1.5154314218303416e-05,
+    "Left_ear_2_1_to_2_2_Spherical": 9.606257463581946e-06,
+    "Right_ear_1_1_to_1_2_Spherical": 1.1389439440423173e-05,
+    "Right_ear_2_1_to_2_2_Spherical": 1.0843404930359859e-05,
+    "neck_2_2_to_neck_1_3_Spherical": 2.8044466523724892e-05,
+    "neck_3_2_to_neck_1_3_Spherical": 3.395093431302348e-05
+  },
+  "max_body_displacement_m": 0.011280291988606986,
+  "max_driven_joint_displacement_rad": 0.1774921880675304,
+  "max_linear_speed_m_s": 0.14668290777470572,
+  "max_angular_speed_rad_s": 1.921167648183385
+}

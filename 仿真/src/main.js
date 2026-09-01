@@ -1,34 +1,20 @@
-import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import URDFLoader from 'urdf-loader';
 import { ExpressionDisplay } from './expression-display.js';
-import { FaceDisplay } from './face-display.js';
-import { FaceTargetOverlay } from './face-target-overlay.js';
+import { ActionSelectionDraft } from './action-selection.js';
 import './styles.css';
 
 const JOINTS = ['pitch_link', 'roll_link', 'yaw_link', 'leftear_pitch_link', 'leftear_roll_link', 'rightear_pitch_link', 'rightear_roll_link'];
-const URDF_JOINTS = Object.freeze({
-  pitch_link: 'neck_pitch_1',
-  roll_link: 'neck_row_2',
-  yaw_link: 'neck_yaw_3',
-  leftear_pitch_link: 'ear_left_pitch_7',
-  leftear_roll_link: 'ear_left_row_6',
-  rightear_pitch_link: 'ear_right_pitch4',
-  rightear_roll_link: 'ear_right_row_5',
-});
 const LABELS = ['头俯仰', '头横滚', '头偏航', '左耳俯仰', '左耳横滚', '右耳俯仰', '右耳横滚'];
-const MODEL_GROUND_Y = -0.193;
 const TOUCH_AREA_INFO = {
-  cheek_left: { label: '左侧脸', link: 'neck_yaw_3', position: [-0.105, 0.040, 0.030], scale: [0.012, 0.020, 0.029] },
-  cheek_right: { label: '右侧脸', link: 'neck_yaw_3', position: [0.105, 0.040, 0.030], scale: [0.012, 0.020, 0.029] },
-  head_top: { label: '头顶', link: 'neck_yaw_3', position: [0, 0, 0.120], scale: [0.034, 0.034, 0.011] },
-  head_back_left: { label: '左后脑勺', link: 'neck_yaw_3', position: [-0.030, -0.105, 0.035], scale: [0.020, 0.011, 0.035] },
-  head_back_right: { label: '右后脑勺', link: 'neck_yaw_3', position: [0.030, -0.105, 0.035], scale: [0.020, 0.011, 0.035] },
-  belly: { label: '肚子', force: true, link: 'base_link', position: [0, 0.130, -0.070], scale: [0.055, 0.010, 0.044] },
-  butt_left: { label: '左屁股', link: 'base_link', position: [-0.055, -0.125, -0.110], scale: [0.033, 0.010, 0.026] },
-  butt_right: { label: '右屁股', link: 'base_link', position: [0.055, -0.125, -0.110], scale: [0.033, 0.010, 0.026] },
-  hand_left: { label: '左手', link: 'base_link', position: [-0.190, 0, -0.060], scale: [0.011, 0.029, 0.038] },
-  hand_right: { label: '右手', link: 'base_link', position: [0.190, 0, -0.060], scale: [0.011, 0.029, 0.038] },
+  cheek_left: { label: '左侧脸' },
+  cheek_right: { label: '右侧脸' },
+  head_top: { label: '头顶' },
+  head_back_left: { label: '左后脑勺' },
+  head_back_right: { label: '右后脑勺' },
+  belly: { label: '肚子', force: true },
+  butt_left: { label: '左屁股' },
+  butt_right: { label: '右屁股' },
+  hand_left: { label: '左手' },
+  hand_right: { label: '右手' },
 };
 const FORCE_TOUCH_AREAS = new Set(Object.entries(TOUCH_AREA_INFO).filter(([, info]) => info.force).map(([area]) => area));
 const touchAreaLabel = (area) => TOUCH_AREA_INFO[area]?.label ?? (area === 'none' ? '无' : String(area ?? '—'));
@@ -63,173 +49,94 @@ const M_REASON_LABELS = {
   "无信号(默认兜底)": "当前没有有效交互信号，进入默认待机",
   M2: "检测到非接触互动信号",
 };
-const STATE_POLL_INTERVAL_MS = 20;
+const STATE_POLL_INTERVAL_MS = 100;
 const EAR_AXES = {
   left_roll: '左耳横滚',
   left_pitch: '左耳俯仰',
   right_roll: '右耳横滚',
   right_pitch: '右耳俯仰',
 };
+const WORKSPACE_MECHANISMS = {
+  'Left arm': '左臂', 'Right arm': '右臂',
+  'Left ear': '左耳', 'Right ear': '右耳', neck: '脖子',
+};
+const WORKSPACE_AXES = { roll: '横滚', pitch: '俯仰', yaw: '偏航', z: '升降' };
 let expressionDisplay = null;
 
-class Viewer {
-  constructor() {
-    this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x081116);
-    this.camera = new THREE.PerspectiveCamera(40, 1, 0.01, 20);
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.robot = null;
-    this.face = null;
-    this.faceTargetOverlay = new FaceTargetOverlay();
-    this.targets = new Float64Array(7);
-    this.current = new Float64Array(7);
-    this.touchHotspots = [];
-    this.raycaster = new THREE.Raycaster();
-    this.pointer = new THREE.Vector2();
-    this.lastTime = performance.now();
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.4));
-    $('viewport').append(this.renderer.domElement);
-    this.camera.position.set(0.50, 0.28, -0.72);
-    this.controls.target.set(0, 0.07, 0);
-    this.controls.enableDamping = true;
-    this.scene.add(new THREE.HemisphereLight(0xe6f7ff, 0x1b2830, 2.5));
-    const key = new THREE.DirectionalLight(0xffffff, 2.8);
-    key.position.set(0.6, 0.8, 0.5);
-    const grid = new THREE.GridHelper(1.2, 24, 0x33515d, 0x17262d);
-    grid.position.y = MODEL_GROUND_Y;
-    this.scene.add(key, grid);
-    new ResizeObserver(() => this.resize()).observe($('viewport'));
-    this.animate();
-  }
+function workspaceValue(value, unit) {
+  return unit === 'm'
+    ? `${(Number(value) * 1000).toFixed(1)} mm`
+    : `${(Number(value) * 180 / Math.PI).toFixed(1)}°`;
+}
 
-  load() {
-    return new Promise((resolve, reject) => {
-      new URDFLoader().load('/model/small_head_ear.urdf', (robot) => {
-        robot.rotation.x = -Math.PI / 2;
-        this.robot = robot;
-        this.face = new FaceDisplay(robot);
-        this.faceTargetOverlay.attach(robot);
-        expressionDisplay?.refreshFace();
-        this.scene.add(robot);
-        this.addTouchHotspots();
-        this.installTouchInteraction();
-        $('model-status').textContent = '模型就绪 · 红色=位置/时间 · 橙色=含力度';
-        resolve();
-      }, undefined, reject);
-    });
-  }
-
-  addTouchHotspots() {
-    const geometry = new THREE.SphereGeometry(1, 24, 16);
-    Object.entries(TOUCH_AREA_INFO).forEach(([area, info]) => {
-      const parent = this.robot.links?.[info.link] ?? this.robot.getObjectByName(info.link);
-      if (!parent) return;
-      const color = info.force ? 0xffa34f : 0xff497f;
-      const marker = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-        color, transparent: true, opacity: 0.34, depthWrite: false,
-      }));
-      marker.name = `touch_hotspot_${area}`;
-      marker.position.set(...info.position);
-      marker.scale.set(...info.scale);
-      marker.renderOrder = 20;
-      marker.userData.touchArea = area;
-      marker.userData.baseColor = color;
-      const outline = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-        color, transparent: true, opacity: 0.9, wireframe: true, depthWrite: false,
-      }));
-      marker.add(outline);
-      parent.add(marker);
-      this.touchHotspots.push(marker);
-    });
-  }
-
-  hotspotAt(event) {
-    const bounds = this.renderer.domElement.getBoundingClientRect();
-    this.pointer.set(
-      ((event.clientX - bounds.left) / bounds.width) * 2 - 1,
-      -((event.clientY - bounds.top) / bounds.height) * 2 + 1,
+function renderIsaacWorkspace(controller) {
+  const workspace = controller.workspace ?? {};
+  const clipping = controller.clipping ?? {};
+  const ranges = Array.isArray(workspace.ranges) ? workspace.ranges : [];
+  const grouped = new Map();
+  ranges.forEach((item) => {
+    if (!grouped.has(item.mechanism)) grouped.set(item.mechanism, []);
+    grouped.get(item.mechanism).push(
+      `${WORKSPACE_AXES[item.axis] ?? item.axis} ${workspaceValue(item.minimum, item.unit)} ~ ${workspaceValue(item.maximum, item.unit)}`,
     );
-    this.raycaster.setFromCamera(this.pointer, this.camera);
-    return this.raycaster.intersectObjects(this.touchHotspots, false)[0]?.object ?? null;
-  }
+  });
+  const rangeRoot = $('workspace-ranges');
+  rangeRoot.replaceChildren(...[...grouped].map(([mechanism, items]) => {
+    const row = document.createElement('div');
+    row.className = 'workspace-range-row';
+    const label = document.createElement('strong');
+    label.textContent = WORKSPACE_MECHANISMS[mechanism] ?? mechanism;
+    const value = document.createElement('span');
+    value.textContent = items.join(' · ');
+    row.append(label, value);
+    return row;
+  }));
+  if (!ranges.length) rangeRoot.textContent = '等待 Isaac 工作空间数据';
 
-  installTouchInteraction() {
-    const canvas = this.renderer.domElement;
-    canvas.addEventListener('pointermove', (event) => {
-      const marker = this.hotspotAt(event);
-      canvas.style.cursor = marker ? 'pointer' : 'grab';
-      $('touch-model-hint').textContent = marker
-        ? `模型触摸点：${touchAreaLabel(marker.userData.touchArea)}${FORCE_TOUCH_AREAS.has(marker.userData.touchArea) ? ' · 支持力度' : ''}`
-        : '旋转模型查看并按住彩色触摸点';
-    });
-    canvas.addEventListener('pointerdown', (event) => {
-      const marker = this.hotspotAt(event);
-      if (!marker) return;
-      event.preventDefault();
-      event.stopPropagation();
-      this.controls.enabled = false;
-      canvas.setPointerCapture?.(event.pointerId);
-      startTouch(marker.userData.touchArea, null, event.pointerId);
-    }, true);
-    const release = () => { this.controls.enabled = true; stopTouch(); };
-    canvas.addEventListener('pointerup', release, true);
-    canvas.addEventListener('pointercancel', release, true);
+  const events = Array.isArray(clipping.events) ? clipping.events : [];
+  const alert = $('workspace-clip-alert');
+  if (!clipping.active || !events.length) {
+    alert.textContent = '动画未发生工作空间裁切';
+    alert.className = 'workspace-clip-alert ok';
+    return;
   }
-
-  setActiveTouch(area) {
-    this.touchHotspots.forEach((marker) => {
-      const active = marker.userData.touchArea === area;
-      marker.material.opacity = active ? 0.82 : 0.34;
-      marker.material.color.setHex(active ? 0xffffff : marker.userData.baseColor);
-    });
-  }
-
-  setTargets(values) {
-    if (Array.isArray(values) && values.length === 7) this.targets.set(values.map(Number));
-  }
-
-  setFaceTarget(observation, tracking) {
-    this.faceTargetOverlay.observe(observation, tracking);
-  }
-
-  resize() {
-    const host = $('viewport');
-    const width = Math.max(1, host.clientWidth);
-    const height = Math.max(1, host.clientHeight);
-    this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
-    this.renderer.setSize(width, height, false);
-  }
-
-  animate(now = performance.now()) {
-    requestAnimationFrame((time) => this.animate(time));
-    const dt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
-    this.lastTime = now;
-    const blend = 1 - Math.exp(-dt / 0.045);
-    if (this.robot) JOINTS.forEach((name, index) => {
-      this.current[index] += (this.targets[index] - this.current[index]) * blend;
-      this.robot.setJointValue(URDF_JOINTS[name], this.current[index]);
-    });
-    this.faceTargetOverlay.animate(now, dt);
-    this.controls.update();
-    this.renderer.render(this.scene, this.camera);
-  }
+  const context = [clipping.action, clipping.phase, clipping.frame == null ? null : `#${clipping.frame}`]
+    .filter(Boolean).join(' / ');
+  const changes = events.map((event) => (
+    `${WORKSPACE_MECHANISMS[event.mechanism] ?? event.mechanism}${WORKSPACE_AXES[event.axis] ?? event.axis} `
+    + `${workspaceValue(event.requested, event.unit)} → ${workspaceValue(event.applied, event.unit)}`
+  )).join('；');
+  alert.textContent = `已裁切${context ? ` ${context}：` : '：'}${changes}`;
+  alert.className = 'workspace-clip-alert bad';
 }
 
-let viewer;
-try {
-  viewer = new Viewer();
-} catch (error) {
-  console.error('3D renderer unavailable', error);
-  viewer = {
-    face: null,
-    setTargets() {},
-    setFaceTarget() {},
-    load() { return Promise.reject(error); },
-  };
+function renderIsaacStatus(robotState) {
+  const controller = robotState?.controller ?? {};
+  renderIsaacWorkspace(controller);
+  const neutral = Boolean(robotState?.task_command?.neutral_override);
+  const closureMillimeters = Number(controller.closure_m) * 1000;
+  const rssFaceTiltDegrees = Number(controller.rss_platform_face_tilt_deg);
+  const yawFaceTiltDegrees = Number(controller.yaw_face_tilt_deg);
+  if (controller.error) {
+    $('model-status').textContent = `Isaac IK 拒绝：${controller.error}`;
+    return;
+  }
+  if (robotState?.fresh) {
+    const closure = Number.isFinite(closureMillimeters)
+      ? ` · 闭链 ${closureMillimeters.toFixed(4)} mm`
+      : '';
+    const yawFaceTilt = Number.isFinite(yawFaceTiltDegrees)
+      ? ` · Yaw面倾角 ${yawFaceTiltDegrees.toFixed(3)}°`
+      : '';
+    const rssFaceTilt = Number.isFinite(rssFaceTiltDegrees)
+      ? ` · RSS面倾角 ${rssFaceTiltDegrees.toFixed(3)}°`
+      : '';
+    const mode = neutral ? '机构归零保持' : '高频轨迹';
+    $('model-status').textContent = `Isaac Sim Viewer 实时 · ${mode}${closure}${rssFaceTilt}${yawFaceTilt}`;
+    return;
+  }
+  $('model-status').textContent = '等待 Isaac Sim Viewer 状态';
 }
-
 class EarTrackingChart {
   constructor(canvas) {
     this.canvas = canvas;
@@ -447,7 +354,7 @@ let expressionRenderError = null;
 expressionDisplay = new ExpressionDisplay({
   image: $('expression-image'),
   lottieContainer: $('expression-lottie'),
-  faceProvider: () => viewer.face,
+  faceProvider: () => null,
   onError: (error) => { expressionRenderError = error.message; },
   onReady: () => { expressionRenderError = null; },
 });
@@ -466,6 +373,11 @@ let visionReconnectDelayMs = 500;
 let activeTouchArea = null;
 let activeTouchForce = 0;
 let touchHeartbeatTimer = null;
+let actionCatalogLoaded = false;
+let actionRequestInFlight = false;
+let neutralRequestInFlight = false;
+let pendingActionCommand = null;
+const actionSelectionDraft = new ActionSelectionDraft();
 
 const panelStateKey = 'bangboo-simulation-panels-v1';
 let savedPanels = {};
@@ -498,6 +410,122 @@ function setStatus(element, text, kind = 'ok') {
   element.textContent = text;
   element.className = `${element.classList.contains('status-pill') ? 'status-pill' : 'mini-status'} ${kind}`;
 }
+
+function setActionControlStatus(text, kind = 'waiting') {
+  const element = $('action-control-status');
+  element.textContent = text;
+  element.className = kind;
+}
+
+function updateActionControlDisabled() {
+  const busy = actionRequestInFlight || neutralRequestInFlight || pendingActionCommand !== null;
+  $('action-select').disabled = busy || !actionCatalogLoaded;
+  $('play-selected-action').disabled = busy || !actionCatalogLoaded;
+  $('hold-neutral').disabled = busy;
+  $('restore-automatic').disabled = busy;
+}
+
+async function loadActions() {
+  try {
+    const response = await fetch('/api/actions', { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const payload = await response.json();
+    const actions = Object.entries(payload.actions ?? {})
+      .filter(([, details]) => details?.playable)
+      .sort(([left], [right]) => left.localeCompare(right));
+    if (!actions.length) throw new Error('没有可播放动作');
+    const select = $('action-select');
+    select.replaceChildren();
+    for (const [code, details] of actions) {
+      const option = document.createElement('option');
+      option.value = code;
+      option.textContent = details.name ? `${code} · ${details.name}` : code;
+      select.append(option);
+    }
+    actionCatalogLoaded = true;
+    setActionControlStatus(`已加载 ${actions.length} 个动作 · 自动模式`, 'ok');
+  } catch (error) {
+    actionCatalogLoaded = false;
+    setActionControlStatus(`动作库读取失败：${error.message}`, 'bad');
+  }
+  updateActionControlDisabled();
+}
+
+async function sendActionOverride(actionCode) {
+  actionRequestInFlight = true;
+  if (actionCode == null) actionSelectionDraft.clear();
+  else actionSelectionDraft.choose(actionCode);
+  pendingActionCommand = {
+    mode: actionCode == null ? 'automatic' : 'manual',
+    actionCode,
+    expiresAt: performance.now() + 4000,
+  };
+  updateActionControlDisabled();
+  setActionControlStatus(
+    actionCode == null ? '正在恢复自动决策…' : `正在切换到 ${actionCode}…`,
+    'waiting',
+  );
+  try {
+    const response = await fetch('/api/action-override', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action_code: actionCode }),
+      cache: 'no-store',
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error ?? `HTTP ${response.status}`);
+  } catch (error) {
+    pendingActionCommand = null;
+    actionSelectionDraft.clear();
+    setActionControlStatus(`动作切换失败：${error.message}`, 'bad');
+  } finally {
+    actionRequestInFlight = false;
+    updateActionControlDisabled();
+  }
+}
+
+$('action-select').addEventListener('change', () => {
+  const actionCode = $('action-select').value;
+  if (!actionCode) return;
+  actionSelectionDraft.choose(actionCode);
+  setActionControlStatus(`已选择 ${actionCode} · 点击播放/重播以切换`, 'waiting');
+});
+
+async function sendNeutralOverride(active) {
+  neutralRequestInFlight = true;
+  updateActionControlDisabled();
+  setActionControlStatus(active ? '正在将机构移动到校准零位…' : '正在释放机构归零…', 'waiting');
+  try {
+    const response = await fetch('/api/isaac-neutral', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active }),
+      cache: 'no-store',
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error ?? `HTTP ${response.status}`);
+    return true;
+  } catch (error) {
+    setActionControlStatus(`机构归零失败：${error.message}`, 'bad');
+    return false;
+  } finally {
+    neutralRequestInFlight = false;
+    updateActionControlDisabled();
+  }
+}
+
+$('play-selected-action').addEventListener('click', async () => {
+  const actionCode = $('action-select').value;
+  if (actionCode && await sendNeutralOverride(false)) void sendActionOverride(actionCode);
+});
+
+$('hold-neutral').addEventListener('click', () => {
+  void sendNeutralOverride(true);
+});
+
+$('restore-automatic').addEventListener('click', async () => {
+  if (await sendNeutralOverride(false)) void sendActionOverride(null);
+});
 
 function identityPresentation(identity = {}) {
   const status = shown(identity.status, "unknown");
@@ -584,7 +612,6 @@ function renderTouch(simulationTouch, perception) {
   const touch = physical.touch_state ?? {};
   const meta = physical.meta ?? {};
   const active = Boolean(simulationTouch?.active);
-  viewer.setActiveTouch?.(active ? simulationTouch.area : 'none');
   $('touch-active').textContent = active ? `正在抚摸${touchAreaLabel(simulationTouch.area)}` : '未触摸';
   $('touch-duration').textContent = `${simulationTouch?.duration_ms ?? 0} ms`;
   $('touch-agent-force').textContent = fixed(touch.force, 2);
@@ -770,18 +797,46 @@ function renderMedia(state) {
   }
 }
 
+function renderActionControl(output, robotState) {
+  const neutral = Boolean(robotState?.task_command?.neutral_override);
+  const manual = output.control_mode === 'manual' && Boolean(output.manual_action);
+  if (pendingActionCommand) {
+    const applied = pendingActionCommand.mode === 'manual'
+      ? manual && output.manual_action === pendingActionCommand.actionCode
+      : !manual;
+    if (applied) {
+      pendingActionCommand = null;
+      actionSelectionDraft.clear();
+      updateActionControlDisabled();
+    }
+    else if (performance.now() < pendingActionCommand.expiresAt) return;
+    else {
+      pendingActionCommand = null;
+      actionSelectionDraft.clear();
+      updateActionControlDisabled();
+    }
+  }
+  if (manual && actionCatalogLoaded) {
+    const displayedAction = actionSelectionDraft.displayedValue(output.manual_action);
+    const option = [...$('action-select').options]
+      .find((candidate) => candidate.value === displayedAction);
+    if (option) $('action-select').value = displayedAction;
+  }
+  if (neutral) {
+    setActionControlStatus('机构归零 · RSS 平台保持水平', 'ok');
+  } else if (manual) {
+    setActionControlStatus(`手动模式 · ${output.manual_action} · 再次播放可重播`, 'ok');
+  } else if (actionCatalogLoaded) {
+    setActionControlStatus('自动模式 · 跟随 Agent 决策', 'waiting');
+  }
+}
+
 function render(state) {
-  viewer.setTargets(state.targets);
+  renderIsaacStatus(state.robot_state);
   (state.targets ?? []).forEach((value, index) => { const el = $(`joint-${index}`); if (el) el.textContent = `${(value * 180 / Math.PI).toFixed(1)}°`; });
   const agent = state.agent ?? {};
   const output = agent.output ?? {};
-  const visionLine = agent.perception?.lines?.B;
-  viewer.setFaceTarget(
-    visionLine?.available && !visionLine?.stale
-      ? visionLine.data?.face_target_screen
-      : null,
-    output.face_tracking,
-  );
+  renderActionControl(output, state.robot_state);
   renderVision(agent.perception);
   renderSpeech(agent.perception);
   renderTouch(state.touch_input, agent.perception);
@@ -794,7 +849,8 @@ function render(state) {
   const variation = environmentMotion?.active
     ? ` · 环境变体 ${environmentMotion.mirrored ? '镜像' : '原向'} ×${Number(environmentMotion.yaw_scale ?? 1).toFixed(2)} #${shown(environmentMotion.instance_id)}`
     : '';
-  $('active-motion').textContent = `动作：${shown(output.active_action)} · ${shown(output.phase)} · 帧 ${shown(output.frame)}${variation} · 目标 ${targetSource}`;
+  const controlMode = output.control_mode === 'manual' ? ' · 手动覆盖' : '';
+  $('active-motion').textContent = `动作：${shown(output.active_action)} · ${shown(output.phase)} · 帧 ${shown(output.frame)}${variation}${controlMode} · 目标 ${targetSource}`;
   const essential = ['body', 'ears', 'display', 'speaker'];
   const fresh = essential.some((name) => state.channels?.[name]?.fresh);
   setStatus($('connection-status'), fresh ? 'ROS2 输出实时' : agent.error ? '等待 Agent' : '等待 ROS2 输出', fresh ? 'ok' : 'waiting');
@@ -940,7 +996,7 @@ $('end-simulation').addEventListener('click', async () => {
   $('stopped-overlay').hidden = false;
 });
 
-viewer.load().catch((error) => { $('model-status').textContent = `模型加载失败：${error.message}`; });
 pollState();
 pollEarHistory();
 connectVisionStream();
+void loadActions();

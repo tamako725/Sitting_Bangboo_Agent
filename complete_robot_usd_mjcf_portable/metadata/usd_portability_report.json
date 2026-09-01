@@ -1,0 +1,10 @@
+{
+  "usd": "/tmp/complete_robot_bundle__pvjz4xx/complete_robot_usd_mjcf_portable/models/complete_robot_closed_chain.usd",
+  "opened": true,
+  "rigid_bodies": 33,
+  "mechanism_joints": 42,
+  "external_layers": [],
+  "computed_assets": [],
+  "unresolved_paths": [],
+  "asset_attributes": []
+}

@@ -52,6 +52,7 @@ class Supervisor:
         self.relationship_queue = self.context.Queue(maxsize=256)
         self.profile_result_queue = self.context.Queue(maxsize=1)
         self.ear_target_queue = self.context.Queue(maxsize=1)
+        self.action_command_queue = self.context.Queue(maxsize=1)
         self.specs = [
             ProcessSpec(
                 "user-profile-service",
@@ -80,12 +81,13 @@ class Supervisor:
             ProcessSpec("ear-output", ear_output_worker,
                         (config, self.ear_target_queue, self.stop_event)),
             ProcessSpec("physical-output", output_worker,
-                        (config, self.ear_target_queue, self.stop_event)),
+                        (config, self.ear_target_queue, self.action_command_queue,
+                         self.stop_event)),
         ]
         if config["api"]["enabled"]:
             self.specs.append(ProcessSpec("state-api", api_worker,
                                           (config, self.stop_event, self.video_queue,
-                                           self.audio_queue)))
+                                           self.audio_queue, self.action_command_queue)))
 
     def _start(self, spec: ProcessSpec) -> None:
         spec.process = self.context.Process(
@@ -153,6 +155,7 @@ class Supervisor:
             for queue in (self.camera_queue, self.video_queue, self.audio_queue,
                           self.physical_queue, self.decision_queue,
                           self.identity_queue, self.relationship_queue,
-                          self.profile_result_queue, self.ear_target_queue):
+                          self.profile_result_queue, self.ear_target_queue,
+                          self.action_command_queue):
                 queue.close(); queue.join_thread()
         return 0

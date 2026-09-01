@@ -1654,11 +1654,17 @@ class MotionPlayer:
         if self.ear_trajectory_enabled:
             self._start_bridge(now)
 
-    def request(self, code: str, now: float, variant: str | None = None) -> None:
+    def request(
+        self, code: str, now: float, variant: str | None = None,
+        *, restart: bool = False,
+    ) -> None:
         _, selected_variant = self.library.variant_motion(code, variant)
         request = (code, selected_variant)
         if code in {"SAFETY_OVERRIDE", "COMMAND_STOP"}:
             self._activate(code, now)
+            return
+        if restart:
+            self._activate(code, now, selected_variant)
             return
         if request == (self.code, self.variant) or request == self.pending:
             return

@@ -1,0 +1,3312 @@
+{
+  "generator": "/home/mytheo/project/并联测试耳朵_urdf1/scripts/generate_collision_meshes.py",
+  "blender_version": "5.1.2",
+  "source_directory": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes",
+  "output_directory": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes",
+  "profile": "complete-robot",
+  "scale_about_volume_centroid": 1.0,
+  "target_total_triangles": 27160,
+  "meshes": {
+    "base_link": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/base_link.STL",
+      "source_sha256": "e778d2d0481c226085715b49cbde4ca4b6ca4fc02813222eeb92bafd2ddb0810",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/base_link.STL",
+      "target_triangles": 2500,
+      "source_geometry": {
+        "vertices": 3518,
+        "edges": 11184,
+        "triangles": 7504,
+        "boundary_edges": 0,
+        "non_manifold_edges": 72,
+        "signed_volume": 0.00011830093797162991,
+        "volume": 0.00011830093797162991,
+        "volume_centroid": [
+          0.004058534745126963,
+          3.306386497570202e-05,
+          -0.0017744788201525807
+        ],
+        "bbox": {
+          "min": [
+            -0.08500000089406967,
+            -0.1422574520111084,
+            -0.02225000038743019
+          ],
+          "max": [
+            0.10000000149011612,
+            0.1422574520111084,
+            0.023000000044703484
+          ],
+          "size": [
+            0.1850000023841858,
+            0.2845149040222168,
+            0.045250000432133675
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 1016,
+        "edges": 3678,
+        "triangles": 2500,
+        "boundary_edges": 0,
+        "non_manifold_edges": 72,
+        "signed_volume": 0.00011778603874928784,
+        "volume": 0.00011778603874928784,
+        "volume_centroid": [
+          0.004237685352563858,
+          7.022621502983384e-06,
+          -0.0018206576351076365
+        ],
+        "bbox": {
+          "min": [
+            -0.08500000089406967,
+            -0.1422574520111084,
+            -0.02225000225007534
+          ],
+          "max": [
+            0.10006918013095856,
+            0.1422574520111084,
+            0.022850001230835915
+          ],
+          "size": [
+            0.18506918102502823,
+            0.2845149040222168,
+            0.045100003480911255
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 1016,
+        "edges": 3678,
+        "triangles": 2500,
+        "boundary_edges": 0,
+        "non_manifold_edges": 72,
+        "signed_volume": 0.00011778603445330722,
+        "volume": 0.00011778603445330722,
+        "volume_centroid": [
+          0.004237688146531582,
+          7.023937541816849e-06,
+          -0.0018206581007689238
+        ],
+        "bbox": {
+          "min": [
+            -0.08500000089406967,
+            -0.1422574520111084,
+            -0.02225000225007534
+          ],
+          "max": [
+            0.10006918013095856,
+            0.1422574520111084,
+            0.022850001230835915
+          ],
+          "size": [
+            0.18506918102502823,
+            0.2845149040222168,
+            0.045100003480911255
+          ]
+        }
+      },
+      "sha256": "a0cc795f4bceb54d4cbca41dfb23c6d5318a907afa960d7ed3d7a9739464437e"
+    },
+    "Left arm 1-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left arm 1-1.STL",
+      "source_sha256": "6af53776dfe041ca1d2c82616569e9422abc726744ba35a70fc14d36fafaea42",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left arm 1-1.STL",
+      "target_triangles": 400,
+      "source_geometry": {
+        "vertices": 1263,
+        "edges": 3897,
+        "triangles": 2598,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9078975136007737e-06,
+        "volume": 2.9078975136007737e-06,
+        "volume_centroid": [
+          -0.004187052138149738,
+          0.0025157372001558542,
+          0.0019236095249652863
+        ],
+        "bbox": {
+          "min": [
+            -0.011025000363588333,
+            -0.010465046390891075,
+            -0.010493924841284752
+          ],
+          "max": [
+            0.0016750000650063157,
+            0.018885783851146698,
+            0.015129674226045609
+          ],
+          "size": [
+            0.012700000428594649,
+            0.029350830242037773,
+            0.02562359906733036
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 164,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.5037135755884288e-06,
+        "volume": 2.5037135755884288e-06,
+        "volume_centroid": [
+          -0.004186391830444336,
+          0.0033438564278185368,
+          0.0020856987684965134
+        ],
+        "bbox": {
+          "min": [
+            -0.011025000363588333,
+            -0.009762599132955074,
+            -0.010287042707204819
+          ],
+          "max": [
+            0.0016750001814216375,
+            0.019216833636164665,
+            0.015318839810788631
+          ],
+          "size": [
+            0.01270000054500997,
+            0.02897943276911974,
+            0.02560588251799345
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 164,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.5037136829689686e-06,
+        "volume": 2.5037136829689686e-06,
+        "volume_centroid": [
+          -0.004186391364783049,
+          0.0033438564278185368,
+          0.002085698302835226
+        ],
+        "bbox": {
+          "min": [
+            -0.011025000363588333,
+            -0.009762599132955074,
+            -0.010287042707204819
+          ],
+          "max": [
+            0.0016750004142522812,
+            0.019216833636164665,
+            0.015318839810788631
+          ],
+          "size": [
+            0.012700000777840614,
+            0.02897943276911974,
+            0.02560588251799345
+          ]
+        }
+      },
+      "sha256": "8be948db1bfa97f2f16f3ea5a8076809e5873379f634b25055b1f21fb3eff878"
+    },
+    "Left arm 1-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left arm 1-2.STL",
+      "source_sha256": "d95cc26866809f7baa652c511eaf0b5859114bf7ea1a779421e800306148127a",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left arm 1-2.STL",
+      "target_triangles": 600,
+      "source_geometry": {
+        "vertices": 3378,
+        "edges": 10134,
+        "triangles": 6756,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.058497823609212e-06,
+        "volume": 2.058497823609212e-06,
+        "volume_centroid": [
+          5.377405898343568e-08,
+          -0.024707626551389694,
+          0.01701565645635128
+        ],
+        "bbox": {
+          "min": [
+            -0.0033499998971819878,
+            -0.05489414930343628,
+            -0.00548505736514926
+          ],
+          "max": [
+            0.0033499998971819878,
+            0.005478701554238796,
+            0.03951612859964371
+          ],
+          "size": [
+            0.0066999997943639755,
+            0.060372850857675076,
+            0.04500118596479297
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 300,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.9793790845044263e-06,
+        "volume": 1.9793790845044263e-06,
+        "volume_centroid": [
+          8.505535902258998e-07,
+          -0.024793846532702446,
+          0.017103008925914764
+        ],
+        "bbox": {
+          "min": [
+            -0.0034643884282559156,
+            -0.05471918731927872,
+            -0.005258262623101473
+          ],
+          "max": [
+            0.0034245294518768787,
+            0.00534981582313776,
+            0.039451856166124344
+          ],
+          "size": [
+            0.006888917880132794,
+            0.06006900314241648,
+            0.04471011878922582
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 300,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.979379071118288e-06,
+        "volume": 1.979379071118288e-06,
+        "volume_centroid": [
+          8.505392656843469e-07,
+          -0.024793846532702446,
+          0.017103008925914764
+        ],
+        "bbox": {
+          "min": [
+            -0.0034643884282559156,
+            -0.05471918731927872,
+            -0.0052582621574401855
+          ],
+          "max": [
+            0.0034245294518768787,
+            0.0053498148918151855,
+            0.039451856166124344
+          ],
+          "size": [
+            0.006888917880132794,
+            0.0600690022110939,
+            0.04471011832356453
+          ]
+        }
+      },
+      "sha256": "fd3a5f599dece90d9366f4333a7010a6d7f73063da83fa3ef5fdf89817c422a8"
+    },
+    "Left arm 1-3": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left arm 1-3.STL",
+      "source_sha256": "0afd5b39d98d8c52bd4e5d4bf54f70bb9dd9fc8cb45ce0ec0325a24b9c800043",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left arm 1-3.STL",
+      "target_triangles": 800,
+      "source_geometry": {
+        "vertices": 390,
+        "edges": 1212,
+        "triangles": 808,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.2518040202527857e-05,
+        "volume": 1.2518040202527857e-05,
+        "volume_centroid": [
+          -0.0068750036880373955,
+          -0.03808167949318886,
+          -0.029498986899852753
+        ],
+        "bbox": {
+          "min": [
+            -0.022874999791383743,
+            -0.06628347933292389,
+            -0.0521688237786293
+          ],
+          "max": [
+            0.009124998934566975,
+            0.007896861992776394,
+            0.007522963918745518
+          ],
+          "size": [
+            0.03199999872595072,
+            0.07418034132570028,
+            0.05969178769737482
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 386,
+        "edges": 1200,
+        "triangles": 800,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.2517149628353826e-05,
+        "volume": 1.2517149628353826e-05,
+        "volume_centroid": [
+          -0.0068750022910535336,
+          -0.03808475658297539,
+          -0.029501358047127724
+        ],
+        "bbox": {
+          "min": [
+            -0.022874999791383743,
+            -0.06628347933292389,
+            -0.0521688237786293
+          ],
+          "max": [
+            0.009124998934566975,
+            0.00787618849426508,
+            0.007507155649363995
+          ],
+          "size": [
+            0.03199999872595072,
+            0.07415966782718897,
+            0.0596759794279933
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 386,
+        "edges": 1200,
+        "triangles": 800,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.251715129776126e-05,
+        "volume": 1.251715129776126e-05,
+        "volume_centroid": [
+          -0.006875001359730959,
+          -0.038084764033555984,
+          -0.02950136363506317
+        ],
+        "bbox": {
+          "min": [
+            -0.022874999791383743,
+            -0.06628347933292389,
+            -0.0521688237786293
+          ],
+          "max": [
+            0.009124998934566975,
+            0.007876187562942505,
+            0.007507156580686569
+          ],
+          "size": [
+            0.03199999872595072,
+            0.0741596668958664,
+            0.05967598035931587
+          ]
+        }
+      },
+      "sha256": "f556cd442193083b7da0e46cc3421a40d4421294275e4a0d29edf4f948445965"
+    },
+    "Left arm 2-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left arm 2-1.STL",
+      "source_sha256": "ff48fa0144d6e851b73411545bb4cfaabbe5c4f887373506761a0a0d90d8235f",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left arm 2-1.STL",
+      "target_triangles": 400,
+      "source_geometry": {
+        "vertices": 1263,
+        "edges": 3897,
+        "triangles": 2598,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9078974608914995e-06,
+        "volume": 2.9078974608914995e-06,
+        "volume_centroid": [
+          0.004187208134680986,
+          0.0025157055351883173,
+          0.0019236926455050707
+        ],
+        "bbox": {
+          "min": [
+            -0.0016750001814216375,
+            -0.010465046390891075,
+            -0.010493924841284752
+          ],
+          "max": [
+            0.011025000363588333,
+            0.018885783851146698,
+            0.015129674226045609
+          ],
+          "size": [
+            0.01270000054500997,
+            0.029350830242037773,
+            0.02562359906733036
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 164,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.50457543515218e-06,
+        "volume": 2.50457543515218e-06,
+        "volume_centroid": [
+          0.00412256084382534,
+          0.003358418820425868,
+          0.00209416588768363
+        ],
+        "bbox": {
+          "min": [
+            -0.0016750001814216375,
+            -0.009762599132955074,
+            -0.010287042707204819
+          ],
+          "max": [
+            0.011025000363588333,
+            0.019216833636164665,
+            0.015318839810788631
+          ],
+          "size": [
+            0.01270000054500997,
+            0.02897943276911974,
+            0.02560588251799345
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 164,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.504575482124155e-06,
+        "volume": 2.504575482124155e-06,
+        "volume_centroid": [
+          0.00412256084382534,
+          0.0033584183547645807,
+          0.0020941656548529863
+        ],
+        "bbox": {
+          "min": [
+            -0.0016749999485909939,
+            -0.009762599132955074,
+            -0.010287042707204819
+          ],
+          "max": [
+            0.011025000363588333,
+            0.019216833636164665,
+            0.015318839810788631
+          ],
+          "size": [
+            0.012700000312179327,
+            0.02897943276911974,
+            0.02560588251799345
+          ]
+        }
+      },
+      "sha256": "db382d4bb36552d58f0519e0c5fe2f2254825ce5bf16f1f5a8fdf9a641da3e39"
+    },
+    "Left arm 2-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left arm 2-2.STL",
+      "source_sha256": "b9526d6e4b69439a2302cdf961b64075fd60dfaf99754ae4e2cb31699593acce",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left arm 2-2.STL",
+      "target_triangles": 600,
+      "source_geometry": {
+        "vertices": 3378,
+        "edges": 10134,
+        "triangles": 6756,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.0584978236092125e-06,
+        "volume": 2.0584978236092125e-06,
+        "volume_centroid": [
+          5.377405898343568e-08,
+          -0.024707626551389694,
+          0.01701565645635128
+        ],
+        "bbox": {
+          "min": [
+            -0.0033499998971819878,
+            -0.05489414930343628,
+            -0.00548505736514926
+          ],
+          "max": [
+            0.0033499998971819878,
+            0.005478701554238796,
+            0.03951612859964371
+          ],
+          "size": [
+            0.0066999997943639755,
+            0.060372850857675076,
+            0.04500118596479297
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 300,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.9793790845044263e-06,
+        "volume": 1.9793790845044263e-06,
+        "volume_centroid": [
+          8.505535902258998e-07,
+          -0.024793846532702446,
+          0.017103008925914764
+        ],
+        "bbox": {
+          "min": [
+            -0.0034643884282559156,
+            -0.05471918731927872,
+            -0.005258262623101473
+          ],
+          "max": [
+            0.0034245294518768787,
+            0.00534981582313776,
+            0.039451856166124344
+          ],
+          "size": [
+            0.006888917880132794,
+            0.06006900314241648,
+            0.04471011878922582
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 300,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.979379071118288e-06,
+        "volume": 1.979379071118288e-06,
+        "volume_centroid": [
+          8.505392656843469e-07,
+          -0.024793846532702446,
+          0.017103008925914764
+        ],
+        "bbox": {
+          "min": [
+            -0.0034643884282559156,
+            -0.05471918731927872,
+            -0.0052582621574401855
+          ],
+          "max": [
+            0.0034245294518768787,
+            0.0053498148918151855,
+            0.039451856166124344
+          ],
+          "size": [
+            0.006888917880132794,
+            0.0600690022110939,
+            0.04471011832356453
+          ]
+        }
+      },
+      "sha256": "fd3a5f599dece90d9366f4333a7010a6d7f73063da83fa3ef5fdf89817c422a8"
+    },
+    "Left arm roll": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left arm roll.STL",
+      "source_sha256": "92b6d4f0141bb8d9c3a976c7052d9573cae7335cd182257ed3772c8ca4309bd6",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left arm roll.STL",
+      "target_triangles": 380,
+      "source_geometry": {
+        "vertices": 180,
+        "edges": 552,
+        "triangles": 368,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.1471381524939855e-06,
+        "volume": 1.1471381524939855e-06,
+        "volume_centroid": [
+          -1.0239129721867357e-07,
+          -6.59377619172119e-08,
+          5.5312916913408117e-08
+        ],
+        "bbox": {
+          "min": [
+            -0.010950000025331974,
+            -0.003969982266426086,
+            -0.004000000189989805
+          ],
+          "max": [
+            0.010950000025331974,
+            0.003970017656683922,
+            0.004000000189989805
+          ],
+          "size": [
+            0.021900000050663948,
+            0.007939999923110008,
+            0.00800000037997961
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 180,
+        "edges": 552,
+        "triangles": 368,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.1471381524939855e-06,
+        "volume": 1.1471381524939855e-06,
+        "volume_centroid": [
+          -1.0239129721867357e-07,
+          -6.59377619172119e-08,
+          5.5312916913408117e-08
+        ],
+        "bbox": {
+          "min": [
+            -0.010950000025331974,
+            -0.003969982266426086,
+            -0.004000000189989805
+          ],
+          "max": [
+            0.010950000025331974,
+            0.003970017656683922,
+            0.004000000189989805
+          ],
+          "size": [
+            0.021900000050663948,
+            0.007939999923110008,
+            0.00800000037997961
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 180,
+        "edges": 552,
+        "triangles": 368,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.1471381524939819e-06,
+        "volume": 1.1471381524939819e-06,
+        "volume_centroid": [
+          -1.0239129721867357e-07,
+          -6.59377619172119e-08,
+          5.5312916913408117e-08
+        ],
+        "bbox": {
+          "min": [
+            -0.010950000025331974,
+            -0.003969982266426086,
+            -0.004000000189989805
+          ],
+          "max": [
+            0.010950000025331974,
+            0.003970017656683922,
+            0.004000000189989805
+          ],
+          "size": [
+            0.021900000050663948,
+            0.007939999923110008,
+            0.00800000037997961
+          ]
+        }
+      },
+      "sha256": "97b64fb3d9ae213b7f3f896ceeb34c6e00b37b8770ba8f96f430b4454ab69744"
+    },
+    "Right arm 1-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right arm 1-1.STL",
+      "source_sha256": "9bada045b68eca154a73fd481b9b714b1ed033b023c52ef4eb4cd944bee57f15",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right arm 1-1.STL",
+      "target_triangles": 400,
+      "source_geometry": {
+        "vertices": 1263,
+        "edges": 3897,
+        "triangles": 2598,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9078974608914995e-06,
+        "volume": 2.9078974608914995e-06,
+        "volume_centroid": [
+          -0.004187208134680986,
+          -0.0025157055351883173,
+          0.0019236926455050707
+        ],
+        "bbox": {
+          "min": [
+            -0.011025000363588333,
+            -0.018885783851146698,
+            -0.010493924841284752
+          ],
+          "max": [
+            0.0016750001814216375,
+            0.010465046390891075,
+            0.015129674226045609
+          ],
+          "size": [
+            0.01270000054500997,
+            0.029350830242037773,
+            0.02562359906733036
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 164,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.50457543515218e-06,
+        "volume": 2.50457543515218e-06,
+        "volume_centroid": [
+          -0.00412256084382534,
+          -0.003358418820425868,
+          0.00209416588768363
+        ],
+        "bbox": {
+          "min": [
+            -0.011025000363588333,
+            -0.019216833636164665,
+            -0.010287042707204819
+          ],
+          "max": [
+            0.0016750001814216375,
+            0.009762599132955074,
+            0.015318839810788631
+          ],
+          "size": [
+            0.01270000054500997,
+            0.02897943276911974,
+            0.02560588251799345
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 164,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.504575482124155e-06,
+        "volume": 2.504575482124155e-06,
+        "volume_centroid": [
+          -0.00412256084382534,
+          -0.0033584183547645807,
+          0.0020941656548529863
+        ],
+        "bbox": {
+          "min": [
+            -0.011025000363588333,
+            -0.019216833636164665,
+            -0.010287042707204819
+          ],
+          "max": [
+            0.0016749999485909939,
+            0.009762599132955074,
+            0.015318839810788631
+          ],
+          "size": [
+            0.012700000312179327,
+            0.02897943276911974,
+            0.02560588251799345
+          ]
+        }
+      },
+      "sha256": "e204ec759043ff36c0e5c87420a9db78ef872397577aee4307c62be7820dbb71"
+    },
+    "Right arm 1-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right arm 1-2.STL",
+      "source_sha256": "8a96187b5aa7e84f4b5e226d7f0b4b018fb173df511bfa38979a42ff3def271f",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right arm 1-2.STL",
+      "target_triangles": 600,
+      "source_geometry": {
+        "vertices": 3378,
+        "edges": 10134,
+        "triangles": 6756,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.0584982117050256e-06,
+        "volume": 2.0584982117050256e-06,
+        "volume_centroid": [
+          -5.321776086475438e-08,
+          0.02470766194164753,
+          0.017015641555190086
+        ],
+        "bbox": {
+          "min": [
+            -0.0033499998971819878,
+            -0.005478701554238796,
+            -0.00548505736514926
+          ],
+          "max": [
+            0.0033499998971819878,
+            0.05489414930343628,
+            0.03951612859964371
+          ],
+          "size": [
+            0.0066999997943639755,
+            0.060372850857675076,
+            0.04500118596479297
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 300,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.979359793287365e-06,
+        "volume": 1.979359793287365e-06,
+        "volume_centroid": [
+          -3.778913651331095e-06,
+          0.024753516539931297,
+          0.01707611419260502
+        ],
+        "bbox": {
+          "min": [
+            -0.003455851227045059,
+            -0.00534981582313776,
+            -0.005258262623101473
+          ],
+          "max": [
+            0.0034325409214943647,
+            0.05471918731927872,
+            0.039451856166124344
+          ],
+          "size": [
+            0.006888392148539424,
+            0.06006900314241648,
+            0.04471011878922582
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 300,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.9793597928963297e-06,
+        "volume": 1.9793597928963297e-06,
+        "volume_centroid": [
+          -3.778913651331095e-06,
+          0.024753516539931297,
+          0.01707611419260502
+        ],
+        "bbox": {
+          "min": [
+            -0.003455851227045059,
+            -0.005349816754460335,
+            -0.0052582621574401855
+          ],
+          "max": [
+            0.0034325409214943647,
+            0.05471918731927872,
+            0.039451856166124344
+          ],
+          "size": [
+            0.006888392148539424,
+            0.06006900407373905,
+            0.04471011832356453
+          ]
+        }
+      },
+      "sha256": "4fc016a23f68610914e980a8a6d0c680aafb799fb12db3766bac018912a2a13b"
+    },
+    "Right arm 1-3": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right arm 1-3.STL",
+      "source_sha256": "e8757ea9ef0922177032b922664a58fc9419defa0f51a322a5b0128b3bbf6674",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right arm 1-3.STL",
+      "target_triangles": 800,
+      "source_geometry": {
+        "vertices": 390,
+        "edges": 1212,
+        "triangles": 808,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.2518037410681531e-05,
+        "volume": 1.2518037410681531e-05,
+        "volume_centroid": [
+          -0.0068749976344406605,
+          0.03808166831731796,
+          -0.029498973861336708
+        ],
+        "bbox": {
+          "min": [
+            -0.022874999791383743,
+            -0.007896861992776394,
+            -0.0521688237786293
+          ],
+          "max": [
+            0.00912499986588955,
+            0.06628347933292389,
+            0.007522963918745518
+          ],
+          "size": [
+            0.03199999965727329,
+            0.07418034132570028,
+            0.05969178769737482
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 386,
+        "edges": 1200,
+        "triangles": 800,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.2517146779759473e-05,
+        "volume": 1.2517146779759473e-05,
+        "volume_centroid": [
+          -0.006874998100101948,
+          0.03808475285768509,
+          -0.029501352459192276
+        ],
+        "bbox": {
+          "min": [
+            -0.022874999791383743,
+            -0.00787618849426508,
+            -0.0521688237786293
+          ],
+          "max": [
+            0.00912499986588955,
+            0.06628347933292389,
+            0.007507155649363995
+          ],
+          "size": [
+            0.03199999965727329,
+            0.07415966782718897,
+            0.0596759794279933
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 386,
+        "edges": 1200,
+        "triangles": 800,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.251714626151463e-05,
+        "volume": 1.251714626151463e-05,
+        "volume_centroid": [
+          -0.006874996703118086,
+          0.03808474540710449,
+          -0.029501352459192276
+        ],
+        "bbox": {
+          "min": [
+            -0.022874999791383743,
+            -0.007876187562942505,
+            -0.0521688237786293
+          ],
+          "max": [
+            0.00912499986588955,
+            0.06628347933292389,
+            0.00750715471804142
+          ],
+          "size": [
+            0.03199999965727329,
+            0.0741596668958664,
+            0.05967597849667072
+          ]
+        }
+      },
+      "sha256": "f43c5628e525715650fb2e23f652d2438804a9052873474dd4741e4e4e411704"
+    },
+    "Right arm 2-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right arm 2-1.STL",
+      "source_sha256": "2289bc4d6625ab0f4f63967d862e961a7369c1e48eb268791558321979aac833",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right arm 2-1.STL",
+      "target_triangles": 400,
+      "source_geometry": {
+        "vertices": 1263,
+        "edges": 3897,
+        "triangles": 2598,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9078975136007737e-06,
+        "volume": 2.9078975136007737e-06,
+        "volume_centroid": [
+          0.004187052138149738,
+          -0.0025157372001558542,
+          0.0019236095249652863
+        ],
+        "bbox": {
+          "min": [
+            -0.0016750000650063157,
+            -0.018885783851146698,
+            -0.010493924841284752
+          ],
+          "max": [
+            0.011025000363588333,
+            0.010465046390891075,
+            0.015129674226045609
+          ],
+          "size": [
+            0.012700000428594649,
+            0.029350830242037773,
+            0.02562359906733036
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 164,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.5037135755884288e-06,
+        "volume": 2.5037135755884288e-06,
+        "volume_centroid": [
+          0.004186391830444336,
+          -0.0033438564278185368,
+          0.0020856987684965134
+        ],
+        "bbox": {
+          "min": [
+            -0.0016750001814216375,
+            -0.019216833636164665,
+            -0.010287042707204819
+          ],
+          "max": [
+            0.011025000363588333,
+            0.009762599132955074,
+            0.015318839810788631
+          ],
+          "size": [
+            0.01270000054500997,
+            0.02897943276911974,
+            0.02560588251799345
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 164,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.5037136829689686e-06,
+        "volume": 2.5037136829689686e-06,
+        "volume_centroid": [
+          0.004186391364783049,
+          -0.0033438564278185368,
+          0.002085698302835226
+        ],
+        "bbox": {
+          "min": [
+            -0.0016750004142522812,
+            -0.019216833636164665,
+            -0.010287042707204819
+          ],
+          "max": [
+            0.011025000363588333,
+            0.009762599132955074,
+            0.015318839810788631
+          ],
+          "size": [
+            0.012700000777840614,
+            0.02897943276911974,
+            0.02560588251799345
+          ]
+        }
+      },
+      "sha256": "c934439d68990bc76cbf18e1d791b54ae3c29786aef95b626d4daa6a604c15de"
+    },
+    "Right arm 2-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right arm 2-2.STL",
+      "source_sha256": "b6b992f87a06541547b133cd05d39dd4de82a613baa6a6e86f2323e5e7ba0514",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right arm 2-2.STL",
+      "target_triangles": 600,
+      "source_geometry": {
+        "vertices": 3378,
+        "edges": 10134,
+        "triangles": 6756,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.0584978236092125e-06,
+        "volume": 2.0584978236092125e-06,
+        "volume_centroid": [
+          -5.377405898343568e-08,
+          0.024707626551389694,
+          0.01701565645635128
+        ],
+        "bbox": {
+          "min": [
+            -0.0033499998971819878,
+            -0.005478701554238796,
+            -0.00548505736514926
+          ],
+          "max": [
+            0.0033499998971819878,
+            0.05489414930343628,
+            0.03951612859964371
+          ],
+          "size": [
+            0.0066999997943639755,
+            0.060372850857675076,
+            0.04500118596479297
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 300,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.9793790845044263e-06,
+        "volume": 1.9793790845044263e-06,
+        "volume_centroid": [
+          -8.505535902258998e-07,
+          0.024793846532702446,
+          0.017103008925914764
+        ],
+        "bbox": {
+          "min": [
+            -0.0034245294518768787,
+            -0.00534981582313776,
+            -0.005258262623101473
+          ],
+          "max": [
+            0.0034643884282559156,
+            0.05471918731927872,
+            0.039451856166124344
+          ],
+          "size": [
+            0.006888917880132794,
+            0.06006900314241648,
+            0.04471011878922582
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 300,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.979379071118288e-06,
+        "volume": 1.979379071118288e-06,
+        "volume_centroid": [
+          -8.505392656843469e-07,
+          0.024793846532702446,
+          0.017103008925914764
+        ],
+        "bbox": {
+          "min": [
+            -0.0034245294518768787,
+            -0.0053498148918151855,
+            -0.0052582621574401855
+          ],
+          "max": [
+            0.0034643884282559156,
+            0.05471918731927872,
+            0.039451856166124344
+          ],
+          "size": [
+            0.006888917880132794,
+            0.0600690022110939,
+            0.04471011832356453
+          ]
+        }
+      },
+      "sha256": "7cac2af173802820f239c52e59f1f2b0994af0d1415df3cdbf84f5e1a604dc55"
+    },
+    "Right arm roll": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right arm roll.STL",
+      "source_sha256": "35d724f90fa4a08488a842da4224ffef850f3013df6bf7a7a458d23c42dca01b",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right arm roll.STL",
+      "target_triangles": 380,
+      "source_geometry": {
+        "vertices": 180,
+        "edges": 552,
+        "triangles": 368,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.1471381524939855e-06,
+        "volume": 1.1471381524939855e-06,
+        "volume_centroid": [
+          1.0239129721867357e-07,
+          6.59377619172119e-08,
+          5.5312916913408117e-08
+        ],
+        "bbox": {
+          "min": [
+            -0.010950000025331974,
+            -0.003970017656683922,
+            -0.004000000189989805
+          ],
+          "max": [
+            0.010950000025331974,
+            0.003969982266426086,
+            0.004000000189989805
+          ],
+          "size": [
+            0.021900000050663948,
+            0.007939999923110008,
+            0.00800000037997961
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 180,
+        "edges": 552,
+        "triangles": 368,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.1471381524939855e-06,
+        "volume": 1.1471381524939855e-06,
+        "volume_centroid": [
+          1.0239129721867357e-07,
+          6.59377619172119e-08,
+          5.5312916913408117e-08
+        ],
+        "bbox": {
+          "min": [
+            -0.010950000025331974,
+            -0.003970017656683922,
+            -0.004000000189989805
+          ],
+          "max": [
+            0.010950000025331974,
+            0.003969982266426086,
+            0.004000000189989805
+          ],
+          "size": [
+            0.021900000050663948,
+            0.007939999923110008,
+            0.00800000037997961
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 180,
+        "edges": 552,
+        "triangles": 368,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 1.1471381524939819e-06,
+        "volume": 1.1471381524939819e-06,
+        "volume_centroid": [
+          1.0239129721867357e-07,
+          6.59377619172119e-08,
+          5.5312916913408117e-08
+        ],
+        "bbox": {
+          "min": [
+            -0.010950000025331974,
+            -0.003970017656683922,
+            -0.004000000189989805
+          ],
+          "max": [
+            0.010950000025331974,
+            0.003969982266426086,
+            0.004000000189989805
+          ],
+          "size": [
+            0.021900000050663948,
+            0.007939999923110008,
+            0.00800000037997961
+          ]
+        }
+      },
+      "sha256": "bbc384f487848b12dc96031a917703c9183d60ecabf2aeea9bd23b1c3c73f2b3"
+    },
+    "neck 1-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck 1-1.STL",
+      "source_sha256": "039e19bed124bfe09dc75125923a969bd833e14fe51d3ecd5a9ae31ad1a2e745",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/neck 1-1.STL",
+      "target_triangles": 500,
+      "source_geometry": {
+        "vertices": 1169,
+        "edges": 3573,
+        "triangles": 2382,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.670307003065763e-06,
+        "volume": 9.670307003065763e-06,
+        "volume_centroid": [
+          -0.009870961308479309,
+          -0.028382956981658936,
+          0.009012317284941673
+        ],
+        "bbox": {
+          "min": [
+            -0.027148108929395676,
+            -0.05900000035762787,
+            -0.009989681653678417
+          ],
+          "max": [
+            0.009989681653678417,
+            0.00250000087544322,
+            0.02522568218410015
+          ],
+          "size": [
+            0.03713779058307409,
+            0.06150000123307109,
+            0.03521536383777857
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 228,
+        "edges": 750,
+        "triangles": 500,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.144885606154085e-06,
+        "volume": 9.144885606154085e-06,
+        "volume_centroid": [
+          -0.009701450355350971,
+          -0.028418395668268204,
+          0.008888402953743935
+        ],
+        "bbox": {
+          "min": [
+            -0.02711072564125061,
+            -0.05902264267206192,
+            -0.009971139952540398
+          ],
+          "max": [
+            0.009995837695896626,
+            0.002528470940887928,
+            0.02524007484316826
+          ],
+          "size": [
+            0.037106563337147236,
+            0.06155111361294985,
+            0.035211214795708656
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 228,
+        "edges": 750,
+        "triangles": 500,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.144886107152056e-06,
+        "volume": 9.144886107152056e-06,
+        "volume_centroid": [
+          -0.009701451286673546,
+          -0.028418399393558502,
+          0.008888402953743935
+        ],
+        "bbox": {
+          "min": [
+            -0.02711072564125061,
+            -0.05902264267206192,
+            -0.009971139952540398
+          ],
+          "max": [
+            0.009995836764574051,
+            0.0025284700095653534,
+            0.02524007484316826
+          ],
+          "size": [
+            0.03710656240582466,
+            0.061551112681627274,
+            0.035211214795708656
+          ]
+        }
+      },
+      "sha256": "0ccc1a44d8f9a10cea537d3a93295f5ff5201b6e1b4de395e19739aef923f2db"
+    },
+    "neck 1-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck 1-2.STL",
+      "source_sha256": "a30d598a899172231d8224b096fbb3f418277c679c5b515cb9193d44492a5b6e",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/neck 1-2.STL",
+      "target_triangles": 700,
+      "source_geometry": {
+        "vertices": 2529,
+        "edges": 7590,
+        "triangles": 5060,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.915942426540727e-06,
+        "volume": 2.915942426540727e-06,
+        "volume_centroid": [
+          -0.0021964614279568195,
+          2.269925118980609e-07,
+          0.021322503685951233
+        ],
+        "bbox": {
+          "min": [
+            -0.011442078277468681,
+            -0.0037637867499142885,
+            -0.006499151699244976
+          ],
+          "max": [
+            0.0064811077900230885,
+            0.0037637867499142885,
+            0.04974282905459404
+          ],
+          "size": [
+            0.01792318606749177,
+            0.007527573499828577,
+            0.056241980753839016
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 349,
+        "edges": 1050,
+        "triangles": 700,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9006976093343562e-06,
+        "volume": 2.9006976093343562e-06,
+        "volume_centroid": [
+          -0.002196267247200012,
+          -3.47626996699546e-06,
+          0.021340586245059967
+        ],
+        "bbox": {
+          "min": [
+            -0.011531969532370567,
+            -0.003783587599173188,
+            -0.006494129542261362
+          ],
+          "max": [
+            0.006577103864401579,
+            0.0037623546086251736,
+            0.04970927536487579
+          ],
+          "size": [
+            0.018109073396772146,
+            0.007545942207798362,
+            0.056203404907137156
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 349,
+        "edges": 1050,
+        "triangles": 700,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9006975721458605e-06,
+        "volume": 2.9006975721458605e-06,
+        "volume_centroid": [
+          -0.002196267247200012,
+          -3.476303845673101e-06,
+          0.021340586245059967
+        ],
+        "bbox": {
+          "min": [
+            -0.011531969532370567,
+            -0.003783587599173188,
+            -0.006494129076600075
+          ],
+          "max": [
+            0.006577103864401579,
+            0.0037623546086251736,
+            0.04970927536487579
+          ],
+          "size": [
+            0.018109073396772146,
+            0.007545942207798362,
+            0.05620340444147587
+          ]
+        }
+      },
+      "sha256": "4e73227fd1ccc6e7f4d67c9f3c34f506d876ba61eb5f2f7c3eef073d8687acbb"
+    },
+    "neck 1-3": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck 1-3.STL",
+      "source_sha256": "da7b3373c93bc1b0cf4654629903008a6ea3feab6426d2f95cde3d395db6f97c",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/neck 1-3.STL",
+      "target_triangles": 2500,
+      "source_geometry": {
+        "vertices": 53307,
+        "edges": 159996,
+        "triangles": 106582,
+        "boundary_edges": 248,
+        "non_manifold_edges": 249,
+        "signed_volume": 9.185614963330426e-05,
+        "volume": 9.185614963330426e-05,
+        "volume_centroid": [
+          -0.032568976283073425,
+          -0.0024218831676989794,
+          0.015024293214082718
+        ],
+        "bbox": {
+          "min": [
+            -0.07652240991592407,
+            -0.04601497948169708,
+            -0.010083100758492947
+          ],
+          "max": [
+            0.01790318638086319,
+            0.04222114756703377,
+            0.03872554376721382
+          ],
+          "size": [
+            0.09442559629678726,
+            0.08823612704873085,
+            0.04880864452570677
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 1157,
+        "edges": 3764,
+        "triangles": 2500,
+        "boundary_edges": 30,
+        "non_manifold_edges": 31,
+        "signed_volume": 8.988878785105977e-05,
+        "volume": 8.988878785105977e-05,
+        "volume_centroid": [
+          -0.03247994929552078,
+          -0.0025843498297035694,
+          0.01516543235629797
+        ],
+        "bbox": {
+          "min": [
+            -0.07755328714847565,
+            -0.04666516184806824,
+            -0.010050454176962376
+          ],
+          "max": [
+            0.018126366659998894,
+            0.04287111386656761,
+            0.03863416984677315
+          ],
+          "size": [
+            0.09567965380847454,
+            0.08953627571463585,
+            0.04868462402373552
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 1157,
+        "edges": 3764,
+        "triangles": 2500,
+        "boundary_edges": 30,
+        "non_manifold_edges": 31,
+        "signed_volume": 8.988878848021225e-05,
+        "volume": 8.988878848021225e-05,
+        "volume_centroid": [
+          -0.03247994929552078,
+          -0.0025843502953648567,
+          0.01516543235629797
+        ],
+        "bbox": {
+          "min": [
+            -0.07755328714847565,
+            -0.04666516184806824,
+            -0.010050453245639801
+          ],
+          "max": [
+            0.018126368522644043,
+            0.04287111386656761,
+            0.03863416984677315
+          ],
+          "size": [
+            0.09567965567111969,
+            0.08953627571463585,
+            0.04868462309241295
+          ]
+        }
+      },
+      "sha256": "b803a4100df615d76a7a9a6592a65026b5f78c4a9d60e7d3d8232227e136eadc"
+    },
+    "neck yaw": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck yaw.STL",
+      "source_sha256": "6f77501c22da8905b79890d300cdc5cc58dac16063124a726016797f4453894d",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/neck yaw.STL",
+      "target_triangles": 2400,
+      "source_geometry": {
+        "vertices": 2705,
+        "edges": 8469,
+        "triangles": 5646,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 7.932756176347968e-05,
+        "volume": 7.932756176347968e-05,
+        "volume_centroid": [
+          0.002553902566432953,
+          -0.0006231478764675558,
+          0.0040429215878248215
+        ],
+        "bbox": {
+          "min": [
+            -0.061633236706256866,
+            -0.09029605239629745,
+            -0.027180014178156853
+          ],
+          "max": [
+            0.05268118530511856,
+            0.09104897081851959,
+            0.07148526608943939
+          ],
+          "size": [
+            0.11431442201137543,
+            0.18134502321481705,
+            0.09866528026759624
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 1082,
+        "edges": 3600,
+        "triangles": 2400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 7.950067903739822e-05,
+        "volume": 7.950067903739822e-05,
+        "volume_centroid": [
+          0.0025393939577043056,
+          -0.0006189535488374531,
+          0.004046561196446419
+        ],
+        "bbox": {
+          "min": [
+            -0.061633236706256866,
+            -0.09025965631008148,
+            -0.027179958298802376
+          ],
+          "max": [
+            0.05268119275569916,
+            0.09094636887311935,
+            0.07138794660568237
+          ],
+          "size": [
+            0.11431442946195602,
+            0.18120602518320084,
+            0.09856790490448475
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 1082,
+        "edges": 3600,
+        "triangles": 2400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 7.950068073198937e-05,
+        "volume": 7.950068073198937e-05,
+        "volume_centroid": [
+          0.0025393920950591564,
+          -0.0006189509877003729,
+          0.004046563524752855
+        ],
+        "bbox": {
+          "min": [
+            -0.061633236706256866,
+            -0.09025965631008148,
+            -0.027179958298802376
+          ],
+          "max": [
+            0.05268119275569916,
+            0.09094636887311935,
+            0.07138794660568237
+          ],
+          "size": [
+            0.11431442946195602,
+            0.18120602518320084,
+            0.09856790490448475
+          ]
+        }
+      },
+      "sha256": "b9d6b3bc0ee1562ae375fe6df106f35ca7546ad48436154325879b8e0342c98c"
+    },
+    "neck 2-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck 2-1.STL",
+      "source_sha256": "b3aa52abd6531d104f2d5b8c89056ea4df68c2644251248ea935e637a8ee0099",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/neck 2-1.STL",
+      "target_triangles": 500,
+      "source_geometry": {
+        "vertices": 1169,
+        "edges": 3573,
+        "triangles": 2382,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.670301744265546e-06,
+        "volume": 9.670301744265546e-06,
+        "volume_centroid": [
+          0.025681961327791214,
+          0.014457665383815765,
+          0.010754789225757122
+        ],
+        "bbox": {
+          "min": [
+            -0.008389366790652275,
+            -0.011949156410992146,
+            -0.009998243302106857
+          ],
+          "max": [
+            0.05190068855881691,
+            0.048340898007154465,
+            0.029131779447197914
+          ],
+          "size": [
+            0.060290055349469185,
+            0.06029005441814661,
+            0.03913002274930477
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 228,
+        "edges": 750,
+        "triangles": 500,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.129292120031949e-06,
+        "volume": 9.129292120031949e-06,
+        "volume_centroid": [
+          0.02558748610317707,
+          0.014549764804542065,
+          0.010588451288640499
+        ],
+        "bbox": {
+          "min": [
+            -0.008400075137615204,
+            -0.012072602286934853,
+            -0.009921233169734478
+          ],
+          "max": [
+            0.052023909986019135,
+            0.04826493188738823,
+            0.02920343540608883
+          ],
+          "size": [
+            0.06042398512363434,
+            0.06033753417432308,
+            0.03912466857582331
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 228,
+        "edges": 750,
+        "triangles": 500,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.12929337831131e-06,
+        "volume": 9.12929337831131e-06,
+        "volume_centroid": [
+          0.02558748982846737,
+          0.014549770392477512,
+          0.010588450357317924
+        ],
+        "bbox": {
+          "min": [
+            -0.008400075137615204,
+            -0.012072602286934853,
+            -0.009921233169734478
+          ],
+          "max": [
+            0.052023909986019135,
+            0.04826493188738823,
+            0.02920343726873398
+          ],
+          "size": [
+            0.06042398512363434,
+            0.06033753417432308,
+            0.039124670438468456
+          ]
+        }
+      },
+      "sha256": "a9f5f2453689598fe89010966416ce3717f4b889d35efc262f6fbf3324ff3908"
+    },
+    "neck 2-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck 2-2.STL",
+      "source_sha256": "52d32e0b6709671d0870d3e0f0d880ac5285ba017e7f4828ef25644828ef6885",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/neck 2-2.STL",
+      "target_triangles": 700,
+      "source_geometry": {
+        "vertices": 2529,
+        "edges": 7590,
+        "triangles": 5060,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9159425887953637e-06,
+        "volume": 2.9159425887953637e-06,
+        "volume_centroid": [
+          0.003318455768749118,
+          -0.003318121889606118,
+          0.020915331318974495
+        ],
+        "bbox": {
+          "min": [
+            -0.007066764868795872,
+            -0.01394916046410799,
+            -0.0064662727527320385
+          ],
+          "max": [
+            0.012737339362502098,
+            0.007066764868795872,
+            0.049064960330724716
+          ],
+          "size": [
+            0.01980410423129797,
+            0.021015925332903862,
+            0.055531233083456755
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 349,
+        "edges": 1050,
+        "triangles": 700,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.8954199993848177e-06,
+        "volume": 2.8954199993848177e-06,
+        "volume_centroid": [
+          0.0033262574579566717,
+          -0.0033230683766305447,
+          0.0209339652210474
+        ],
+        "bbox": {
+          "min": [
+            -0.007022356614470482,
+            -0.013935282826423645,
+            -0.006411261390894651
+          ],
+          "max": [
+            0.012780752032995224,
+            0.007006033323705196,
+            0.04908532276749611
+          ],
+          "size": [
+            0.019803108647465706,
+            0.02094131615012884,
+            0.05549658415839076
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 349,
+        "edges": 1050,
+        "triangles": 700,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.895419966826082e-06,
+        "volume": 2.895419966826082e-06,
+        "volume_centroid": [
+          0.0033262574579566717,
+          -0.0033230693079531193,
+          0.02093396708369255
+        ],
+        "bbox": {
+          "min": [
+            -0.007022356614470482,
+            -0.013935282826423645,
+            -0.006411261856555939
+          ],
+          "max": [
+            0.012780752032995224,
+            0.007006033323705196,
+            0.04908532276749611
+          ],
+          "size": [
+            0.019803108647465706,
+            0.02094131615012884,
+            0.05549658462405205
+          ]
+        }
+      },
+      "sha256": "61a827757904095a1fb608f831f3ff8882a9197e0cbc344bd25843abf5432869"
+    },
+    "neck 3-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck 3-1.STL",
+      "source_sha256": "1cd4cb8c66fa6153b3008708590a448580af3095be5b6f83dbd815d703d1fd9f",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/neck 3-1.STL",
+      "target_triangles": 500,
+      "source_geometry": {
+        "vertices": 1169,
+        "edges": 3573,
+        "triangles": 2382,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.670310729175208e-06,
+        "volume": 9.670310729175208e-06,
+        "volume_centroid": [
+          -0.012053688056766987,
+          0.02808595634996891,
+          0.00708104157820344
+        ],
+        "bbox": {
+          "min": [
+            -0.04833802580833435,
+            -0.008386493660509586,
+            -0.009993967600166798
+          ],
+          "max": [
+            0.012194530107080936,
+            0.0521460622549057,
+            0.020892228931188583
+          ],
+          "size": [
+            0.06053255591541529,
+            0.06053255591541529,
+            0.03088619653135538
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 228,
+        "edges": 750,
+        "triangles": 500,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.127345150009824e-06,
+        "volume": 9.127345150009824e-06,
+        "volume_centroid": [
+          -0.012186974287033081,
+          0.02796013467013836,
+          0.006974059622734785
+        ],
+        "bbox": {
+          "min": [
+            -0.04834985360503197,
+            -0.008499935269355774,
+            -0.010024216957390308
+          ],
+          "max": [
+            0.01224649976938963,
+            0.05220011994242668,
+            0.020798612385988235
+          ],
+          "size": [
+            0.060596353374421597,
+            0.060700055211782455,
+            0.030822829343378544
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 228,
+        "edges": 750,
+        "triangles": 500,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.127343552533621e-06,
+        "volume": 9.127343552533621e-06,
+        "volume_centroid": [
+          -0.012186975218355656,
+          0.02796013280749321,
+          0.006974055897444487
+        ],
+        "bbox": {
+          "min": [
+            -0.04834985360503197,
+            -0.008499933406710625,
+            -0.010024217888712883
+          ],
+          "max": [
+            0.01224649976938963,
+            0.05220011994242668,
+            0.020798612385988235
+          ],
+          "size": [
+            0.060596353374421597,
+            0.060700053349137306,
+            0.03082283027470112
+          ]
+        }
+      },
+      "sha256": "998527cc8b7739d3db5563677c62535eb0a37a30ea4b2a9d248607bbb2839f3c"
+    },
+    "neck 3-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck 3-2.STL",
+      "source_sha256": "13f53ce3fe8e9ce346373201a82c8777c6112fdea060eda0453db844e97b2eb3",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/neck 3-2.STL",
+      "target_triangles": 700,
+      "source_geometry": {
+        "vertices": 2529,
+        "edges": 7590,
+        "triangles": 5060,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.915942557938952e-06,
+        "volume": 2.915942557938952e-06,
+        "volume_centroid": [
+          0.0006534602725878358,
+          0.0006531397812068462,
+          0.021415388211607933
+        ],
+        "bbox": {
+          "min": [
+            -0.0070704249665141106,
+            -0.0070704249665141106,
+            -0.006481391843408346
+          ],
+          "max": [
+            0.007059970870614052,
+            0.00875441636890173,
+            0.049993231892585754
+          ],
+          "size": [
+            0.014130395837128162,
+            0.01582484133541584,
+            0.0564746237359941
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 349,
+        "edges": 1050,
+        "triangles": 700,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9032887357612752e-06,
+        "volume": 2.9032887357612752e-06,
+        "volume_centroid": [
+          0.0006498838192783296,
+          0.0006510347011499107,
+          0.0214424729347229
+        ],
+        "bbox": {
+          "min": [
+            -0.007043146528303623,
+            -0.007064759265631437,
+            -0.006539277266710997
+          ],
+          "max": [
+            0.0070884027518332005,
+            0.008711731992661953,
+            0.050030335783958435
+          ],
+          "size": [
+            0.014131549280136824,
+            0.01577649125829339,
+            0.05656961305066943
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 349,
+        "edges": 1050,
+        "triangles": 700,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.9032887703334467e-06,
+        "volume": 2.9032887703334467e-06,
+        "volume_centroid": [
+          0.0006498837610706687,
+          0.0006510348757728934,
+          0.0214424729347229
+        ],
+        "bbox": {
+          "min": [
+            -0.007043146528303623,
+            -0.007064759265631437,
+            -0.006539277732372284
+          ],
+          "max": [
+            0.0070884027518332005,
+            0.008711732923984528,
+            0.050030335783958435
+          ],
+          "size": [
+            0.014131549280136824,
+            0.015776492189615965,
+            0.05656961351633072
+          ]
+        }
+      },
+      "sha256": "e8391c3ccd5c78f752ca71897933685d927c47d6afc6c5e16e1364fd794dc9e0"
+    },
+    "Left ear 1-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left ear 1-1.STL",
+      "source_sha256": "69f5df64dbe2332d7fa4d7431e833c097ec218be741fc45e6b132b92e09ad6a7",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left ear 1-1.STL",
+      "target_triangles": 600,
+      "source_geometry": {
+        "vertices": 1245,
+        "edges": 3843,
+        "triangles": 2562,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.6894898898683743e-06,
+        "volume": 2.6894898898683743e-06,
+        "volume_centroid": [
+          0.0018399596447125077,
+          0.004715712275356054,
+          -0.0009337723604403436
+        ],
+        "bbox": {
+          "min": [
+            -0.01082350593060255,
+            -0.0024186810478568077,
+            -0.014670046046376228
+          ],
+          "max": [
+            0.01928171142935753,
+            0.012362413108348846,
+            0.011260798200964928
+          ],
+          "size": [
+            0.03010521735996008,
+            0.014781094156205654,
+            0.025930844247341156
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 264,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7132358666780965e-06,
+        "volume": 2.7132358666780965e-06,
+        "volume_centroid": [
+          0.0018973270198330283,
+          0.004764925222843885,
+          -0.0009875218383967876
+        ],
+        "bbox": {
+          "min": [
+            -0.011060662567615509,
+            -0.002439887961372733,
+            -0.014639816246926785
+          ],
+          "max": [
+            0.019070323556661606,
+            0.012359727174043655,
+            0.011245779693126678
+          ],
+          "size": [
+            0.030130986124277115,
+            0.014799615135416389,
+            0.025885595940053463
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 264,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7132358743474377e-06,
+        "volume": 2.7132358743474377e-06,
+        "volume_centroid": [
+          0.0018973269034177065,
+          0.004764925222843885,
+          -0.0009875219548121095
+        ],
+        "bbox": {
+          "min": [
+            -0.011060662567615509,
+            -0.0024398877285420895,
+            -0.014639816246926785
+          ],
+          "max": [
+            0.019070323556661606,
+            0.012359727174043655,
+            0.011245779693126678
+          ],
+          "size": [
+            0.030130986124277115,
+            0.014799614902585745,
+            0.025885595940053463
+          ]
+        }
+      },
+      "sha256": "66073312f14de2780e1b037601fe9181282da6239a04e9334fa8c6cf4f3a6c55"
+    },
+    "Left ear 1-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left ear 1-2.STL",
+      "source_sha256": "af12f9e1cb0a1622982e370f68e3a8e035748060cf0742c893aa668d5fb4517e",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left ear 1-2.STL",
+      "target_triangles": 1200,
+      "source_geometry": {
+        "vertices": 3322,
+        "edges": 9974,
+        "triangles": 6652,
+        "boundary_edges": 0,
+        "non_manifold_edges": 4,
+        "signed_volume": 9.482651113925282e-07,
+        "volume": 9.482651113925282e-07,
+        "volume_centroid": [
+          0.007021740544587374,
+          -0.002272781915962696,
+          0.018588393926620483
+        ],
+        "bbox": {
+          "min": [
+            -0.004996447823941708,
+            -0.007438975386321545,
+            -0.004979111719876528
+          ],
+          "max": [
+            0.019040094688534737,
+            0.0027655786834657192,
+            0.042155906558036804
+          ],
+          "size": [
+            0.024036542512476444,
+            0.010204554069787264,
+            0.04713501827791333
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 596,
+        "edges": 1796,
+        "triangles": 1200,
+        "boundary_edges": 0,
+        "non_manifold_edges": 4,
+        "signed_volume": 9.390221173781365e-07,
+        "volume": 9.390221173781365e-07,
+        "volume_centroid": [
+          0.007017303723841906,
+          -0.0022701288107782602,
+          0.01857309229671955
+        ],
+        "bbox": {
+          "min": [
+            -0.005041335243731737,
+            -0.007423803210258484,
+            -0.00501804705709219
+          ],
+          "max": [
+            0.019034774973988533,
+            0.002770115854218602,
+            0.042151059955358505
+          ],
+          "size": [
+            0.02407611021772027,
+            0.010193919064477086,
+            0.047169107012450695
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 596,
+        "edges": 1796,
+        "triangles": 1200,
+        "boundary_edges": 0,
+        "non_manifold_edges": 4,
+        "signed_volume": 9.390221886524037e-07,
+        "volume": 9.390221886524037e-07,
+        "volume_centroid": [
+          0.007017308380454779,
+          -0.0022701292764395475,
+          0.0185730941593647
+        ],
+        "bbox": {
+          "min": [
+            -0.005041335243731737,
+            -0.007423803210258484,
+            -0.005018047988414764
+          ],
+          "max": [
+            0.019034774973988533,
+            0.0027701156213879585,
+            0.042151059955358505
+          ],
+          "size": [
+            0.02407611021772027,
+            0.010193918831646442,
+            0.04716910794377327
+          ]
+        }
+      },
+      "sha256": "7a8cd44b918f42491037fe1b5b130d834d3683b5f2218b96f93a4dec5cd45dfb"
+    },
+    "Left ear 1-3": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left ear 1-3.STL",
+      "source_sha256": "5786e5cccc971e0d66ce76162b7c7caccb11cf0211501a816bc8f1216f91af36",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left ear 1-3.STL",
+      "target_triangles": 900,
+      "source_geometry": {
+        "vertices": 564,
+        "edges": 1734,
+        "triangles": 1156,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7927170750037216e-06,
+        "volume": 2.7927170750037216e-06,
+        "volume_centroid": [
+          -0.015396645292639732,
+          0.0009936831193044782,
+          0.018503516912460327
+        ],
+        "bbox": {
+          "min": [
+            -0.023525172844529152,
+            -0.013486076146364212,
+            -0.0056291613727808
+          ],
+          "max": [
+            0.0034905741922557354,
+            0.023910079151391983,
+            0.04093179479241371
+          ],
+          "size": [
+            0.027015747036784887,
+            0.037396155297756195,
+            0.04656095616519451
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 436,
+        "edges": 1350,
+        "triangles": 900,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7927958208847554e-06,
+        "volume": 2.7927958208847554e-06,
+        "volume_centroid": [
+          -0.015396732836961746,
+          0.0009938804432749748,
+          0.018503397703170776
+        ],
+        "bbox": {
+          "min": [
+            -0.023525172844529152,
+            -0.013486076146364212,
+            -0.0056291613727808
+          ],
+          "max": [
+            0.0034905741922557354,
+            0.023910079151391983,
+            0.04093179479241371
+          ],
+          "size": [
+            0.027015747036784887,
+            0.037396155297756195,
+            0.04656095616519451
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 436,
+        "edges": 1350,
+        "triangles": 900,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7927955883905015e-06,
+        "volume": 2.7927955883905015e-06,
+        "volume_centroid": [
+          -0.015396736562252045,
+          0.0009938786970451474,
+          0.018503395840525627
+        ],
+        "bbox": {
+          "min": [
+            -0.023525172844529152,
+            -0.013486076146364212,
+            -0.0056291613727808
+          ],
+          "max": [
+            0.0034905746579170227,
+            0.023910079151391983,
+            0.04093179479241371
+          ],
+          "size": [
+            0.027015747502446175,
+            0.037396155297756195,
+            0.04656095616519451
+          ]
+        }
+      },
+      "sha256": "87ee91fd744f69a7fa05b70bb3af0fb8e19915adf85745165df62ee106ccac02"
+    },
+    "Left ear 2-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left ear 2-1.STL",
+      "source_sha256": "24b526933b230e3469eeb4571fe34d2f4d37767207b5568097278f5d90f79661",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left ear 2-1.STL",
+      "target_triangles": 600,
+      "source_geometry": {
+        "vertices": 1245,
+        "edges": 3843,
+        "triangles": 2562,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.6894900750729786e-06,
+        "volume": 2.6894900750729786e-06,
+        "volume_centroid": [
+          0.0028942436911165714,
+          -0.0037670580204576254,
+          -0.001981958979740739
+        ],
+        "bbox": {
+          "min": [
+            -0.010026746429502964,
+            -0.010176248848438263,
+            -0.013690661638975143
+          ],
+          "max": [
+            0.021436171606183052,
+            0.004380510654300451,
+            0.009988651610910892
+          ],
+          "size": [
+            0.031462918035686016,
+            0.014556759502738714,
+            0.023679313249886036
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 264,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.716066439615945e-06,
+        "volume": 2.716066439615945e-06,
+        "volume_centroid": [
+          0.002987953368574381,
+          -0.0037807596381753683,
+          -0.001979716820642352
+        ],
+        "bbox": {
+          "min": [
+            -0.009982390329241753,
+            -0.010152861475944519,
+            -0.013897118158638477
+          ],
+          "max": [
+            0.021515578031539917,
+            0.004363544285297394,
+            0.010073905810713768
+          ],
+          "size": [
+            0.03149796836078167,
+            0.014516405761241913,
+            0.023971023969352245
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 264,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7160664201181275e-06,
+        "volume": 2.7160664201181275e-06,
+        "volume_centroid": [
+          0.00298795267008245,
+          -0.0037807596381753683,
+          -0.0019797170534729958
+        ],
+        "bbox": {
+          "min": [
+            -0.009982390329241753,
+            -0.010152861475944519,
+            -0.013897118158638477
+          ],
+          "max": [
+            0.021515578031539917,
+            0.004363544285297394,
+            0.010073905810713768
+          ],
+          "size": [
+            0.03149796836078167,
+            0.014516405761241913,
+            0.023971023969352245
+          ]
+        }
+      },
+      "sha256": "7d41cd1677048a4e0fafa33b182b3180b21e50f625944684917d4f5d9de98f16"
+    },
+    "Left ear 2-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left ear 2-2.STL",
+      "source_sha256": "1f069975e33b930360c7e9014b873d07414abe78a097034f43bb6c8e1b7744a9",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left ear 2-2.STL",
+      "target_triangles": 1200,
+      "source_geometry": {
+        "vertices": 3326,
+        "edges": 9978,
+        "triangles": 6652,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.482663311132846e-07,
+        "volume": 9.482663311132846e-07,
+        "volume_centroid": [
+          0.0067543708719313145,
+          -0.0024221031926572323,
+          0.018668506294488907
+        ],
+        "bbox": {
+          "min": [
+            -0.004990075249224901,
+            -0.007738017942756414,
+            -0.004991078283637762
+          ],
+          "max": [
+            0.018498623743653297,
+            0.0027658187318593264,
+            0.042328089475631714
+          ],
+          "size": [
+            0.0234886989928782,
+            0.01050383667461574,
+            0.047319167759269476
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 600,
+        "edges": 1800,
+        "triangles": 1200,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.388550098896225e-07,
+        "volume": 9.388550098896225e-07,
+        "volume_centroid": [
+          0.006758782546967268,
+          -0.002422821009531617,
+          0.018677400425076485
+        ],
+        "bbox": {
+          "min": [
+            -0.0050184098072350025,
+            -0.007768021430820227,
+            -0.00498691201210022
+          ],
+          "max": [
+            0.01846514455974102,
+            0.0027705885004252195,
+            0.04233312979340553
+          ],
+          "size": [
+            0.023483554366976023,
+            0.010538609931245446,
+            0.04732004180550575
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 600,
+        "edges": 1800,
+        "triangles": 1200,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.38855168972335e-07,
+        "volume": 9.38855168972335e-07,
+        "volume_centroid": [
+          0.006758782081305981,
+          -0.0024228214751929045,
+          0.018677404150366783
+        ],
+        "bbox": {
+          "min": [
+            -0.0050184098072350025,
+            -0.007768021430820227,
+            -0.00498691201210022
+          ],
+          "max": [
+            0.01846514455974102,
+            0.002770588267594576,
+            0.04233312979340553
+          ],
+          "size": [
+            0.023483554366976023,
+            0.010538609698414803,
+            0.04732004180550575
+          ]
+        }
+      },
+      "sha256": "f1dbfbc1e08198273cdff628913a5e5a73591d66fdddf9efa63e6c95b014ccd4"
+    },
+    "Left ear roll": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Left ear roll.STL",
+      "source_sha256": "aa52879aacc2206e3ee22888e505b75db6d4c640a478684a24920bdb979ebbdd",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Left ear roll.STL",
+      "target_triangles": 400,
+      "source_geometry": {
+        "vertices": 254,
+        "edges": 762,
+        "triangles": 508,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 6.171488059754558e-07,
+        "volume": 6.171488059754558e-07,
+        "volume_centroid": [
+          -2.0247322026989423e-05,
+          1.6365849660360254e-05,
+          -5.2905146731063724e-05
+        ],
+        "bbox": {
+          "min": [
+            -0.004564744886010885,
+            -0.007540659047663212,
+            -0.006853344384580851
+          ],
+          "max": [
+            0.004637792240828276,
+            0.00802760198712349,
+            0.005949941463768482
+          ],
+          "size": [
+            0.009202537126839161,
+            0.015568261034786701,
+            0.012803285848349333
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 200,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 6.16945342493427e-07,
+        "volume": 6.16945342493427e-07,
+        "volume_centroid": [
+          -2.0410732759046368e-05,
+          1.652198079682421e-05,
+          -5.312154098646715e-05
+        ],
+        "bbox": {
+          "min": [
+            -0.004564744886010885,
+            -0.007540659047663212,
+            -0.006853344384580851
+          ],
+          "max": [
+            0.004644288215786219,
+            0.00802760198712349,
+            0.005942398216575384
+          ],
+          "size": [
+            0.009209033101797104,
+            0.015568261034786701,
+            0.012795742601156235
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 200,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 6.169453433455015e-07,
+        "volume": 6.169453433455015e-07,
+        "volume_centroid": [
+          -2.0410732759046368e-05,
+          1.652198079682421e-05,
+          -5.312154098646715e-05
+        ],
+        "bbox": {
+          "min": [
+            -0.004564744886010885,
+            -0.007540659047663212,
+            -0.006853344384580851
+          ],
+          "max": [
+            0.004644288215786219,
+            0.00802760198712349,
+            0.005942398216575384
+          ],
+          "size": [
+            0.009209033101797104,
+            0.015568261034786701,
+            0.012795742601156235
+          ]
+        }
+      },
+      "sha256": "890165bdc5bb81681c28d540991dda81ed741f0543b5d8e6a2794624bb4318a7"
+    },
+    "Right ear 1-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right ear 1-1.STL",
+      "source_sha256": "8da3da55745d066ff89e05b430a605adeb1c7149a53f7f01f9a42787cd2dd3cd",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right ear 1-1.STL",
+      "target_triangles": 600,
+      "source_geometry": {
+        "vertices": 1245,
+        "edges": 3843,
+        "triangles": 2562,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.689490003024153e-06,
+        "volume": 2.689490003024153e-06,
+        "volume_centroid": [
+          0.002474342007189989,
+          -0.004385266453027725,
+          -0.0010689323535189033
+        ],
+        "bbox": {
+          "min": [
+            -0.01063193567097187,
+            -0.01009348500519991,
+            -0.011272445321083069
+          ],
+          "max": [
+            0.022997910156846046,
+            0.0023140066768974066,
+            0.00996765960007906
+          ],
+          "size": [
+            0.03362984582781792,
+            0.012407491682097316,
+            0.02124010492116213
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 264,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7239026846019506e-06,
+        "volume": 2.7239026846019506e-06,
+        "volume_centroid": [
+          0.0024952166713774204,
+          -0.0044152624905109406,
+          -0.0010532543528825045
+        ],
+        "bbox": {
+          "min": [
+            -0.010532110929489136,
+            -0.010124469175934792,
+            -0.011379644274711609
+          ],
+          "max": [
+            0.02306061051785946,
+            0.0023390604183077812,
+            0.010046695359051228
+          ],
+          "size": [
+            0.033592721447348595,
+            0.012463529594242573,
+            0.021426339633762836
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 264,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7239026402374205e-06,
+        "volume": 2.7239026402374205e-06,
+        "volume_centroid": [
+          0.0024952173698693514,
+          -0.004415262956172228,
+          -0.0010532544692978263
+        ],
+        "bbox": {
+          "min": [
+            -0.010532110929489136,
+            -0.010124469175934792,
+            -0.011379644274711609
+          ],
+          "max": [
+            0.02306061051785946,
+            0.0023390604183077812,
+            0.010046695359051228
+          ],
+          "size": [
+            0.033592721447348595,
+            0.012463529594242573,
+            0.021426339633762836
+          ]
+        }
+      },
+      "sha256": "ce81f0a4530266abf4e7c3a82523467bcef93eb4a8c2e60f9371ae0ed0ecadbb"
+    },
+    "Right ear 1-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right ear 1-2.STL",
+      "source_sha256": "2fe2875f514836e6e400121706449d55c5bf00bfb0b33ff4fda1d9480d42ced7",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right ear 1-2.STL",
+      "target_triangles": 1200,
+      "source_geometry": {
+        "vertices": 3326,
+        "edges": 9978,
+        "triangles": 6652,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.482663980963784e-07,
+        "volume": 9.482663980963784e-07,
+        "volume_centroid": [
+          0.006127648521214724,
+          -0.004695334006100893,
+          0.018450096249580383
+        ],
+        "bbox": {
+          "min": [
+            -0.004996482748538256,
+            -0.012373469769954681,
+            -0.004992607980966568
+          ],
+          "max": [
+            0.01725197583436966,
+            0.002817924600094557,
+            0.041892729699611664
+          ],
+          "size": [
+            0.022248458582907915,
+            0.015191394370049238,
+            0.04688533768057823
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 600,
+        "edges": 1800,
+        "triangles": 1200,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.399853515822414e-07,
+        "volume": 9.399853515822414e-07,
+        "volume_centroid": [
+          0.0061265453696250916,
+          -0.004696206655353308,
+          0.018455758690834045
+        ],
+        "bbox": {
+          "min": [
+            -0.004969289526343346,
+            -0.01234570611268282,
+            -0.005029099062085152
+          ],
+          "max": [
+            0.017307721078395844,
+            0.002813942264765501,
+            0.04189242795109749
+          ],
+          "size": [
+            0.02227701060473919,
+            0.01515964837744832,
+            0.04692152701318264
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 600,
+        "edges": 1800,
+        "triangles": 1200,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.399847529229266e-07,
+        "volume": 9.399847529229266e-07,
+        "volume_centroid": [
+          0.00612654210999608,
+          -0.00469620618969202,
+          0.018455753102898598
+        ],
+        "bbox": {
+          "min": [
+            -0.004969289060682058,
+            -0.01234570611268282,
+            -0.005029099062085152
+          ],
+          "max": [
+            0.017307721078395844,
+            0.002813942264765501,
+            0.04189242795109749
+          ],
+          "size": [
+            0.022277010139077902,
+            0.01515964837744832,
+            0.04692152701318264
+          ]
+        }
+      },
+      "sha256": "cd0e269e6e971c91ace38643bd71008b00c6fb2e3484abdaf0f7839de6c5f0e4"
+    },
+    "Right ear 1-3": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right ear 1-3.STL",
+      "source_sha256": "77b119996f76ec088b8179698b9fbf237d89e576b2b2b92accb5e2f15f592035",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right ear 1-3.STL",
+      "target_triangles": 900,
+      "source_geometry": {
+        "vertices": 564,
+        "edges": 1734,
+        "triangles": 1156,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.792720151798886e-06,
+        "volume": 2.792720151798886e-06,
+        "volume_centroid": [
+          -0.02148072049021721,
+          -0.007845509797334671,
+          0.007579643279314041
+        ],
+        "bbox": {
+          "min": [
+            -0.03279350325465202,
+            -0.022840095683932304,
+            -0.013197286054491997
+          ],
+          "max": [
+            0.004537147004157305,
+            0.00937094446271658,
+            0.02896646223962307
+          ],
+          "size": [
+            0.03733065025880933,
+            0.032211040146648884,
+            0.042163748294115067
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 436,
+        "edges": 1350,
+        "triangles": 900,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7927978629863418e-06,
+        "volume": 2.7927978629863418e-06,
+        "volume_centroid": [
+          -0.021480759605765343,
+          -0.007845558226108551,
+          0.00757941696792841
+        ],
+        "bbox": {
+          "min": [
+            -0.03279350325465202,
+            -0.022840095683932304,
+            -0.013197286054491997
+          ],
+          "max": [
+            0.004537147004157305,
+            0.00937094446271658,
+            0.02896646223962307
+          ],
+          "size": [
+            0.03733065025880933,
+            0.032211040146648884,
+            0.042163748294115067
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 436,
+        "edges": 1350,
+        "triangles": 900,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7927980138851664e-06,
+        "volume": 2.7927980138851664e-06,
+        "volume_centroid": [
+          -0.021480750292539597,
+          -0.007845563814043999,
+          0.007579413242638111
+        ],
+        "bbox": {
+          "min": [
+            -0.03279350325465202,
+            -0.022840095683932304,
+            -0.013197286054491997
+          ],
+          "max": [
+            0.0045371465384960175,
+            0.009370945394039154,
+            0.02896646223962307
+          ],
+          "size": [
+            0.03733064979314804,
+            0.03221104107797146,
+            0.042163748294115067
+          ]
+        }
+      },
+      "sha256": "b81c2221cdbc4dca7f56360f0c078ede09ed6460cb6a5c3ef6acb9610871b2c1"
+    },
+    "Right ear 2-1": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right ear 2-1.STL",
+      "source_sha256": "ec6ff4e3d8e4318776cc1584d301f3897aa2a76f590604144c28479498c89e6a",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right ear 2-1.STL",
+      "target_triangles": 600,
+      "source_geometry": {
+        "vertices": 1245,
+        "edges": 3843,
+        "triangles": 2562,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.6894900482629607e-06,
+        "volume": 2.6894900482629607e-06,
+        "volume_centroid": [
+          0.002959792036563158,
+          0.004198659677058458,
+          -0.00032580530387349427
+        ],
+        "bbox": {
+          "min": [
+            -0.010060145519673824,
+            -0.002313119126483798,
+            -0.01040333416312933
+          ],
+          "max": [
+            0.022486168891191483,
+            0.010093902237713337,
+            0.011263984255492687
+          ],
+          "size": [
+            0.03254631441086531,
+            0.012407021364197135,
+            0.021667318418622017
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 264,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7219766125439622e-06,
+        "volume": 2.7219766125439622e-06,
+        "volume_centroid": [
+          0.003057274501770735,
+          0.004214584827423096,
+          -0.00037528169923461974
+        ],
+        "bbox": {
+          "min": [
+            -0.010274713858962059,
+            -0.0023252160754054785,
+            -0.010318111628293991
+          ],
+          "max": [
+            0.022481659427285194,
+            0.0100866025313735,
+            0.01146412268280983
+          ],
+          "size": [
+            0.03275637328624725,
+            0.01241181860677898,
+            0.02178223431110382
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 264,
+        "edges": 900,
+        "triangles": 600,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 2.7219765702983134e-06,
+        "volume": 2.7219765702983134e-06,
+        "volume_centroid": [
+          0.003057274268940091,
+          0.004214584827423096,
+          -0.0003752816701307893
+        ],
+        "bbox": {
+          "min": [
+            -0.010274713858962059,
+            -0.002325215842574835,
+            -0.010318111628293991
+          ],
+          "max": [
+            0.022481659427285194,
+            0.0100866025313735,
+            0.01146412268280983
+          ],
+          "size": [
+            0.03275637328624725,
+            0.012411818373948336,
+            0.02178223431110382
+          ]
+        }
+      },
+      "sha256": "7c948e45a58d9b88f7e33ca78465fa512d25c968c285d6f731f0ff96c46d1c1b"
+    },
+    "Right ear 2-2": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right ear 2-2.STL",
+      "source_sha256": "a0fcf4e881d75fabeb43a658fdf0cee3b5da9f428b8a4a2b346538e8f34e7bca",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right ear 2-2.STL",
+      "target_triangles": 1200,
+      "source_geometry": {
+        "vertices": 3326,
+        "edges": 9978,
+        "triangles": 6652,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.482641044227362e-07,
+        "volume": 9.482641044227362e-07,
+        "volume_centroid": [
+          0.005938976537436247,
+          -0.004390457645058632,
+          0.018586359918117523
+        ],
+        "bbox": {
+          "min": [
+            -0.004996032454073429,
+            -0.011763911694288254,
+            -0.004994246177375317
+          ],
+          "max": [
+            0.01687418669462204,
+            0.0027535760309547186,
+            0.04216688126325607
+          ],
+          "size": [
+            0.02187021914869547,
+            0.014517487725242972,
+            0.04716112744063139
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 600,
+        "edges": 1800,
+        "triangles": 1200,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.400800713824683e-07,
+        "volume": 9.400800713824683e-07,
+        "volume_centroid": [
+          0.005941061768680811,
+          -0.004393065348267555,
+          0.01859276555478573
+        ],
+        "bbox": {
+          "min": [
+            -0.005025441292673349,
+            -0.011767295189201832,
+            -0.0049933092668652534
+          ],
+          "max": [
+            0.01687980443239212,
+            0.002755196997895837,
+            0.042185764759778976
+          ],
+          "size": [
+            0.02190524572506547,
+            0.014522492187097669,
+            0.04717907402664423
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 600,
+        "edges": 1800,
+        "triangles": 1200,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 9.400803882217062e-07,
+        "volume": 9.400803882217062e-07,
+        "volume_centroid": [
+          0.0059410627000033855,
+          -0.0043930658139288425,
+          0.018592771142721176
+        ],
+        "bbox": {
+          "min": [
+            -0.005025441292673349,
+            -0.011767295189201832,
+            -0.004993308335542679
+          ],
+          "max": [
+            0.01687980443239212,
+            0.002755196765065193,
+            0.042185764759778976
+          ],
+          "size": [
+            0.02190524572506547,
+            0.014522491954267025,
+            0.047179073095321655
+          ]
+        }
+      },
+      "sha256": "24ec1a00005da6ea3e652789ba731ef4cad568ff93ebae358979c0a827aa36ed"
+    },
+    "Right ear roll": {
+      "source": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/Right ear roll.STL",
+      "source_sha256": "6d40c6b6a0c93e26abd71523101e8a283e9986f36068ba165fc0392d25f25365",
+      "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/collision_meshes/Right ear roll.STL",
+      "target_triangles": 400,
+      "source_geometry": {
+        "vertices": 254,
+        "edges": 762,
+        "triangles": 508,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 6.171487948708042e-07,
+        "volume": 6.171487948708042e-07,
+        "volume_centroid": [
+          -1.7378446500515565e-05,
+          2.7251291612628847e-05,
+          -4.931618968839757e-05
+        ],
+        "bbox": {
+          "min": [
+            -0.0052255005575716496,
+            -0.007188304327428341,
+            -0.007478721905499697
+          ],
+          "max": [
+            0.004710369743406773,
+            0.007998169399797916,
+            0.006015418097376823
+          ],
+          "size": [
+            0.009935870300978422,
+            0.015186473727226257,
+            0.01349414000287652
+          ]
+        }
+      },
+      "decimated_geometry_before_shrink": {
+        "vertices": 200,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 6.170689462492744e-07,
+        "volume": 6.170689462492744e-07,
+        "volume_centroid": [
+          -1.7343747458653525e-05,
+          2.7209805921302177e-05,
+          -4.9033846153179184e-05
+        ],
+        "bbox": {
+          "min": [
+            -0.0052255005575716496,
+            -0.007188304327428341,
+            -0.007478721905499697
+          ],
+          "max": [
+            0.004710369743406773,
+            0.007998169399797916,
+            0.006015418097376823
+          ],
+          "size": [
+            0.009935870300978422,
+            0.015186473727226257,
+            0.01349414000287652
+          ]
+        }
+      },
+      "collision_geometry": {
+        "vertices": 200,
+        "edges": 600,
+        "triangles": 400,
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+        "signed_volume": 6.170689465261435e-07,
+        "volume": 6.170689465261435e-07,
+        "volume_centroid": [
+          -1.7343747458653525e-05,
+          2.7209805921302177e-05,
+          -4.9033846153179184e-05
+        ],
+        "bbox": {
+          "min": [
+            -0.0052255005575716496,
+            -0.007188304327428341,
+            -0.007478721905499697
+          ],
+          "max": [
+            0.004710369743406773,
+            0.007998169399797916,
+            0.006015418097376823
+          ],
+          "size": [
+            0.009935870300978422,
+            0.015186473727226257,
+            0.01349414000287652
+          ]
+        }
+      },
+      "sha256": "287ed23ad6413b947a672eb8e19e855a8b377496a95008b5389a29cb99c1dcf4"
+    }
+  },
+  "actual_total_triangles": 27136
+}

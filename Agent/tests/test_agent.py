@@ -32,10 +32,38 @@ from bangboo_agent.output_service import (ActionAudioTrigger, EarSendIntervalMon
                                           ear_stream_payload,
                                           display_command, display_snapshot,
                                           gaze_command, load_audio_timing,
-                                          physical_targets)
+                                          physical_targets,
+                                          simulation_trajectory_values)
 
 
 CONFIG = Path(__file__).parents[1] / "config" / "agent.toml"
+
+
+def test_simulation_trajectory_preserves_continuous_seven_axis_state():
+    positions = np.linspace(-0.3, 0.3, 7)
+    velocities = np.linspace(-0.7, 0.7, 7)
+    accelerations = np.linspace(-1.4, 1.4, 7)
+
+    trajectory = simulation_trajectory_values(
+        positions, velocities, accelerations
+    )
+
+    assert trajectory["names"] == [
+        "pitch_link", "roll_link", "yaw_link", "leftear_pitch_link",
+        "leftear_roll_link", "rightear_pitch_link", "rightear_roll_link",
+    ]
+    np.testing.assert_allclose(trajectory["positions"], positions)
+    np.testing.assert_allclose(trajectory["velocities"], velocities)
+    np.testing.assert_allclose(trajectory["accelerations"], accelerations)
+
+
+def test_simulation_trajectory_is_enabled_without_arming_hardware():
+    output = load_config(CONFIG)["output"]
+    assert output["enabled"] is False
+    assert output["simulation_trajectory_enabled"] is True
+    assert output["simulation_trajectory_topic"] == (
+        "/bangboo/simulation/animation_trajectory"
+    )
 
 
 def _snapshot(*, vision=None, audio=None, physical=None, sequence=1):
@@ -1287,6 +1315,59 @@ def test_read_only_state_api(tmp_path):
             assert response.headers["X-Bangboo-Frame-Sequence"] == "42"
             assert float(response.headers["X-Bangboo-Frame-Age"]) < 1.0
             assert response.read().startswith(b"\xff\xd8")
+    finally:
+        server.shutdown(); server.server_close(); thread.join(timeout=2)
+
+
+def test_action_override_api_accepts_a_playable_action(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StateApiHandler)
+    server.runtime = tmp_path
+    server.asset_summary = {
+        "M1U0I0E0": {"playable": True},
+        "M1U0I0E1": {"playable": False},
+    }
+    server.action_command_queue = Queue(maxsize=1)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    endpoint = f"http://127.0.0.1:{server.server_port}/api/v1/action-override"
+    try:
+        body = json.dumps({"action_code": "M1U0I0E0"}).encode()
+        request = Request(endpoint, data=body, method="POST", headers={
+            "Content-Type": "application/json",
+        })
+        with urlopen(request, timeout=2) as response:
+            assert response.status == 202
+            assert json.load(response) == {
+                "ok": True, "mode": "manual", "action_code": "M1U0I0E0",
+            }
+        command = server.action_command_queue.get(timeout=1)
+        assert command["action_code"] == "M1U0I0E0"
+        assert isinstance(command["command_id"], int)
+    finally:
+        server.shutdown(); server.server_close(); thread.join(timeout=2)
+
+
+def test_action_override_api_can_restore_automatic_decisions(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StateApiHandler)
+    server.runtime = tmp_path
+    server.asset_summary = {}
+    server.action_command_queue = Queue(maxsize=1)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    endpoint = f"http://127.0.0.1:{server.server_port}/api/v1/action-override"
+    try:
+        request = Request(
+            endpoint,
+            data=json.dumps({"action_code": None}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urlopen(request, timeout=2) as response:
+            assert response.status == 202
+            assert json.load(response) == {
+                "ok": True, "mode": "automatic", "action_code": None,
+            }
+        assert server.action_command_queue.get(timeout=1)["action_code"] is None
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=2)
 

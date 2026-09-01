@@ -433,6 +433,23 @@ class EarSendIntervalMonitor:
         }
 
 
+def simulation_trajectory_values(positions, velocities, accelerations) -> dict:
+    """Return one ordered, continuous seven-axis state for simulation only."""
+    arrays = [
+        np.asarray(values, dtype=float)
+        for values in (positions, velocities, accelerations)
+    ]
+    expected = (len(JOINT_NAMES),)
+    if any(values.shape != expected or not np.all(np.isfinite(values)) for values in arrays):
+        raise ValueError("simulation trajectory requires three finite seven-axis vectors")
+    return {
+        "names": list(JOINT_NAMES),
+        "positions": arrays[0].tolist(),
+        "velocities": arrays[1].tolist(),
+        "accelerations": arrays[2].tolist(),
+    }
+
+
 def display_command(display: dict | None) -> str | None:
     if not display:
         return None
@@ -469,32 +486,62 @@ def gaze_command(gaze: dict | None) -> str:
 
 
 class Ros2Publisher:
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, hardware_enabled: bool):
         import rclpy
         from rclpy.node import Node
         from rclpy.signals import SignalHandlerOptions
         from std_msgs.msg import String
+        from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
         self.rclpy, self.String = rclpy, String
+        self.JointTrajectory = JointTrajectory
+        self.JointTrajectoryPoint = JointTrajectoryPoint
+        self.hardware_enabled = bool(hardware_enabled)
         # The supervisor owns SIGINT/SIGTERM.  If rclpy installs handlers in
         # this child, Ctrl+C invalidates the context before the shared stop
         # event reaches the publishing loop.
         rclpy.init(args=None, signal_handler_options=SignalHandlerOptions.NO)
-        self.node = Node("bangboo_agent_physical_output")
-        self.publishers = {
-            "body": self.node.create_publisher(String, config["body_topic"], 10),
-            "body_control": self.node.create_publisher(
-                String, config.get("body_control_topic", "/body_control/test_command"), 10),
-            "display": self.node.create_publisher(String, config["display_topic"], 2),
-            "gaze": self.node.create_publisher(String, config["gaze_topic"], 2),
-            "speaker": self.node.create_publisher(String, config["speaker_topic"], 2),
-        }
+        self.node = Node("bangboo_agent_output")
+        self.publishers = {}
+        if bool(config.get("simulation_trajectory_enabled", True)):
+            self.publishers["simulation_trajectory"] = self.node.create_publisher(
+                JointTrajectory,
+                config.get(
+                    "simulation_trajectory_topic",
+                    "/bangboo/simulation/animation_trajectory",
+                ),
+                10,
+            )
+        if self.hardware_enabled:
+            self.publishers.update({
+                "body": self.node.create_publisher(String, config["body_topic"], 10),
+                "body_control": self.node.create_publisher(
+                    String, config.get("body_control_topic", "/body_control/test_command"), 10),
+                "display": self.node.create_publisher(String, config["display_topic"], 2),
+                "gaze": self.node.create_publisher(String, config["gaze_topic"], 2),
+                "speaker": self.node.create_publisher(String, config["speaker_topic"], 2),
+            })
 
     def send(self, channel: str, value: str) -> bool:
         if not self.rclpy.ok(context=self.node.context):
             return False
         message = self.String(); message.data = value
         self.publishers[channel].publish(message)
+        return True
+
+    def send_simulation_trajectory(self, trajectory: dict) -> bool:
+        publisher = self.publishers.get("simulation_trajectory")
+        if publisher is None or not self.rclpy.ok(context=self.node.context):
+            return False
+        message = self.JointTrajectory()
+        message.header.stamp = self.node.get_clock().now().to_msg()
+        message.joint_names = list(trajectory["names"])
+        point = self.JointTrajectoryPoint()
+        point.positions = list(trajectory["positions"])
+        point.velocities = list(trajectory["velocities"])
+        point.accelerations = list(trajectory["accelerations"])
+        message.points = [point]
+        publisher.publish(message)
         return True
 
     def spin(self) -> None:
@@ -621,7 +668,7 @@ def ear_output_worker(config: dict, target_queue, stop_event) -> None:
             publisher.close()
 
 
-def output_worker(config: dict, ear_target_queue, stop_event) -> None:
+def output_worker(config: dict, ear_target_queue, action_command_queue, stop_event) -> None:
     output_config = config["output"]
     face_tracking_config = config.get("face_tracking", {})
     touch_interaction_config = config.get("touch_interaction", {})
@@ -705,7 +752,10 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     face_attention = FaceAttentionController(face_tracking_config)
     eye_gaze = EyeGazeController(face_tracking_config)
     touch_interaction = TouchInteractionController(touch_interaction_config)
-    publisher = Ros2Publisher(output_config) if output_config["enabled"] else None
+    hardware_enabled = bool(output_config["enabled"])
+    publisher = Ros2Publisher(output_config, hardware_enabled) \
+        if hardware_enabled or output_config.get("simulation_trajectory_enabled", True) \
+        else None
     runtime = Path(config["paths"]["runtime"])
     decision_path = runtime / "decision_snapshot.json"
     perception_path = runtime / "perception_snapshot.json"
@@ -723,6 +773,7 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
     gaze_period = 1.0 / float(output_config.get("gaze_publish_fps", 30.0))
     next_display = next_gaze = 0.0
     last_action = last_display = None
+    manual_action = None
     next_body_arm_retry = 0.0
     next_snapshot = 0.0
     next_deadline = time.monotonic()
@@ -733,12 +784,29 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
             perception = perception_reader.latest()
             face_attention.update_from_perception(perception, started)
             decision_age = started - float(decision.get("monotonic_at", started))
-            requested = decision.get("action_code", "M4U0I0E1")
-            requested_variant = decision.get("motion_variant")
+            automatic_action = decision.get("action_code", "M4U0I0E1")
+            automatic_variant = decision.get("motion_variant")
             if decision_age > float(output_config["stale_decision_seconds"]):
-                requested = "COMMAND_STOP"
-                requested_variant = None
-            player.request(requested, started, requested_variant)
+                automatic_action = "COMMAND_STOP"
+                automatic_variant = None
+            manual_command = drain_latest(action_command_queue)
+            restart_manual = False
+            if manual_command is not None:
+                manual_action = manual_command.get("action_code")
+                restart_manual = manual_action is not None
+            safety_active = automatic_action in {"COMMAND_STOP", "SAFETY_OVERRIDE"}
+            requested = (
+                automatic_action
+                if safety_active or manual_action is None
+                else manual_action
+            )
+            requested_variant = (
+                automatic_variant if requested == automatic_action else None
+            )
+            player.request(
+                requested, started, requested_variant,
+                restart=restart_manual and not safety_active,
+            )
             sample = player.sample(started)
             attended_joints, face_tracking_state = face_attention.apply(
                 sample["joints"],
@@ -801,6 +869,12 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
             audio_command, audio_timing = audio_trigger.update(sample, audio, now=started)
 
             if publisher:
+                publisher.send_simulation_trajectory(simulation_trajectory_values(
+                    limited_joints,
+                    player.last_velocity,
+                    player.last_acceleration,
+                ))
+            if publisher and hardware_enabled:
                 publisher.send("body", targets["body_payload"])
                 # The default idle action is streamed immediately at startup; it
                 # must not arm the motors. A real Agent action explicitly arms once.
@@ -826,6 +900,7 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
                         publisher.send("display", "clear")
                         last_display = None
                     last_action = sample.get("code")
+            if publisher:
                 publisher.spin()
 
             display_value = display_snapshot(display)
@@ -834,7 +909,9 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
             snapshot = {
                 "schema_version": 1,
                 "instance_id": config.get("_instance", {}).get("instance_id"),
-                "hardware_enabled": bool(publisher),
+                "hardware_enabled": hardware_enabled,
+                "control_mode": "manual" if manual_action is not None else "automatic",
+                "manual_action": manual_action,
                 "requested_action": requested, "active_action": sample.get("code"),
                 "requested_variant": requested_variant, "active_variant": sample.get("variant"),
                 "phase": sample["phase"], "frame": sample["frame"], "fps": sample["fps"],
@@ -899,7 +976,8 @@ def output_worker(config: dict, ear_target_queue, stop_event) -> None:
         snapshot_sink.close()
         if publisher:
             try:
-                publisher.send("speaker", "stop")
-                publisher.send("gaze", gaze_command(None))
+                if hardware_enabled:
+                    publisher.send("speaker", "stop")
+                    publisher.send("gaze", gaze_command(None))
             finally:
                 publisher.close()

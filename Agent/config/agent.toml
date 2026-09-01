@@ -6,10 +6,10 @@ runtime = "runtime"
 user_library = "private/user_library"
 
 [camera]
-# Temporarily disable camera capture and all downstream visual recognition so
-# the ear command/feedback timing test is not competing with vision inference.
-enabled = false
-backend = "ros2_image"
+# Read the local USB camera directly for the web B-line preview and vision
+# inference. Switch back to ros2_image only when a camera ROS publisher exists.
+enabled = true
+backend = "opencv"
 topic = "/camera/image_raw"
 frame_timeout_seconds = 3.0
 device = "auto"
@@ -48,8 +48,8 @@ reconnect_max_seconds = 8.0
 
 [audio_input]
 enabled = true
-backend = "remote_http"
-device = "default"
+backend = "arecord"
+device = "plughw:CARD=Camera,DEV=0"
 sample_rate = 16000
 chunk_ms = 20
 publish_fps = 10.0
@@ -185,6 +185,10 @@ recent_touch_seconds = 5.0
 # Actual ROS 2 output is safety-gated. Use --enable-hardware after checking
 # mechanical clearance, zero positions, CAN, serial devices and emergency stop.
 enabled = false
+# Local ROS 2 trajectory for Isaac Sim. This publisher is independent of the
+# physical-output safety gate above and can never arm body or ear hardware.
+simulation_trajectory_enabled = true
+simulation_trajectory_topic = "/bangboo/simulation/animation_trajectory"
 update_fps = 100.0
 # The hardware ear loop is 50 Hz. Publish one state-continuous target per
 # control tick instead of making the controller re-plan twice per tick.

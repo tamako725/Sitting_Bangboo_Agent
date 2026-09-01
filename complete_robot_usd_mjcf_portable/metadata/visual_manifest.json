@@ -1,0 +1,86 @@
+{
+  "generator": "/home/mytheo/project/并联测试耳朵_urdf1/scripts/prepare_complete_robot_assets.py",
+  "output_directory": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes",
+  "link_count": 33,
+  "alignment_new_ear_base_to_current_neck_yaw": {
+    "rotation": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "translation_m": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "combined_neck_yaw": {
+    "output": "/home/mytheo/project/并联测试耳朵_urdf1/generated/complete_robot/visual_meshes/neck yaw.STL",
+    "output_sha256": "6f77501c22da8905b79890d300cdc5cc58dac16063124a726016797f4453894d",
+    "triangles": 5646,
+    "bounds": [
+      [
+        -0.061633236706256866,
+        -0.09029605239629745,
+        -0.027180014178156853
+      ],
+      [
+        0.05268118530511856,
+        0.09104897081851959,
+        0.07148526608943939
+      ]
+    ],
+    "current_source": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/neck yaw.STL",
+    "current_triangles": 3430,
+    "ear_base_source": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/base_link.STL",
+    "ear_base_triangles": 4994,
+    "shared_triangles_removed": 2778,
+    "ear_mount_triangles_added": 2216
+  },
+  "linked_sources": {
+    "base_link": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/base_link.STL",
+    "Left arm 1-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Left arm 1-1.STL",
+    "Left arm 1-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Left arm 1-2.STL",
+    "Left arm 1-3": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Left arm 1-3.STL",
+    "Left arm 2-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Left arm 2-1.STL",
+    "Left arm 2-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Left arm 2-2.STL",
+    "Left arm roll": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Left arm roll.STL",
+    "Right arm 1-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Right arm 1-1.STL",
+    "Right arm 1-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Right arm 1-2.STL",
+    "Right arm 1-3": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Right arm 1-3.STL",
+    "Right arm 2-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Right arm 2-1.STL",
+    "Right arm 2-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Right arm 2-2.STL",
+    "Right arm roll": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/Right arm roll.STL",
+    "neck 1-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/neck 1-1.STL",
+    "neck 1-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/neck 1-2.STL",
+    "neck 1-3": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/neck 1-3.STL",
+    "neck 2-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/neck 2-1.STL",
+    "neck 2-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/neck 2-2.STL",
+    "neck 3-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/neck 3-1.STL",
+    "neck 3-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-总装装配体829 (2)/坐姿布-总装装配体829/meshes/neck 3-2.STL",
+    "Left ear 1-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Left ear 1-1.STL",
+    "Left ear 1-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Left ear 1-2.STL",
+    "Left ear 1-3": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Left ear 1-3.STL",
+    "Left ear 2-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Left ear 2-1.STL",
+    "Left ear 2-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Left ear 2-2.STL",
+    "Left ear roll": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Left ear roll.STL",
+    "Right ear 1-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Right ear 1-1.STL",
+    "Right ear 1-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Right ear 1-2.STL",
+    "Right ear 1-3": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Right ear 1-3.STL",
+    "Right ear 2-1": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Right ear 2-1.STL",
+    "Right ear 2-2": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Right ear 2-2.STL",
+    "Right ear roll": "/home/mytheo/project/并联测试耳朵_urdf1/坐姿布-耳朵/meshes/Right ear roll.STL"
+  }
+}

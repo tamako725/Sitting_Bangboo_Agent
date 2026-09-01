@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
+from http.server import BaseHTTPRequestHandler
 import importlib.util
 import json
 import math
@@ -8,7 +9,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).parents[1]
@@ -30,6 +31,143 @@ def write_lottie(path: Path, **overrides) -> Path:
 
 
 class SimulationTests(unittest.TestCase):
+    def test_agent_output_display_is_forwarded_even_when_hardware_is_disabled(self):
+        image = simulation.AgentApiPoller._display_command({
+            "hardware_enabled": False,
+            "display": {"type": "image", "path": "/tmp/face frame.png"},
+        })
+        lottie = simulation.AgentApiPoller._display_command({
+            "hardware_enabled": False,
+            "display": {"type": "lottie", "path": "/tmp/face motion.json", "frame": 17},
+        })
+        self.assertEqual(image, "image /tmp/face frame.png")
+        self.assertEqual(lottie, "lottie /tmp/face motion.json 17")
+        self.assertIsNone(simulation.AgentApiPoller._display_command({"display": None}))
+
+    def test_expression_raster_round_trip_is_640_by_262_and_sequence_versioned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.html").write_text("ok", encoding="utf-8")
+            state = simulation.SimulationState(root, simulation.HostAudioPlayer(False))
+            context = simulation.WebContext(state, "http://127.0.0.1:1")
+            handler = partial(simulation.SimulationHandler, directory=str(root))
+            httpd = simulation.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            httpd.context = context
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{httpd.server_port}"
+            # The server only needs the fixed PNG signature/IHDR fields to
+            # validate the browser-produced face frame; image decoding stays
+            # on the Isaac side.
+            png = (
+                b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR"
+                + (640).to_bytes(4, "big") + (262).to_bytes(4, "big")
+                + b"\x08\x06\x00\x00\x00" + b"payload"
+            )
+            try:
+                request = Request(
+                    f"{base_url}/api/expression-frame",
+                    data=png,
+                    method="POST",
+                    headers={
+                        "Content-Type": "image/png",
+                        "X-Bangboo-Expression-Key": "lottie:4:27",
+                    },
+                )
+                with urlopen(request, timeout=1.0) as response:
+                    self.assertEqual(json.load(response)["sequence"], 1)
+
+                with urlopen(f"{base_url}/api/expression-frame", timeout=1.0) as response:
+                    self.assertEqual(response.headers.get_content_type(), "image/png")
+                    self.assertEqual(response.headers["X-Bangboo-Expression-Sequence"], "1")
+                    self.assertEqual(response.headers["X-Bangboo-Expression-Key"], "lottie:4:27")
+                    self.assertEqual(response.read(), png)
+
+                expression = state.snapshot()["expression"]
+                self.assertEqual(expression["raster_sequence"], 1)
+                self.assertEqual(expression["raster_key"], "lottie:4:27")
+                self.assertEqual(expression["raster_url"], "/api/expression-frame")
+            finally:
+                context.stop()
+                httpd.shutdown(); httpd.server_close(); thread.join(timeout=1.0)
+
+    def test_expression_raster_rejects_wrong_dimensions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False)
+            )
+            wrong = (
+                b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR"
+                + (320).to_bytes(4, "big") + (262).to_bytes(4, "big")
+                + b"\x08\x06\x00\x00\x00"
+            )
+            with self.assertRaisesRegex(ValueError, "640x262"):
+                state.update_expression_raster(wrong, "image/png", "bad")
+
+    def test_fresh_simulation_trajectory_drives_isaac_with_derivatives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False)
+            )
+            positions = [0.1, -0.2, 0.3, -0.4, 0.5, 0.6, -0.7]
+            velocities = [value * 2.0 for value in positions]
+            accelerations = [value * 3.0 for value in positions]
+            state.update_simulation_trajectory(
+                simulation.JOINT_NAMES,
+                positions,
+                velocities,
+                accelerations,
+                now=100.0,
+            )
+            state.update_agent(None, None, {
+                "active_action": "M2U1I0E0",
+                "phase": "loop",
+                "frame": 37,
+            }, None, now=100.0)
+
+            packet = json.loads(state.isaac_task_packet(now=100.01))
+
+            self.assertEqual(packet["source"], "simulation_trajectory")
+            self.assertEqual(packet["source_monotonic"], 100.0)
+            self.assertEqual(len(packet["tasks"]["Left ear"]), 2)
+            self.assertEqual(len(packet["task_velocities"]["Left ear"]), 2)
+            self.assertEqual(len(packet["task_accelerations"]["neck"]), 4)
+            self.assertTrue(all(math.isfinite(value) for value in (
+                packet["tasks"]["Left ear"]
+                + packet["task_velocities"]["Left ear"]
+                + packet["task_accelerations"]["neck"]
+            )))
+            self.assertEqual(packet["context"]["action"], "M2U1I0E0")
+            self.assertEqual(packet["context"]["phase"], "loop")
+            self.assertEqual(packet["context"]["frame"], 37)
+            snapshot = state.snapshot(now=100.01)
+            self.assertEqual(snapshot["target_source"], "simulation_trajectory")
+            self.assertEqual(snapshot["targets"], positions)
+
+    def test_isaac_neutral_override_holds_zero_tasks_until_released(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False)
+            )
+            positions = [0.1, -0.2, 0.3, -0.4, 0.5, 0.6, -0.7]
+            state.update_simulation_trajectory(
+                simulation.JOINT_NAMES,
+                positions,
+                [0.0] * 7,
+                [0.0] * 7,
+                now=100.0,
+            )
+
+            state.set_isaac_neutral_override(True)
+            neutral = json.loads(state.isaac_task_packet(now=100.01))
+            self.assertEqual(neutral["source"], "calibration_neutral")
+            self.assertEqual(neutral["tasks"]["neck"], [0.0, 0.0, 0.0, 0.0])
+            self.assertTrue(state.snapshot(now=100.01)["robot_state"]["task_command"]["neutral_override"])
+
+            state.set_isaac_neutral_override(False)
+            resumed = json.loads(state.isaac_task_packet(now=100.02))
+            self.assertEqual(resumed["source"], "simulation_trajectory")
+
     def test_host_audio_can_target_a_named_alsa_device(self):
         player = simulation.HostAudioPlayer(
             True, "plughw:CARD=MAX98357A,DEV=0")
@@ -238,6 +376,24 @@ class SimulationTests(unittest.TestCase):
             self.assertFalse(watchdog.check(now=14.0))
             self.assertEqual(receiver.restart_count, 1)
 
+    def test_ros_watchdog_keeps_receiver_when_simulation_trajectory_is_fresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(
+                Path(directory), simulation.HostAudioPlayer(False))
+            state.update_agent(
+                None, None, {"hardware_enabled": True}, None, now=10.0)
+            state.update_simulation_trajectory(
+                simulation.JOINT_NAMES,
+                [0.0] * 7,
+                [0.0] * 7,
+                [0.0] * 7,
+                now=13.0,
+            )
+            state.update_agent(
+                None, None, {"hardware_enabled": True}, None, now=13.0)
+
+            self.assertFalse(state.ros_recovery_needed(now=13.1, stale_seconds=3.0))
+
     def test_snapshot_switches_back_from_agent_fallback_when_ros_recovers(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(
@@ -402,6 +558,131 @@ class SimulationTests(unittest.TestCase):
                 httpd.server_close()
                 thread.join(timeout=1.0)
 
+    def test_actions_endpoint_proxies_the_agent_playable_catalog(self):
+        class AgentHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                payload = json.dumps({
+                    "actions": {"M1U0I0E0": {"playable": True}},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.html").write_text("ok", encoding="utf-8")
+            upstream = simulation.ThreadingHTTPServer(("127.0.0.1", 0), AgentHandler)
+            upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+            upstream_thread.start()
+            state = simulation.SimulationState(root, simulation.HostAudioPlayer(False))
+            context = simulation.WebContext(
+                state, f"http://127.0.0.1:{upstream.server_port}"
+            )
+            handler = partial(simulation.SimulationHandler, directory=str(root))
+            httpd = simulation.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            httpd.context = context
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urlopen(
+                    f"http://127.0.0.1:{httpd.server_port}/api/actions", timeout=1.0
+                ) as response:
+                    self.assertEqual(json.load(response), {
+                        "actions": {"M1U0I0E0": {"playable": True}},
+                    })
+            finally:
+                context.stop()
+                httpd.shutdown(); httpd.server_close(); thread.join(timeout=1.0)
+                upstream.shutdown(); upstream.server_close()
+                upstream_thread.join(timeout=1.0)
+
+    def test_action_override_endpoint_forwards_manual_selection_to_agent(self):
+        received = []
+
+        class AgentHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                received.append(json.loads(self.rfile.read(length)))
+                payload = json.dumps({
+                    "ok": True, "mode": "manual", "action_code": "M2U0I0E0",
+                }).encode()
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.html").write_text("ok", encoding="utf-8")
+            upstream = simulation.ThreadingHTTPServer(("127.0.0.1", 0), AgentHandler)
+            upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+            upstream_thread.start()
+            state = simulation.SimulationState(root, simulation.HostAudioPlayer(False))
+            context = simulation.WebContext(
+                state, f"http://127.0.0.1:{upstream.server_port}"
+            )
+            handler = partial(simulation.SimulationHandler, directory=str(root))
+            httpd = simulation.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            httpd.context = context
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                body = json.dumps({"action_code": "M2U0I0E0"}).encode()
+                request = Request(
+                    f"http://127.0.0.1:{httpd.server_port}/api/action-override",
+                    data=body,
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlopen(request, timeout=1.0) as response:
+                    self.assertEqual(response.status, 202)
+                    self.assertEqual(json.load(response)["mode"], "manual")
+                self.assertEqual(received, [{"action_code": "M2U0I0E0"}])
+            finally:
+                context.stop()
+                httpd.shutdown(); httpd.server_close(); thread.join(timeout=1.0)
+                upstream.shutdown(); upstream.server_close()
+                upstream_thread.join(timeout=1.0)
+
+    def test_isaac_neutral_endpoint_enters_and_releases_calibration_hold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.html").write_text("ok", encoding="utf-8")
+            state = simulation.SimulationState(root, simulation.HostAudioPlayer(False))
+            context = simulation.WebContext(state, "http://127.0.0.1:1")
+            handler = partial(simulation.SimulationHandler, directory=str(root))
+            httpd = simulation.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            httpd.context = context
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for active in (True, False):
+                    request = Request(
+                        f"http://127.0.0.1:{httpd.server_port}/api/isaac-neutral",
+                        data=json.dumps({"active": active}).encode(),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urlopen(request, timeout=1.0) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.load(response), {
+                            "ok": True,
+                            "neutral_override": active,
+                        })
+                    self.assertEqual(state.isaac_neutral_override, active)
+            finally:
+                context.stop()
+                httpd.shutdown(); httpd.server_close(); thread.join(timeout=1.0)
+
     def test_touch_input_supports_front_back_and_deadman_release(self):
         with tempfile.TemporaryDirectory() as directory:
             state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
@@ -453,6 +734,37 @@ class SimulationTests(unittest.TestCase):
             self.assertFalse(stale)
             self.assertEqual(context.wait_vision(None, timeout=0.01)[:2],
                              (b"jpeg-frame", "123.456"))
+
+    def test_isaac_controller_status_exposes_ik_error_and_link_poses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
+            state.update_isaac_link_poses(json.dumps({
+                "stamp": 1.0,
+                "links": {"base_link": {"p": [0, 0, 0], "q": [0, 0, 0, 1]}},
+                "controller": {
+                    "mode": "agent_animation",
+                    "sequence": 9,
+                    "closure_m": 1.0e-7,
+                    "error": "ik_rejected: unreachable",
+                },
+            }))
+            robot = state.snapshot()["robot_state"]
+            self.assertEqual(robot["controller"]["sequence"], 9)
+            self.assertEqual(robot["error"], "ik_rejected: unreachable")
+            self.assertIn("base_link", robot["link_poses"])
+
+    def test_isaac_status_remains_fresh_without_web_link_pose_stream(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = simulation.SimulationState(Path(directory), simulation.HostAudioPlayer(False))
+            state.update_isaac_link_poses(json.dumps({
+                "stamp": 1.0,
+                "links": {},
+                "controller": {"mode": "agent_animation", "sequence": 12, "error": None},
+            }))
+            robot = state.snapshot()["robot_state"]
+            self.assertTrue(robot["fresh"])
+            self.assertEqual(robot["link_poses"], {})
+            self.assertEqual(robot["controller"]["sequence"], 12)
 
     def test_runtime_source_does_not_reference_old_project(self):
         sources = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "src").glob("*.py"))

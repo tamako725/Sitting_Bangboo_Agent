@@ -1,0 +1,414 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujoco model="complete_robot_closed_chain">
+  <compiler angle="radian" autolimits="true" inertiafromgeom="false" balanceinertia="false" discardvisual="false" />
+  <option timestep="0.001" gravity="0 0 -9.81" integrator="implicitfast" iterations="100" ls_iterations="50" cone="elliptic" />
+  <size njmax="2000" nconmax="1000" />
+  <default>
+    <joint damping="0.001" armature="1e-8" />
+    <default class="visual">
+      <geom contype="0" conaffinity="0" group="1" rgba="0.72 0.76 0.82 1" />
+    </default>
+    <default class="collision">
+      <geom contype="1" conaffinity="1" condim="3" group="3" friction="0.8 0.02 0.001" rgba="0.25 0.45 0.8 0" />
+    </default>
+    <default class="closure_site">
+      <site type="sphere" size="0.0004" rgba="1 0.2 0.1 0" />
+    </default>
+  </default>
+  <asset>
+    <mesh name="visual_Left_arm_1_1" file="../assets/visual_meshes/Left arm 1-1.STL" />
+    <mesh name="collision_Left_arm_1_1" file="../assets/collision_meshes/Left arm 1-1.STL" />
+    <mesh name="visual_Left_arm_1_2" file="../assets/visual_meshes/Left arm 1-2.STL" />
+    <mesh name="collision_Left_arm_1_2" file="../assets/collision_meshes/Left arm 1-2.STL" />
+    <mesh name="visual_Left_arm_1_3" file="../assets/visual_meshes/Left arm 1-3.STL" />
+    <mesh name="collision_Left_arm_1_3" file="../assets/collision_meshes/Left arm 1-3.STL" />
+    <mesh name="visual_Left_arm_2_1" file="../assets/visual_meshes/Left arm 2-1.STL" />
+    <mesh name="collision_Left_arm_2_1" file="../assets/collision_meshes/Left arm 2-1.STL" />
+    <mesh name="visual_Left_arm_2_2" file="../assets/visual_meshes/Left arm 2-2.STL" />
+    <mesh name="collision_Left_arm_2_2" file="../assets/collision_meshes/Left arm 2-2.STL" />
+    <mesh name="visual_Left_arm_roll" file="../assets/visual_meshes/Left arm roll.STL" />
+    <mesh name="collision_Left_arm_roll" file="../assets/collision_meshes/Left arm roll.STL" />
+    <mesh name="visual_Left_ear_1_1" file="../assets/visual_meshes/Left ear 1-1.STL" />
+    <mesh name="collision_Left_ear_1_1" file="../assets/collision_meshes/Left ear 1-1.STL" />
+    <mesh name="visual_Left_ear_1_2" file="../assets/visual_meshes/Left ear 1-2.STL" />
+    <mesh name="collision_Left_ear_1_2" file="../assets/collision_meshes/Left ear 1-2.STL" />
+    <mesh name="visual_Left_ear_1_3" file="../assets/visual_meshes/Left ear 1-3.STL" />
+    <mesh name="collision_Left_ear_1_3" file="../assets/collision_meshes/Left ear 1-3.STL" />
+    <mesh name="visual_Left_ear_2_1" file="../assets/visual_meshes/Left ear 2-1.STL" />
+    <mesh name="collision_Left_ear_2_1" file="../assets/collision_meshes/Left ear 2-1.STL" />
+    <mesh name="visual_Left_ear_2_2" file="../assets/visual_meshes/Left ear 2-2.STL" />
+    <mesh name="collision_Left_ear_2_2" file="../assets/collision_meshes/Left ear 2-2.STL" />
+    <mesh name="visual_Left_ear_roll" file="../assets/visual_meshes/Left ear roll.STL" />
+    <mesh name="collision_Left_ear_roll" file="../assets/collision_meshes/Left ear roll.STL" />
+    <mesh name="visual_Right_arm_1_1" file="../assets/visual_meshes/Right arm 1-1.STL" />
+    <mesh name="collision_Right_arm_1_1" file="../assets/collision_meshes/Right arm 1-1.STL" />
+    <mesh name="visual_Right_arm_1_2" file="../assets/visual_meshes/Right arm 1-2.STL" />
+    <mesh name="collision_Right_arm_1_2" file="../assets/collision_meshes/Right arm 1-2.STL" />
+    <mesh name="visual_Right_arm_1_3" file="../assets/visual_meshes/Right arm 1-3.STL" />
+    <mesh name="collision_Right_arm_1_3" file="../assets/collision_meshes/Right arm 1-3.STL" />
+    <mesh name="visual_Right_arm_2_1" file="../assets/visual_meshes/Right arm 2-1.STL" />
+    <mesh name="collision_Right_arm_2_1" file="../assets/collision_meshes/Right arm 2-1.STL" />
+    <mesh name="visual_Right_arm_2_2" file="../assets/visual_meshes/Right arm 2-2.STL" />
+    <mesh name="collision_Right_arm_2_2" file="../assets/collision_meshes/Right arm 2-2.STL" />
+    <mesh name="visual_Right_arm_roll" file="../assets/visual_meshes/Right arm roll.STL" />
+    <mesh name="collision_Right_arm_roll" file="../assets/collision_meshes/Right arm roll.STL" />
+    <mesh name="visual_Right_ear_1_1" file="../assets/visual_meshes/Right ear 1-1.STL" />
+    <mesh name="collision_Right_ear_1_1" file="../assets/collision_meshes/Right ear 1-1.STL" />
+    <mesh name="visual_Right_ear_1_2" file="../assets/visual_meshes/Right ear 1-2.STL" />
+    <mesh name="collision_Right_ear_1_2" file="../assets/collision_meshes/Right ear 1-2.STL" />
+    <mesh name="visual_Right_ear_1_3" file="../assets/visual_meshes/Right ear 1-3.STL" />
+    <mesh name="collision_Right_ear_1_3" file="../assets/collision_meshes/Right ear 1-3.STL" />
+    <mesh name="visual_Right_ear_2_1" file="../assets/visual_meshes/Right ear 2-1.STL" />
+    <mesh name="collision_Right_ear_2_1" file="../assets/collision_meshes/Right ear 2-1.STL" />
+    <mesh name="visual_Right_ear_2_2" file="../assets/visual_meshes/Right ear 2-2.STL" />
+    <mesh name="collision_Right_ear_2_2" file="../assets/collision_meshes/Right ear 2-2.STL" />
+    <mesh name="visual_Right_ear_roll" file="../assets/visual_meshes/Right ear roll.STL" />
+    <mesh name="collision_Right_ear_roll" file="../assets/collision_meshes/Right ear roll.STL" />
+    <mesh name="visual_base_link" file="../assets/visual_meshes/base_link.STL" />
+    <mesh name="collision_base_link" file="../assets/collision_meshes/base_link.STL" />
+    <mesh name="visual_neck_1_1" file="../assets/visual_meshes/neck 1-1.STL" />
+    <mesh name="collision_neck_1_1" file="../assets/collision_meshes/neck 1-1.STL" />
+    <mesh name="visual_neck_1_2" file="../assets/visual_meshes/neck 1-2.STL" />
+    <mesh name="collision_neck_1_2" file="../assets/collision_meshes/neck 1-2.STL" />
+    <mesh name="visual_neck_1_3" file="../assets/visual_meshes/neck 1-3.STL" />
+    <mesh name="collision_neck_1_3" file="../assets/collision_meshes/neck 1-3.STL" />
+    <mesh name="visual_neck_2_1" file="../assets/visual_meshes/neck 2-1.STL" />
+    <mesh name="collision_neck_2_1" file="../assets/collision_meshes/neck 2-1.STL" />
+    <mesh name="visual_neck_2_2" file="../assets/visual_meshes/neck 2-2.STL" />
+    <mesh name="collision_neck_2_2" file="../assets/collision_meshes/neck 2-2.STL" />
+    <mesh name="visual_neck_3_1" file="../assets/visual_meshes/neck 3-1.STL" />
+    <mesh name="collision_neck_3_1" file="../assets/collision_meshes/neck 3-1.STL" />
+    <mesh name="visual_neck_3_2" file="../assets/visual_meshes/neck 3-2.STL" />
+    <mesh name="collision_neck_3_2" file="../assets/collision_meshes/neck 3-2.STL" />
+    <mesh name="visual_neck_yaw" file="../assets/visual_meshes/neck yaw.STL" />
+    <mesh name="collision_neck_yaw" file="../assets/collision_meshes/neck yaw.STL" />
+  </asset>
+  <worldbody>
+    <body name="base_link">
+      <inertial pos="0.00100210023556192 -9.49519463160908e-05 -0.000340728330650429" mass="0.166202322974352" fullinertia="0.000355274668601397 0.000346418375598389 0.000693219966242345 -6.43760866654803e-07 -3.30329203864832e-06 3.93403114684463e-08" />
+      <geom class="visual" type="mesh" mesh="visual_base_link" />
+      <geom class="collision" type="mesh" mesh="collision_base_link" />
+      <body name="Left_arm_1_1" pos="0.01155 -0.085792 -0.01625">
+        <inertial pos="-0.00418444168812369 0.00249005062310731 0.00190403993819327" mass="0.00290112420626155" fullinertia="2.71744631359136e-07 1.54412656168874e-07 1.80705107470666e-07 -1.01572787216891e-22 -5.21078765585719e-23 4.84106339899749e-08" />
+        <joint name="Left_arm_1_1" type="hinge" pos="0 0 0" axis="1 0 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_Left_arm_1_1" />
+        <geom class="collision" type="mesh" mesh="collision_Left_arm_1_1" />
+        <site class="closure_site" name="Left_arm_1_1_to_1_2_Spherical_site1" pos="-0.004675 0.015888 0.012149" />
+      </body>
+      <body name="Left_arm_2_1" pos="-0.01155 -0.085792 -0.01625">
+        <inertial pos="0.00418444168812361 0.00249005062310728 0.00190403993819323" mass="0.00290112420626155" fullinertia="2.71744631359136e-07 1.54412656168874e-07 1.80705107470667e-07 1.65252385713731e-23 2.37078221401593e-23 4.84106339899748e-08" />
+        <joint name="Left_arm_2_1" type="hinge" pos="0 0 0" axis="-1 0 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_Left_arm_2_1" />
+        <geom class="collision" type="mesh" mesh="collision_Left_arm_2_1" />
+        <site class="closure_site" name="Left_arm_2_1_to_2_2_Spherical_site1" pos="0.004675 0.015888 0.012149" />
+      </body>
+      <body name="Left_arm_roll" pos="0 -0.13521 0.017781">
+        <inertial pos="-3.06104246023655e-08 2.46701740008737e-08 -3.9813958033208e-10" mass="0.00114462180392965" fullinertia="1.34658610583157e-08 5.7365444667967e-08 5.67411544944084e-08 -4.27876259009923e-14 7.14064704506813e-15 7.62253255424391e-16" />
+        <joint name="Left_arm_roll" type="hinge" pos="0 0 0" axis="0 -1 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_Left_arm_roll" />
+        <geom class="collision" type="mesh" mesh="collision_Left_arm_roll" />
+        <body name="Left_arm_1_3" pos="0.006875 0.015891 0.012149">
+          <inertial pos="-0.00687500000000123 -0.0380871550516679 -0.0295013920923969" mass="0.0125333664658115" fullinertia="6.45881034605981e-06 3.86416031471172e-06 5.37217452815254e-06 -3.54095311017905e-19 -2.76844212338551e-19 3.05649256232679e-06" />
+          <joint name="Left_arm_roll_to_output_Pitch" type="hinge" pos="-0.006875 -0.015891 -0.012149" axis="1 0 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+          <geom class="visual" type="mesh" mesh="visual_Left_arm_1_3" />
+          <geom class="collision" type="mesh" mesh="collision_Left_arm_1_3" />
+          <body name="Left_arm_1_2" pos="0 0.049415 -0.034031">
+            <inertial pos="-2.1385896525894e-10 -0.0247077204857547 0.017015538484275" mass="0.00206804662087931" fullinertia="8.20661363049411e-08 3.45080736803538e-08 5.70197656260034e-08 -1.04018372976602e-13 7.16877001949807e-14 -2.94888874894091e-08" />
+            <joint name="Left_arm_output_to_1_2_Spherical" type="ball" pos="0 -0.049415 0.034031" />
+            <geom class="visual" type="mesh" mesh="visual_Left_arm_1_2" />
+            <geom class="collision" type="mesh" mesh="collision_Left_arm_1_2" />
+            <site class="closure_site" name="Left_arm_1_1_to_1_2_Spherical_site2" pos="0 0 0" />
+          </body>
+          <body name="Left_arm_2_2" pos="-0.01375 0.049415 -0.034031">
+            <inertial pos="-2.13858973932557e-10 -0.0247077204857547 0.017015538484275" mass="0.00206804662087931" fullinertia="8.20661363049412e-08 3.45080736803538e-08 5.70197656260035e-08 -1.04018372947135e-13 7.16877001779416e-14 -2.94888874894091e-08" />
+            <joint name="Left_arm_output_to_2_2_Spherical" type="ball" pos="0 -0.049415 0.034031" />
+            <geom class="visual" type="mesh" mesh="visual_Left_arm_2_2" />
+            <geom class="collision" type="mesh" mesh="collision_Left_arm_2_2" />
+            <site class="closure_site" name="Left_arm_2_1_to_2_2_Spherical_site2" pos="0 0 0" />
+          </body>
+        </body>
+      </body>
+      <body name="Right_arm_1_1" pos="0.01155 0.085792 -0.01625">
+        <inertial pos="-0.00418444168812361 -0.00249005062310725 0.00190403993819323" mass="0.00290112420626155" fullinertia="2.71744631359135e-07 1.54412656168873e-07 1.80705107470666e-07 6.09632507304767e-23 -5.19562623319147e-23 -4.84106339899751e-08" />
+        <joint name="Right_arm_1_1" type="hinge" pos="0 0 0" axis="1 0 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_Right_arm_1_1" />
+        <geom class="collision" type="mesh" mesh="collision_Right_arm_1_1" />
+        <site class="closure_site" name="Right_arm_1_1_to_1_2_Spherical_site1" pos="-0.004675 -0.015888 0.012149" />
+      </body>
+      <body name="Right_arm_2_1" pos="-0.01155 0.085792 -0.01625">
+        <inertial pos="0.0041844416881237 -0.00249005062310734 0.00190403993819326" mass="0.00290112420626154" fullinertia="2.71744631359134e-07 1.54412656168872e-07 1.80705107470666e-07 2.55480577642525e-23 9.69849642402804e-24 -4.84106339899754e-08" />
+        <joint name="Right_arm_2_1" type="hinge" pos="0 0 0" axis="-1 0 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_Right_arm_2_1" />
+        <geom class="collision" type="mesh" mesh="collision_Right_arm_2_1" />
+        <site class="closure_site" name="Right_arm_2_1_to_2_2_Spherical_site1" pos="0.004675 -0.015888 0.012149" />
+      </body>
+      <body name="Right_arm_roll" pos="0 0.13521 0.017781">
+        <inertial pos="3.06104245975867e-08 -2.46701739869959e-08 -3.98139587270974e-10" mass="0.00114462180392965" fullinertia="1.34658610583156e-08 5.73654446679668e-08 5.67411544944082e-08 -4.27876259234698e-14 -7.14064705207242e-15 -7.62253251881375e-16" />
+        <joint name="Right_arm_roll" type="hinge" pos="0 0 0" axis="0 1 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_Right_arm_roll" />
+        <geom class="collision" type="mesh" mesh="collision_Right_arm_roll" />
+        <body name="Right_arm_1_3" pos="0.006875 -0.015891 0.012149">
+          <inertial pos="-0.0068749999999987 0.0380871550516714 -0.0295013920924004" mass="0.0125333664658115" fullinertia="6.4588103460598e-06 3.86416031471172e-06 5.37217452815253e-06 -3.52021037649304e-19 2.75338196928064e-19 -3.05649256232678e-06" />
+          <joint name="Right_arm_roll_to_output_Pitch" type="hinge" pos="-0.006875 0.015891 -0.012149" axis="1 0 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+          <geom class="visual" type="mesh" mesh="visual_Right_arm_1_3" />
+          <geom class="collision" type="mesh" mesh="collision_Right_arm_1_3" />
+          <body name="Right_arm_1_2" pos="0 -0.049415 -0.034031">
+            <inertial pos="2.13858979136727e-10 0.0247077204857545 0.017015538484276" mass="0.00206804662087931" fullinertia="8.20661363049412e-08 3.45080736803539e-08 5.70197656260035e-08 -1.04018372931184e-13 -7.16877001683864e-14 2.94888874894091e-08" />
+            <joint name="Right_arm_output_to_1_2_Spherical" type="ball" pos="0 0.049415 0.034031" />
+            <geom class="visual" type="mesh" mesh="visual_Right_arm_1_2" />
+            <geom class="collision" type="mesh" mesh="collision_Right_arm_1_2" />
+            <site class="closure_site" name="Right_arm_1_1_to_1_2_Spherical_site2" pos="0 0 0" />
+          </body>
+          <body name="Right_arm_2_2" pos="-0.01375 -0.049415 -0.034031">
+            <inertial pos="2.13858973932557e-10 0.0247077204857547 0.017015538484275" mass="0.00206804662087931" fullinertia="8.20661363049412e-08 3.45080736803538e-08 5.70197656260035e-08 -1.04018372947135e-13 -7.16877001779416e-14 2.94888874894091e-08" />
+            <joint name="Right_arm_output_to_2_2_Spherical" type="ball" pos="0 0.049415 0.034031" />
+            <geom class="visual" type="mesh" mesh="visual_Right_arm_2_2" />
+            <geom class="collision" type="mesh" mesh="collision_Right_arm_2_2" />
+            <site class="closure_site" name="Right_arm_2_1_to_2_2_Spherical_site2" pos="0 0 0" />
+          </body>
+        </body>
+      </body>
+      <body name="neck_1_1" pos="0.05885 0.02905 0.01">
+        <inertial pos="-0.00988415940873242 -0.0283815651281683 0.00902451936923628" mass="0.00966393462454166" fullinertia="4.61366681985884e-06 1.15037541046518e-06 4.66305875895963e-06 1.07825656755464e-08 -2.71044120938505e-07 -9.83430101029023e-09" />
+        <joint name="neck_1_1" type="hinge" pos="0 0 0" axis="0 1 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_neck_1_1" />
+        <geom class="collision" type="mesh" mesh="collision_neck_1_1" />
+        <body name="neck_1_2" pos="-0.0221547282059921 -0.02905 0.0202279019702648">
+          <inertial pos="-0.00219697254667419 1.14710153042985e-08 0.021327352525039" mass="0.00292799434516503" fullinertia="2.78304176238043e-07 2.97680758097952e-07 3.77607208989626e-08 2.20096718710554e-10 -2.50457078144003e-08 -1.69637860950205e-11" />
+          <joint name="neck_1_2" type="hinge" pos="0 0 0" axis="0 1 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+          <geom class="visual" type="mesh" mesh="visual_neck_1_2" />
+          <geom class="collision" type="mesh" mesh="collision_neck_1_2" />
+          <body name="neck_1_3" pos="-0.0044062 0 0.042774">
+            <inertial pos="-0.0325715231767503 -0.00242271238821581 0.0150445638266177" mass="0.0920343466187976" fullinertia="2.82081574176487e-05 3.53319791210478e-05 4.94181048030999e-05 -6.57113785905541e-08 6.41922969282912e-07 2.33887235411662e-06" />
+            <joint name="neck_1_3" type="ball" pos="0 0 0" />
+            <geom class="visual" type="mesh" mesh="visual_neck_1_3" />
+            <geom class="collision" type="mesh" mesh="collision_neck_1_3" />
+            <site class="closure_site" name="neck_2_2_to_neck_1_3_Spherical_site2" pos="-0.054649469712 0.022360796954 0.003093973401" />
+            <site class="closure_site" name="neck_3_2_to_neck_1_3_Spherical_site2" pos="-0.054600232036 -0.022311459284 -0.004148862897" />
+            <body name="neck_yaw" pos="-0.032544 -0.0090756 0.055756">
+              <inertial pos="0.0301282150919802 0.00111811148444292 -0.00459234548763471" mass="0.25034737072189" fullinertia="0.000811736823080517 0.000189131987849265 0.000859583563223265 -3.89968138620465e-06 -2.49912535934556e-05 0.000111239514056249" />
+              <joint name="neck_yaw" type="hinge" pos="0 0 0" axis="-0.00959737241359258 -0.16003709984886 0.987064342945646" limited="true" range="-3.14159265358979 3.14159265358979" />
+              <geom class="visual" type="mesh" mesh="visual_neck_yaw" />
+              <geom class="collision" type="mesh" mesh="collision_neck_yaw" />
+              <body name="Left_ear_1_1" pos="0.0032919 -0.059697 0.017474">
+                <inertial pos="0.00181822226720922 0.00471014329019969 -0.000918300640697076" mass="0.00268231309862988" fullinertia="1.04166156258427e-07 2.04080100534843e-07 1.3000258561795e-07 1.06032252505176e-08 -3.6939521430812e-08 -1.19479392304774e-08" />
+                <joint name="Left_ear_1_1" type="hinge" pos="0 0 0" axis="0.0993488636785006 -0.982378652029566 -0.158309782775301" limited="true" range="-3.14159265358979 3.14159265358979" />
+                <geom class="visual" type="mesh" mesh="visual_Left_ear_1_1" />
+                <geom class="collision" type="mesh" mesh="collision_Left_ear_1_1" />
+                <site class="closure_site" name="Left_ear_1_1_to_1_2_Spherical_site1" pos="0.015652 0.0073444 -0.010801" />
+              </body>
+              <body name="Left_ear_2_1" pos="0.00095722 -0.036611 0.021194">
+                <inertial pos="0.00287037236186514 -0.00377065527676314 -0.001969207550566" mass="0.00268231343037661" fullinertia="9.7060560582004e-08 1.99817689317459e-07 1.4137055657579e-07 2.19510453738387e-08 -2.98981409844872e-08 -1.66487965682246e-08" />
+                <joint name="Left_ear_2_1" type="hinge" pos="0 0 0" axis="-0.0993488636785006 0.982378652029566 0.158309782775301" limited="true" range="-3.14159265358979 3.14159265358979" />
+                <geom class="visual" type="mesh" mesh="visual_Left_ear_2_1" />
+                <geom class="collision" type="mesh" mesh="collision_Left_ear_2_1" />
+                <site class="closure_site" name="Left_ear_2_1_to_2_2_Spherical_site1" pos="0.017848 -0.00063165 -0.0098303" />
+              </body>
+              <body name="Left_ear_roll" pos="0.01372 -0.052262 0.052101">
+                <inertial pos="-1.9282587599926e-05 1.56352087515993e-05 -5.04094132276478e-05" mass="0.001" fullinertia="2.06248235635751e-08 1.0506311087732e-08 1.70327132853095e-08 -8.16621398854638e-10 9.71275191165936e-10 2.45784540825036e-09" />
+                <joint name="Left_ear_roll" type="hinge" pos="0 0 0" axis="0.93828074593349 0.145460115640838 -0.313800249471298" limited="true" range="-3.14159265358979 3.14159265358979" />
+                <geom class="visual" type="mesh" mesh="visual_Left_ear_roll" />
+                <geom class="collision" type="mesh" mesh="collision_Left_ear_roll" />
+                <body name="Left_ear_1_3" pos="0.0192679 -0.00463609999999999 -0.00825100000000004">
+                  <inertial pos="-0.0153794829841078 0.00101031900729719 0.018471163182262" mass="0.00278385991209602" fullinertia="5.599373328171e-07 4.24562249963454e-07 2.88600058318965e-07 2.06228054595052e-08 -7.31780807508923e-08 -7.36096615344496e-08" />
+                  <joint name="Left_ear_roll_to_output_Pitch" type="hinge" pos="-0.0192679 0.0046361 0.008251" axis="-0.043177942474411 0.949428735084534 0.310999585658016" limited="true" range="-3.14159265358979 3.14159265358979" />
+                  <geom class="visual" type="mesh" mesh="visual_Left_ear_1_3" />
+                  <geom class="collision" type="mesh" mesh="collision_Left_ear_1_3" />
+                  <body name="Left_ear_1_2" pos="-0.014044 0.00454549999999999 -0.037177">
+                    <inertial pos="0.00702182311081922 -0.00227277085254614 0.0185883975025703" mass="0.001" fullinertia="2.51320707664943e-08 3.03500457787591e-08 8.29591027217219e-09 -7.10677505111728e-10 7.4724428242402e-09 -2.83032379309588e-09" />
+                    <joint name="Left_ear_output_to_1_2_Spherical" type="ball" pos="0.014044 -0.0045455 0.037177" />
+                    <geom class="visual" type="mesh" mesh="visual_Left_ear_1_2" />
+                    <geom class="collision" type="mesh" mesh="collision_Left_ear_1_2" />
+                    <site class="closure_site" name="Left_ear_1_1_to_1_2_Spherical_site2" pos="0 0 0" />
+                  </body>
+                  <body name="Left_ear_2_2" pos="-0.01418268 0.01965545 -0.0324863">
+                    <inertial pos="0.00675427407289442 -0.00242212342317406 0.018668505313376" mass="0.001" fullinertia="2.53714501052974e-08 3.02596909764586e-08 8.14688606859676e-09 -5.92712278110626e-10 7.24976746609633e-09 -3.06022768043134e-09" />
+                    <joint name="Left_ear_output_to_2_2_Spherical" type="ball" pos="0.0135085485496401 -0.00484424655973081 0.0373370109560927" />
+                    <geom class="visual" type="mesh" mesh="visual_Left_ear_2_2" />
+                    <geom class="collision" type="mesh" mesh="collision_Left_ear_2_2" />
+                    <site class="closure_site" name="Left_ear_2_1_to_2_2_Spherical_site2" pos="0 0 0" />
+                  </body>
+                </body>
+              </body>
+              <body name="Right_ear_1_1" pos="0.0019157 0.051189 0.035439">
+                <inertial pos="0.00244741301045955 -0.00438297330367865 -0.0010650691899465" mass="0.00268231332861562" fullinertia="7.73404321180308e-08 2.0479780131813e-07 1.561105982321e-07 -1.19878265943858e-09 -1.01349939077546e-08 -8.27203264737306e-09" />
+                <joint name="Right_ear_1_1" type="hinge" pos="0 0 0" axis="0.074940953091437 0.98421938393742 0.160299899661832" limited="true" range="-3.14159265358979 3.14159265358979" />
+                <geom class="visual" type="mesh" mesh="visual_Right_ear_1_1" />
+                <geom class="collision" type="mesh" mesh="collision_Right_ear_1_1" />
+                <site class="closure_site" name="Right_ear_1_1_to_1_2_Spherical_site1" pos="0.019487 -0.0050559 -0.0033328" />
+              </body>
+              <body name="Right_ear_2_1" pos="0.00015458 0.02806 0.031672">
+                <inertial pos="0.00293432516114537 0.00419815081435387 -0.00031610828484209" mass="0.00268231292028126" fullinertia="8.79474420652933e-08 2.04116148508857e-07 1.46185269974019e-07 -1.09411564957311e-08 -2.81108817465765e-08 -5.06090737263338e-09" />
+                <joint name="Right_ear_2_1" type="hinge" pos="0 0 0" axis="-0.074940953091437 -0.98421938393742 -0.160299899661832" limited="true" range="-3.14159265358979 3.14159265358979" />
+                <geom class="visual" type="mesh" mesh="visual_Right_ear_2_1" />
+                <geom class="collision" type="mesh" mesh="collision_Right_ear_2_1" />
+                <site class="closure_site" name="Right_ear_2_1_to_2_2_Spherical_site1" pos="0.018959 0.0036369 -0.006552" />
+              </body>
+              <body name="Right_ear_roll" pos="0.01266 0.033457 0.065987">
+                <inertial pos="-1.65402929369115e-05 2.60039099482939e-05 -4.69851280318345e-05" mass="0.001" fullinertia="2.04264202755868e-08 1.1328886290984e-08 1.6408541370046e-08 1.23108308641074e-09 1.73846200875938e-09 2.93969135026234e-09" />
+                <joint name="Right_ear_roll" type="hinge" pos="0 0 0" axis="0.940289245398907 -0.0162209869823306 -0.339989727151384" limited="true" range="-3.14159265358979 3.14159265358979" />
+                <geom class="visual" type="mesh" mesh="visual_Right_ear_roll" />
+                <geom class="collision" type="mesh" mesh="collision_Right_ear_roll" />
+                <body name="Right_ear_1_3" pos="0.0209977 0.00328549999999999 0.0030192">
+                  <inertial pos="-0.0214523109447824 -0.00784289938237094 0.00755134551887054" mass="0.00278385697809184" fullinertia="4.64753704952275e-07 4.6664875894469e-07 3.41692819592101e-07 6.30797912468343e-08 -1.42625544328631e-07 -1.25025255690836e-08" />
+                  <joint name="Right_ear_roll_to_output_Pitch" type="hinge" pos="-0.0209977 -0.0032855 -0.0030192" axis="0.170901000688104 0.886325189759394 0.430372519989113" limited="true" range="-3.14159265358979 3.14159265358979" />
+                  <geom class="visual" type="mesh" mesh="visual_Right_ear_1_3" />
+                  <geom class="collision" type="mesh" mesh="collision_Right_ear_1_3" />
+                  <body name="Right_ear_1_2" pos="-0.012255 0.0093906 -0.0369">
+                    <inertial pos="0.00612774654677421 -0.00469531268176322 0.0184500615522834" mass="0.001" fullinertia="2.5471856270238e-08 2.84397472613178e-08 8.5752238188852e-09 -1.05417458904575e-09 6.25230037686665e-09 -5.30038073957335e-09" />
+                    <joint name="Right_ear_output_to_1_2_Spherical" type="ball" pos="0.012255 -0.0093906 0.0369" />
+                    <geom class="visual" type="mesh" mesh="visual_Right_ear_1_2" />
+                    <geom class="collision" type="mesh" mesh="collision_Right_ear_1_2" />
+                    <site class="closure_site" name="Right_ear_1_1_to_1_2_Spherical_site2" pos="0 0 0" />
+                  </body>
+                  <body name="Right_ear_2_2" pos="-0.01454412 -0.00504559999999999 -0.0438862">
+                    <inertial pos="0.00593907709092578 -0.00439046264268902 0.0185863178372477" mass="0.001" fullinertia="2.56166460834456e-08 2.86236225967742e-08 8.2312893728567e-09 -1.24316067444812e-09 6.03154365444528e-09 -4.88116516849809e-09" />
+                    <joint name="Right_ear_output_to_2_2_Spherical" type="ball" pos="0.0118781546841769 -0.00878092454230478 0.0371726352960336" />
+                    <geom class="visual" type="mesh" mesh="visual_Right_ear_2_2" />
+                    <geom class="collision" type="mesh" mesh="collision_Right_ear_2_2" />
+                    <site class="closure_site" name="Right_ear_2_1_to_2_2_Spherical_site2" pos="0 0 0" />
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="neck_2_1" pos="-0.062155 0.021072 0.01">
+        <inertial pos="0.0256884277298971 0.014449171030211 0.0107693200711981" mass="0.00966393762603725" fullinertia="2.92582048999299e-06 2.94316423121271e-06 4.55811712309559e-06 1.78411657982311e-06 1.92195607020749e-07 -1.75595939439736e-07" />
+        <joint name="neck_2_1" type="hinge" pos="0 0 0" axis="-0.707106781186548 -0.707106781186548 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_neck_2_1" />
+        <geom class="collision" type="mesh" mesh="collision_neck_2_1" />
+        <body name="neck_2_2" pos="0.033138 0.0079454 0.024139">
+          <inertial pos="0.00331904829830156 -0.00331908000347286 0.0209201144344382" mass="0.00292798837121102" fullinertia="2.84110754537514e-07 2.80526046613087e-07 4.68871332686617e-08 -1.28447540607869e-08 3.71351047337902e-08 -3.66060642351273e-08" />
+          <joint name="neck_2_2" type="hinge" pos="0 0 0" axis="0.707106781186548 0.707106781186548 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+          <geom class="visual" type="mesh" mesh="visual_neck_2_2" />
+          <geom class="collision" type="mesh" mesh="collision_neck_2_2" />
+          <site class="closure_site" name="neck_2_2_to_neck_1_3_Spherical_site1" pos="0.006656602082 -0.006656603046 0.041956875371" />
+        </body>
+      </body>
+      <body name="neck_3_1" pos="-0.021072 -0.062155 0.01">
+        <inertial pos="-0.0120419282465361 0.0280956697297732 0.00709067023485642" mass="0.00966394269698759" fullinertia="2.84705481801575e-06 2.82229125159661e-06 4.75775634860122e-06 -1.68429717030731e-06 1.67482920218831e-07 1.78406853444056e-07" />
+        <joint name="neck_3_1" type="hinge" pos="0 0 0" axis="0.707106781186548 -0.707106781186548 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+        <geom class="visual" type="mesh" mesh="visual_neck_3_1" />
+        <geom class="collision" type="mesh" mesh="collision_neck_3_1" />
+        <body name="neck_3_2" pos="-0.0025497 0.038533 0.015893">
+          <inertial pos="0.000653449873955322 0.000653448448037303 0.0214202627950606" mass="0.00292800028393902" fullinertia="2.92304720130572e-07 2.85805288233328e-07 3.56358910195649e-08 7.42920448320297e-09 7.63648335052328e-09 7.40063378411974e-09" />
+          <joint name="neck_3_2" type="hinge" pos="0 0 0" axis="0.707106781186548 -0.707106781186548 0" limited="true" range="-3.14159265358979 3.14159265358979" />
+          <geom class="visual" type="mesh" mesh="visual_neck_3_2" />
+          <geom class="collision" type="mesh" mesh="collision_neck_3_2" />
+          <site class="closure_site" name="neck_3_2_to_neck_1_3_Spherical_site1" pos="0.001310539758 0.001310540716 0.042960039074" />
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <contact>
+    <exclude name="exclude_Left_arm_1_1_Left_arm_1_2" body1="Left_arm_1_1" body2="Left_arm_1_2" />
+    <exclude name="exclude_Left_arm_1_1_Left_arm_1_3" body1="Left_arm_1_1" body2="Left_arm_1_3" />
+    <exclude name="exclude_Left_arm_1_1_Left_arm_2_1" body1="Left_arm_1_1" body2="Left_arm_2_1" />
+    <exclude name="exclude_Left_arm_1_1_Left_arm_2_2" body1="Left_arm_1_1" body2="Left_arm_2_2" />
+    <exclude name="exclude_Left_arm_1_1_Left_arm_roll" body1="Left_arm_1_1" body2="Left_arm_roll" />
+    <exclude name="exclude_Left_arm_1_1_base_link" body1="Left_arm_1_1" body2="base_link" />
+    <exclude name="exclude_Left_arm_1_2_Left_arm_1_3" body1="Left_arm_1_2" body2="Left_arm_1_3" />
+    <exclude name="exclude_Left_arm_1_2_Left_arm_2_1" body1="Left_arm_1_2" body2="Left_arm_2_1" />
+    <exclude name="exclude_Left_arm_1_2_Left_arm_2_2" body1="Left_arm_1_2" body2="Left_arm_2_2" />
+    <exclude name="exclude_Left_arm_1_2_Left_arm_roll" body1="Left_arm_1_2" body2="Left_arm_roll" />
+    <exclude name="exclude_Left_arm_1_2_base_link" body1="Left_arm_1_2" body2="base_link" />
+    <exclude name="exclude_Left_arm_1_3_Left_arm_2_1" body1="Left_arm_1_3" body2="Left_arm_2_1" />
+    <exclude name="exclude_Left_arm_1_3_Left_arm_2_2" body1="Left_arm_1_3" body2="Left_arm_2_2" />
+    <exclude name="exclude_Left_arm_1_3_Left_arm_roll" body1="Left_arm_1_3" body2="Left_arm_roll" />
+    <exclude name="exclude_Left_arm_1_3_base_link" body1="Left_arm_1_3" body2="base_link" />
+    <exclude name="exclude_Left_arm_2_1_Left_arm_2_2" body1="Left_arm_2_1" body2="Left_arm_2_2" />
+    <exclude name="exclude_Left_arm_2_1_Left_arm_roll" body1="Left_arm_2_1" body2="Left_arm_roll" />
+    <exclude name="exclude_Left_arm_2_1_base_link" body1="Left_arm_2_1" body2="base_link" />
+    <exclude name="exclude_Left_arm_2_2_Left_arm_roll" body1="Left_arm_2_2" body2="Left_arm_roll" />
+    <exclude name="exclude_Left_arm_2_2_base_link" body1="Left_arm_2_2" body2="base_link" />
+    <exclude name="exclude_Left_arm_roll_base_link" body1="Left_arm_roll" body2="base_link" />
+    <exclude name="exclude_Left_ear_1_1_Left_ear_1_2" body1="Left_ear_1_1" body2="Left_ear_1_2" />
+    <exclude name="exclude_Left_ear_1_1_Left_ear_1_3" body1="Left_ear_1_1" body2="Left_ear_1_3" />
+    <exclude name="exclude_Left_ear_1_1_Left_ear_2_1" body1="Left_ear_1_1" body2="Left_ear_2_1" />
+    <exclude name="exclude_Left_ear_1_1_Left_ear_2_2" body1="Left_ear_1_1" body2="Left_ear_2_2" />
+    <exclude name="exclude_Left_ear_1_1_Left_ear_roll" body1="Left_ear_1_1" body2="Left_ear_roll" />
+    <exclude name="exclude_Left_ear_1_1_neck_yaw" body1="Left_ear_1_1" body2="neck_yaw" />
+    <exclude name="exclude_Left_ear_1_2_Left_ear_1_3" body1="Left_ear_1_2" body2="Left_ear_1_3" />
+    <exclude name="exclude_Left_ear_1_2_Left_ear_2_1" body1="Left_ear_1_2" body2="Left_ear_2_1" />
+    <exclude name="exclude_Left_ear_1_2_Left_ear_2_2" body1="Left_ear_1_2" body2="Left_ear_2_2" />
+    <exclude name="exclude_Left_ear_1_2_Left_ear_roll" body1="Left_ear_1_2" body2="Left_ear_roll" />
+    <exclude name="exclude_Left_ear_1_2_neck_yaw" body1="Left_ear_1_2" body2="neck_yaw" />
+    <exclude name="exclude_Left_ear_1_3_Left_ear_2_1" body1="Left_ear_1_3" body2="Left_ear_2_1" />
+    <exclude name="exclude_Left_ear_1_3_Left_ear_2_2" body1="Left_ear_1_3" body2="Left_ear_2_2" />
+    <exclude name="exclude_Left_ear_1_3_Left_ear_roll" body1="Left_ear_1_3" body2="Left_ear_roll" />
+    <exclude name="exclude_Left_ear_1_3_neck_yaw" body1="Left_ear_1_3" body2="neck_yaw" />
+    <exclude name="exclude_Left_ear_2_1_Left_ear_2_2" body1="Left_ear_2_1" body2="Left_ear_2_2" />
+    <exclude name="exclude_Left_ear_2_1_Left_ear_roll" body1="Left_ear_2_1" body2="Left_ear_roll" />
+    <exclude name="exclude_Left_ear_2_1_neck_yaw" body1="Left_ear_2_1" body2="neck_yaw" />
+    <exclude name="exclude_Left_ear_2_2_Left_ear_roll" body1="Left_ear_2_2" body2="Left_ear_roll" />
+    <exclude name="exclude_Left_ear_2_2_neck_yaw" body1="Left_ear_2_2" body2="neck_yaw" />
+    <exclude name="exclude_Left_ear_roll_neck_yaw" body1="Left_ear_roll" body2="neck_yaw" />
+    <exclude name="exclude_Right_arm_1_1_Right_arm_1_2" body1="Right_arm_1_1" body2="Right_arm_1_2" />
+    <exclude name="exclude_Right_arm_1_1_Right_arm_1_3" body1="Right_arm_1_1" body2="Right_arm_1_3" />
+    <exclude name="exclude_Right_arm_1_1_Right_arm_2_1" body1="Right_arm_1_1" body2="Right_arm_2_1" />
+    <exclude name="exclude_Right_arm_1_1_Right_arm_2_2" body1="Right_arm_1_1" body2="Right_arm_2_2" />
+    <exclude name="exclude_Right_arm_1_1_Right_arm_roll" body1="Right_arm_1_1" body2="Right_arm_roll" />
+    <exclude name="exclude_Right_arm_1_1_base_link" body1="Right_arm_1_1" body2="base_link" />
+    <exclude name="exclude_Right_arm_1_2_Right_arm_1_3" body1="Right_arm_1_2" body2="Right_arm_1_3" />
+    <exclude name="exclude_Right_arm_1_2_Right_arm_2_1" body1="Right_arm_1_2" body2="Right_arm_2_1" />
+    <exclude name="exclude_Right_arm_1_2_Right_arm_2_2" body1="Right_arm_1_2" body2="Right_arm_2_2" />
+    <exclude name="exclude_Right_arm_1_2_Right_arm_roll" body1="Right_arm_1_2" body2="Right_arm_roll" />
+    <exclude name="exclude_Right_arm_1_2_base_link" body1="Right_arm_1_2" body2="base_link" />
+    <exclude name="exclude_Right_arm_1_3_Right_arm_2_1" body1="Right_arm_1_3" body2="Right_arm_2_1" />
+    <exclude name="exclude_Right_arm_1_3_Right_arm_2_2" body1="Right_arm_1_3" body2="Right_arm_2_2" />
+    <exclude name="exclude_Right_arm_1_3_Right_arm_roll" body1="Right_arm_1_3" body2="Right_arm_roll" />
+    <exclude name="exclude_Right_arm_1_3_base_link" body1="Right_arm_1_3" body2="base_link" />
+    <exclude name="exclude_Right_arm_2_1_Right_arm_2_2" body1="Right_arm_2_1" body2="Right_arm_2_2" />
+    <exclude name="exclude_Right_arm_2_1_Right_arm_roll" body1="Right_arm_2_1" body2="Right_arm_roll" />
+    <exclude name="exclude_Right_arm_2_1_base_link" body1="Right_arm_2_1" body2="base_link" />
+    <exclude name="exclude_Right_arm_2_2_Right_arm_roll" body1="Right_arm_2_2" body2="Right_arm_roll" />
+    <exclude name="exclude_Right_arm_2_2_base_link" body1="Right_arm_2_2" body2="base_link" />
+    <exclude name="exclude_Right_arm_roll_base_link" body1="Right_arm_roll" body2="base_link" />
+    <exclude name="exclude_Right_ear_1_1_Right_ear_1_2" body1="Right_ear_1_1" body2="Right_ear_1_2" />
+    <exclude name="exclude_Right_ear_1_1_Right_ear_1_3" body1="Right_ear_1_1" body2="Right_ear_1_3" />
+    <exclude name="exclude_Right_ear_1_1_Right_ear_2_1" body1="Right_ear_1_1" body2="Right_ear_2_1" />
+    <exclude name="exclude_Right_ear_1_1_Right_ear_2_2" body1="Right_ear_1_1" body2="Right_ear_2_2" />
+    <exclude name="exclude_Right_ear_1_1_Right_ear_roll" body1="Right_ear_1_1" body2="Right_ear_roll" />
+    <exclude name="exclude_Right_ear_1_1_neck_yaw" body1="Right_ear_1_1" body2="neck_yaw" />
+    <exclude name="exclude_Right_ear_1_2_Right_ear_1_3" body1="Right_ear_1_2" body2="Right_ear_1_3" />
+    <exclude name="exclude_Right_ear_1_2_Right_ear_2_1" body1="Right_ear_1_2" body2="Right_ear_2_1" />
+    <exclude name="exclude_Right_ear_1_2_Right_ear_2_2" body1="Right_ear_1_2" body2="Right_ear_2_2" />
+    <exclude name="exclude_Right_ear_1_2_Right_ear_roll" body1="Right_ear_1_2" body2="Right_ear_roll" />
+    <exclude name="exclude_Right_ear_1_2_neck_yaw" body1="Right_ear_1_2" body2="neck_yaw" />
+    <exclude name="exclude_Right_ear_1_3_Right_ear_2_1" body1="Right_ear_1_3" body2="Right_ear_2_1" />
+    <exclude name="exclude_Right_ear_1_3_Right_ear_2_2" body1="Right_ear_1_3" body2="Right_ear_2_2" />
+    <exclude name="exclude_Right_ear_1_3_Right_ear_roll" body1="Right_ear_1_3" body2="Right_ear_roll" />
+    <exclude name="exclude_Right_ear_1_3_neck_yaw" body1="Right_ear_1_3" body2="neck_yaw" />
+    <exclude name="exclude_Right_ear_2_1_Right_ear_2_2" body1="Right_ear_2_1" body2="Right_ear_2_2" />
+    <exclude name="exclude_Right_ear_2_1_Right_ear_roll" body1="Right_ear_2_1" body2="Right_ear_roll" />
+    <exclude name="exclude_Right_ear_2_1_neck_yaw" body1="Right_ear_2_1" body2="neck_yaw" />
+    <exclude name="exclude_Right_ear_2_2_Right_ear_roll" body1="Right_ear_2_2" body2="Right_ear_roll" />
+    <exclude name="exclude_Right_ear_2_2_neck_yaw" body1="Right_ear_2_2" body2="neck_yaw" />
+    <exclude name="exclude_Right_ear_roll_neck_yaw" body1="Right_ear_roll" body2="neck_yaw" />
+    <exclude name="exclude_base_link_neck_1_1" body1="base_link" body2="neck_1_1" />
+    <exclude name="exclude_base_link_neck_2_1" body1="base_link" body2="neck_2_1" />
+    <exclude name="exclude_base_link_neck_3_1" body1="base_link" body2="neck_3_1" />
+    <exclude name="exclude_base_link_neck_3_2" body1="base_link" body2="neck_3_2" />
+    <exclude name="exclude_neck_1_1_neck_1_2" body1="neck_1_1" body2="neck_1_2" />
+    <exclude name="exclude_neck_1_2_neck_1_3" body1="neck_1_2" body2="neck_1_3" />
+    <exclude name="exclude_neck_1_3_neck_2_2" body1="neck_1_3" body2="neck_2_2" />
+    <exclude name="exclude_neck_1_3_neck_3_2" body1="neck_1_3" body2="neck_3_2" />
+    <exclude name="exclude_neck_1_3_neck_yaw" body1="neck_1_3" body2="neck_yaw" />
+    <exclude name="exclude_neck_2_1_neck_2_2" body1="neck_2_1" body2="neck_2_2" />
+    <exclude name="exclude_neck_3_1_neck_3_2" body1="neck_3_1" body2="neck_3_2" />
+  </contact>
+  <equality>
+    <connect name="Left_arm_1_1_to_1_2_Spherical" site1="Left_arm_1_1_to_1_2_Spherical_site1" site2="Left_arm_1_1_to_1_2_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="Left_arm_2_1_to_2_2_Spherical" site1="Left_arm_2_1_to_2_2_Spherical_site1" site2="Left_arm_2_1_to_2_2_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="Right_arm_1_1_to_1_2_Spherical" site1="Right_arm_1_1_to_1_2_Spherical_site1" site2="Right_arm_1_1_to_1_2_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="Right_arm_2_1_to_2_2_Spherical" site1="Right_arm_2_1_to_2_2_Spherical_site1" site2="Right_arm_2_1_to_2_2_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="Left_ear_1_1_to_1_2_Spherical" site1="Left_ear_1_1_to_1_2_Spherical_site1" site2="Left_ear_1_1_to_1_2_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="Left_ear_2_1_to_2_2_Spherical" site1="Left_ear_2_1_to_2_2_Spherical_site1" site2="Left_ear_2_1_to_2_2_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="Right_ear_1_1_to_1_2_Spherical" site1="Right_ear_1_1_to_1_2_Spherical_site1" site2="Right_ear_1_1_to_1_2_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="Right_ear_2_1_to_2_2_Spherical" site1="Right_ear_2_1_to_2_2_Spherical_site1" site2="Right_ear_2_1_to_2_2_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="neck_2_2_to_neck_1_3_Spherical" site1="neck_2_2_to_neck_1_3_Spherical_site1" site2="neck_2_2_to_neck_1_3_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+    <connect name="neck_3_2_to_neck_1_3_Spherical" site1="neck_3_2_to_neck_1_3_Spherical_site1" site2="neck_3_2_to_neck_1_3_Spherical_site2" solref="0.002 1" solimp="0.95 0.99 0.001" />
+  </equality>
+</mujoco>

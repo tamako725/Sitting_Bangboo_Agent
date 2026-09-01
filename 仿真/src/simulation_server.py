@@ -9,13 +9,17 @@ import json
 import math
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import threading
 from collections import deque
 import time
 from urllib.parse import parse_qs, urlparse
+from urllib.parse import unquote
 from urllib.request import Request, urlopen
 import webbrowser
+
+from closed_chain_command import task_packet
 
 
 JOINT_NAMES = (
@@ -40,6 +44,14 @@ TOPICS = {
 }
 EAR_STATUS_TOPIC = "/ear_servo/status"
 TOUCH_INPUT_TOPIC = "/bangboo/simulation/physical_input"
+SIMULATION_TRAJECTORY_TOPIC = "/bangboo/simulation/animation_trajectory"
+ISAAC_LINK_POSES_TOPIC = "/bangboo/isaac/link_poses"
+ISAAC_JOINT_STATES_TOPIC = "/bangboo/isaac/joint_states"
+ISAAC_TASK_COMMAND_HOST = "127.0.0.1"
+COMPLETE_ROBOT_VISUAL_ROOT = (
+    Path(__file__).resolve().parents[2]
+    / "complete_robot_usd_mjcf_portable" / "assets" / "visual_meshes"
+)
 TOUCH_AREAS = (
     "cheek_left", "cheek_right", "head_top", "head_back_left", "head_back_right",
     "belly", "butt_left", "butt_right", "hand_left", "hand_right",
@@ -51,12 +63,39 @@ ROS_WATCHDOG_STALE_SECONDS = 3.0
 ROS_WATCHDOG_RESTART_COOLDOWN_SECONDS = 5.0
 ROS_WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
 AGENT_API_FRESH_SECONDS = 1.5
+AGENT_OUTPUT_POLL_SECONDS = 1.0 / 30.0
 MAX_LOTTIE_BYTES = 2_000_000
+MAX_EXPRESSION_RASTER_BYTES = 1_000_000
+EXPRESSION_RASTER_SIZE = (640, 262)
 SHARED_LOTTIE_DIRECTORY = "邦布面部表情Lottie动画"
 
 
 def clamp(value: float, limits: tuple[float, float]) -> float:
     return min(max(float(value), limits[0]), limits[1])
+
+
+def parse_isaac_link_poses(payload: str) -> dict[str, dict[str, list[float]]]:
+    """Validate the resolved body transforms emitted by the Isaac bridge."""
+    value = json.loads(payload)
+    links = value.get("links") if isinstance(value, dict) else None
+    if not isinstance(links, dict):
+        raise ValueError("Isaac status message requires a links object")
+    parsed: dict[str, dict[str, list[float]]] = {}
+    for name, pose in links.items():
+        if not isinstance(name, str) or not isinstance(pose, dict):
+            raise ValueError("Isaac link pose has an invalid link entry")
+        position, quaternion = pose.get("p"), pose.get("q")
+        if not (isinstance(position, list) and len(position) == 3
+                and isinstance(quaternion, list) and len(quaternion) == 4):
+            raise ValueError(f"Isaac link {name!r} must contain p[3] and q[4]")
+        numbers = [float(item) for item in (*position, *quaternion)]
+        if not all(math.isfinite(item) for item in numbers):
+            raise ValueError(f"Isaac link {name!r} contains a non-finite transform")
+        length = math.sqrt(sum(item * item for item in numbers[3:]))
+        if length < 1e-8:
+            raise ValueError(f"Isaac link {name!r} has a zero quaternion")
+        parsed[name] = {"p": numbers[:3], "q": [item / length for item in numbers[3:]]}
+    return parsed
 
 
 def parse_numbers(payload: str, count: int) -> list[float]:
@@ -347,6 +386,11 @@ class SimulationState:
         self.expression_metadata: dict | None = None
         self.expression_asset_version = 0
         self.expression_frame_sequence = 0
+        self.expression_raster: bytes | None = None
+        self.expression_raster_content_type: str | None = None
+        self.expression_raster_key: str | None = None
+        self.expression_raster_sequence = 0
+        self.expression_raster_received_at: float | None = None
         self.audio_path: Path | None = None
         self.audio_version = 0
         self.agent_perception: dict | None = None
@@ -358,6 +402,18 @@ class SimulationState:
         self.ros_receiver_restart_count = 0
         self.ros_receiver_last_restart_at: float | None = None
         self.ros_receiver_last_restart_reason: str | None = None
+        self.isaac_link_poses: dict[str, dict[str, list[float]]] = {}
+        self.isaac_joint_positions: dict[str, float] = {}
+        self.isaac_joint_velocities: dict[str, float] = {}
+        self.isaac_received_at: float | None = None
+        self.isaac_error: str | None = None
+        self.isaac_controller: dict = {}
+        self.isaac_task_context: dict = {}
+        self.isaac_task_sent_at: float | None = None
+        self.isaac_task_sequence = 0
+        self.isaac_neutral_override = False
+        self.simulation_trajectory: dict | None = None
+        self.simulation_trajectory_received_at: float | None = None
         self.touch_active = False
         self.touch_area = "none"
         self.touch_force = 0.0
@@ -471,6 +527,12 @@ class SimulationState:
                     "phase": metadata["phase"],
                     "frame": metadata["frame"],
                 })
+                self.isaac_task_context = {
+                    "action": metadata["action"],
+                    "phase": metadata["phase"],
+                    "frame": metadata["frame"],
+                    "source_sequence": metadata["source_sequence"],
+                }
         except Exception as error:
             with self.lock:
                 self._channel("ears", payload, f"{type(error).__name__}: {error}")
@@ -516,6 +578,129 @@ class SimulationState:
                     "payload": payload,
                     "error": f"{type(error).__name__}: {error}",
                 })
+
+    def update_isaac_link_poses(self, payload: str) -> None:
+        try:
+            poses = parse_isaac_link_poses(payload)
+            value = json.loads(payload)
+            controller = value.get("controller", {}) if isinstance(value, dict) else {}
+            if not isinstance(controller, dict):
+                raise ValueError("Isaac controller status must be an object")
+            with self.lock:
+                self.isaac_link_poses = poses
+                self.isaac_controller = controller
+                self.isaac_received_at = time.monotonic()
+                self.isaac_error = controller.get("error")
+        except Exception as error:
+            with self.lock:
+                self.isaac_error = f"{type(error).__name__}: {error}"
+
+    def update_isaac_joint_state(self, names, positions, velocities=()) -> None:
+        if len(names) != len(positions):
+            raise ValueError("Isaac JointState name and position lengths differ")
+        joints, speeds = {}, {}
+        for index, (name, position) in enumerate(zip(names, positions)):
+            if not isinstance(name, str) or not name or name in joints:
+                raise ValueError("Isaac JointState contains an invalid or duplicate joint name")
+            value = float(position)
+            if not math.isfinite(value):
+                raise ValueError(f"Isaac JointState {name!r} is non-finite")
+            joints[name] = value
+            if index < len(velocities) and math.isfinite(float(velocities[index])):
+                speeds[name] = float(velocities[index])
+        with self.lock:
+            self.isaac_joint_positions = joints
+            self.isaac_joint_velocities = speeds
+
+    def update_simulation_trajectory(
+        self, names, positions, velocities, accelerations, now: float | None = None
+    ) -> None:
+        now = time.monotonic() if now is None else float(now)
+        if len(names) != len(JOINT_NAMES) or set(names) != set(JOINT_NAMES):
+            raise ValueError("simulation trajectory must contain exactly seven known joints")
+        index = {name: offset for offset, name in enumerate(names)}
+
+        def ordered(values, label):
+            if len(values) != len(JOINT_NAMES):
+                raise ValueError(f"simulation trajectory {label} must contain seven values")
+            result = {name: float(values[index[name]]) for name in JOINT_NAMES}
+            if not all(math.isfinite(value) for value in result.values()):
+                raise ValueError(f"simulation trajectory {label} must be finite")
+            return result
+
+        trajectory = {
+            "positions": ordered(positions, "positions"),
+            "velocities": ordered(velocities, "velocities"),
+            "accelerations": ordered(accelerations, "accelerations"),
+        }
+        with self.lock:
+            self.simulation_trajectory = trajectory
+            self.simulation_trajectory_received_at = now
+
+    def set_isaac_neutral_override(self, active: bool) -> None:
+        if not isinstance(active, bool):
+            raise ValueError("active must be a boolean")
+        with self.lock:
+            self.isaac_neutral_override = active
+
+    def isaac_task_packet(self, now: float | None = None) -> bytes:
+        """Return the latest animation pose as a complete closed-chain task command."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            joints = dict(self.joints)
+            velocities = accelerations = None
+            source_monotonic = None
+            source = "ros2_physical_output"
+            body_at = self.channels["body"]["monotonic_at"]
+            ears_at = self.channels["ears"]["monotonic_at"]
+            ros_fresh = (
+                body_at is not None and ears_at is not None
+                and now - body_at < ROS_CHANNEL_FRESH_SECONDS
+                and now - ears_at < ROS_CHANNEL_FRESH_SECONDS
+            )
+            simulation_fresh = (
+                self.simulation_trajectory is not None
+                and self.simulation_trajectory_received_at is not None
+                and now - self.simulation_trajectory_received_at < ROS_CHANNEL_FRESH_SECONDS
+            )
+            if self.isaac_neutral_override:
+                joints = {name: 0.0 for name in JOINT_NAMES}
+                velocities = {name: 0.0 for name in JOINT_NAMES}
+                accelerations = {name: 0.0 for name in JOINT_NAMES}
+                source_monotonic = now
+                source = "calibration_neutral"
+            elif simulation_fresh:
+                joints = dict(self.simulation_trajectory["positions"])
+                velocities = dict(self.simulation_trajectory["velocities"])
+                accelerations = dict(self.simulation_trajectory["accelerations"])
+                source_monotonic = self.simulation_trajectory_received_at
+                source = "simulation_trajectory"
+            elif not ros_fresh:
+                fallback = self._agent_fallback_targets_locked(now)
+                if fallback is not None:
+                    joints = dict(zip(JOINT_NAMES, fallback, strict=True))
+                source = "agent_api_fallback"
+            context = dict(self.isaac_task_context)
+            if source == "simulation_trajectory" and self.agent_output:
+                context.update({
+                    "action": self.agent_output.get("active_action"),
+                    "phase": self.agent_output.get("phase"),
+                    "frame": self.agent_output.get("frame"),
+                })
+            self.isaac_task_sequence += 1
+            return task_packet(
+                joints,
+                self.isaac_task_sequence,
+                {**context, "target_source": source},
+                velocities=velocities,
+                accelerations=accelerations,
+                source_monotonic=source_monotonic,
+                source=source,
+            )
+
+    def mark_isaac_task_sent(self) -> None:
+        with self.lock:
+            self.isaac_task_sent_at = time.monotonic()
 
     def ear_history(self, since_target: int = 0, since_status: int = 0) -> dict:
         with self.lock:
@@ -592,6 +777,39 @@ class SimulationState:
             with self.lock:
                 self._channel("display", payload, f"{type(error).__name__}: {error}")
 
+    def update_expression_raster(
+        self, payload: bytes, content_type: str, key: str | None,
+        *, now: float | None = None,
+    ) -> int:
+        """Cache one browser-rasterized 640x262 expression frame for Isaac."""
+        if content_type.partition(";")[0].strip().lower() != "image/png":
+            raise ValueError("expression raster must be image/png")
+        if not payload or len(payload) > MAX_EXPRESSION_RASTER_BYTES:
+            raise ValueError(
+                f"expression raster must contain 1-{MAX_EXPRESSION_RASTER_BYTES} bytes"
+            )
+        if (len(payload) < 29 or payload[:8] != b"\x89PNG\r\n\x1a\n"
+                or payload[12:16] != b"IHDR"):
+            raise ValueError("expression raster must contain a PNG IHDR")
+        width = int.from_bytes(payload[16:20], "big")
+        height = int.from_bytes(payload[20:24], "big")
+        if (width, height) != EXPRESSION_RASTER_SIZE:
+            raise ValueError(
+                f"expression raster must be {EXPRESSION_RASTER_SIZE[0]}x"
+                f"{EXPRESSION_RASTER_SIZE[1]}, received {width}x{height}"
+            )
+        if key is not None and (not isinstance(key, str) or len(key) > 256):
+            raise ValueError("expression raster key must contain at most 256 characters")
+        with self.lock:
+            self.expression_raster = bytes(payload)
+            self.expression_raster_content_type = "image/png"
+            self.expression_raster_key = key
+            self.expression_raster_sequence += 1
+            self.expression_raster_received_at = (
+                time.monotonic() if now is None else float(now)
+            )
+            return self.expression_raster_sequence
+
     def update_speaker(self, payload: str) -> None:
         try:
             command, _, argument = payload.strip().partition(" ")
@@ -630,6 +848,11 @@ class SimulationState:
                             stale_seconds: float = ROS_WATCHDOG_STALE_SECONDS) -> bool:
         now = time.monotonic() if now is None else now
         with self.lock:
+            if (
+                self.simulation_trajectory_received_at is not None
+                and now - self.simulation_trajectory_received_at < stale_seconds
+            ):
+                return False
             if (
                 self.agent_api_error is not None
                 or self.agent_api_updated_at is None
@@ -696,7 +919,21 @@ class SimulationState:
                 channels[name] = item
             targets = [self.joints[name] for name in JOINT_NAMES]
             target_source = "ros2"
-            if not (channels["body"]["fresh"] and channels["ears"]["fresh"]):
+            simulation_fresh = (
+                self.simulation_trajectory is not None
+                and self.simulation_trajectory_received_at is not None
+                and now - self.simulation_trajectory_received_at < ROS_CHANNEL_FRESH_SECONDS
+            )
+            if self.isaac_neutral_override:
+                targets = [0.0] * len(JOINT_NAMES)
+                target_source = "calibration_neutral"
+            elif simulation_fresh:
+                targets = [
+                    self.simulation_trajectory["positions"][name]
+                    for name in JOINT_NAMES
+                ]
+                target_source = "simulation_trajectory"
+            elif not (channels["body"]["fresh"] and channels["ears"]["fresh"]):
                 fallback = self._agent_fallback_targets_locked(now)
                 if fallback is not None:
                     targets = fallback
@@ -717,7 +954,7 @@ class SimulationState:
                 and ear_feedback["age_seconds"] < ROS_CHANNEL_FRESH_SECONDS
             )
             return {
-                "schema_version": 1, "updated_at": time.time(),
+                "schema_version": 2, "updated_at": time.time(),
                 "joint_names": list(JOINT_NAMES),
                 "targets": targets,
                 "target_source": target_source,
@@ -738,6 +975,15 @@ class SimulationState:
                     **(self.expression_metadata or {}),
                     "url": (f"/api/expression?v={self.expression_asset_version}"
                             if self.expression_path else None),
+                    "raster_sequence": self.expression_raster_sequence,
+                    "raster_key": self.expression_raster_key,
+                    "raster_age_seconds": (
+                        None if self.expression_raster_received_at is None
+                        else round(max(0.0, now - self.expression_raster_received_at), 3)
+                    ),
+                    "raster_url": (
+                        "/api/expression-frame" if self.expression_raster is not None else None
+                    ),
                 },
                 "audio": {"active": self.audio_path is not None,
                           "name": self.audio_path.name if self.audio_path else None,
@@ -747,6 +993,25 @@ class SimulationState:
                           "error": self.audio_player.error},
                 "agent": {"perception": self.agent_perception, "decision": self.agent_decision,
                           "output": self.agent_output, "error": self.agent_api_error},
+                "robot_state": {
+                    "source": "isaac_sim",
+                    "link_poses": dict(self.isaac_link_poses),
+                    "joint_positions": dict(self.isaac_joint_positions),
+                    "joint_velocities": dict(self.isaac_joint_velocities),
+                    "age_seconds": (None if self.isaac_received_at is None else round(
+                        max(0.0, now - self.isaac_received_at), 3)),
+                    "fresh": (self.isaac_received_at is not None
+                              and now - self.isaac_received_at < ROS_CHANNEL_FRESH_SECONDS),
+                    "error": self.isaac_error,
+                    "controller": dict(self.isaac_controller),
+                    "task_command": {
+                        "sequence": self.isaac_task_sequence,
+                        "neutral_override": self.isaac_neutral_override,
+                        "age_seconds": (None if self.isaac_task_sent_at is None else round(
+                            max(0.0, now - self.isaac_task_sent_at), 3)),
+                        "context": dict(self.isaac_task_context),
+                    },
+                },
                 "ros_receiver": {
                     "restart_count": self.ros_receiver_restart_count,
                     "last_restart_at": self.ros_receiver_last_restart_at,
@@ -757,7 +1022,9 @@ class SimulationState:
 
 def create_ros_node(state: SimulationState):
     from rclpy.node import Node
+    from sensor_msgs.msg import JointState
     from std_msgs.msg import String
+    from trajectory_msgs.msg import JointTrajectory
 
     class OutputReceiver(Node):
         def __init__(self):
@@ -768,8 +1035,33 @@ def create_ros_node(state: SimulationState):
                 String, EAR_STATUS_TOPIC, lambda msg: state.update_ear_status(msg.data), 10)
             self.create_subscription(String, TOPICS["display"], lambda msg: state.update_display(msg.data), 10)
             self.create_subscription(String, TOPICS["speaker"], lambda msg: state.update_speaker(msg.data), 10)
+            self.create_subscription(
+                String, ISAAC_LINK_POSES_TOPIC, lambda msg: state.update_isaac_link_poses(msg.data), 10)
+            self.create_subscription(
+                JointState, ISAAC_JOINT_STATES_TOPIC,
+                lambda msg: state.update_isaac_joint_state(msg.name, msg.position, msg.velocity), 10)
+            self.create_subscription(
+                JointTrajectory,
+                SIMULATION_TRAJECTORY_TOPIC,
+                self._receive_simulation_trajectory,
+                10,
+            )
             self.touch_publisher = self.create_publisher(String, TOUCH_INPUT_TOPIC, 10)
             self.create_timer(0.05, self._publish_touch_input)
+
+        def _receive_simulation_trajectory(self, message):
+            if not message.points:
+                return
+            point = message.points[-1]
+            try:
+                state.update_simulation_trajectory(
+                    message.joint_names,
+                    point.positions,
+                    point.velocities,
+                    point.accelerations,
+                )
+            except ValueError as error:
+                self.get_logger().warning(f"Rejected simulation trajectory: {error}")
 
         def _publish_touch_input(self):
             message = String()
@@ -899,18 +1191,51 @@ class AgentApiPoller:
         with urlopen(request, timeout=1.0) as response:
             return json.load(response)
 
+    @staticmethod
+    def _display_command(output: dict) -> str | None:
+        display = output.get("display")
+        if not display:
+            return None
+        if not isinstance(display, dict):
+            raise ValueError("Agent display must be an object")
+        kind = display.get("type")
+        path = display.get("path")
+        if not isinstance(path, str) or not path:
+            raise ValueError("Agent display path must be a non-empty string")
+        if kind == "image":
+            return f"image {path}"
+        if kind == "lottie":
+            frame = display.get("frame")
+            if isinstance(frame, bool) or not isinstance(frame, int):
+                raise ValueError("Agent Lottie frame must be an integer")
+            return f"lottie {path} {frame}"
+        raise ValueError(f"unsupported Agent display type: {kind!r}")
+
     def run(self) -> None:
+        last_display_command = None
+        next_metadata_poll = 0.0
         while not self.stopping():
+            began = time.monotonic()
             try:
-                perception = self._get(f"{self.base_url}/api/v1/perception")
-                decision = self._get(f"{self.base_url}/api/v1/decision")
+                perception = decision = None
+                if began >= next_metadata_poll:
+                    perception = self._get(f"{self.base_url}/api/v1/perception")
+                    decision = self._get(f"{self.base_url}/api/v1/decision")
+                    next_metadata_poll = began + 0.25
                 output = self._get(f"{self.base_url}/api/v1/output")
                 self.state.update_agent(perception, decision, output, None)
+                display_command = self._display_command(output)
+                if display_command != last_display_command:
+                    self.state.update_display(display_command or "clear")
+                    last_display_command = display_command
             except Exception as error:
                 self.state.update_agent(None, None, None, f"{type(error).__name__}: {error}")
-            for _ in range(5):
+            remaining = AGENT_OUTPUT_POLL_SECONDS - (time.monotonic() - began)
+            while remaining > 0.0:
                 if self.stopping(): return
-                time.sleep(0.05)
+                delay = min(remaining, 0.01)
+                time.sleep(delay)
+                remaining -= delay
 
 
 class AgentVisionPoller:
@@ -962,6 +1287,23 @@ class WebContext:
         self.vision_upstream_stale = False
         self.vision_stale_seconds = 2.0
 
+    def agent_json(self, path: str, payload: dict | None = None) -> tuple[int, dict]:
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        request = Request(
+            f"{self.agent_api}{path}",
+            data=data,
+            method="GET" if data is None else "POST",
+            headers={
+                "Accept": "application/json",
+                **({"Content-Type": "application/json"} if data is not None else {}),
+            },
+        )
+        with urlopen(request, timeout=1.0) as response:
+            value = json.load(response)
+            if not isinstance(value, dict):
+                raise ValueError("Agent response must be a JSON object")
+            return response.status, value
+
     def update_vision(
         self, frame: bytes | None, captured_at: str | None, error: str | None,
         *, sequence: str | None = None, stale: bool = False,
@@ -1011,7 +1353,10 @@ class SimulationHandler(SimpleHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/state", "/api/ear-history", "/api/vision-stream"}:
+        if path not in {
+            "/api/state", "/api/ear-history", "/api/vision-stream",
+            "/api/expression-frame",
+        }:
             super().log_message(format, *args)
 
     @property
@@ -1032,6 +1377,43 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data))); self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers(); self.wfile.write(data)
+
+    def _expression_frame(self) -> None:
+        with self.context.state.lock:
+            payload = self.context.state.expression_raster
+            content_type = self.context.state.expression_raster_content_type
+            key = self.context.state.expression_raster_key
+            sequence = self.context.state.expression_raster_sequence
+        if payload is None or content_type is None:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {
+                "error": "expression_frame_unavailable",
+            }); return
+        etag = f'"{sequence}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers(); return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("ETag", etag)
+        self.send_header("X-Bangboo-Expression-Sequence", str(sequence))
+        if key is not None:
+            self.send_header("X-Bangboo-Expression-Key", key.encode(
+                "ascii", errors="backslashreplace").decode("ascii"))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers(); self.wfile.write(payload)
+
+    def _request_bytes(self, limit: int) -> bytes:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as error:
+            raise ValueError("invalid Content-Length") from error
+        if length <= 0 or length > limit:
+            raise ValueError(f"request body must contain 1-{limit} bytes")
+        return self.rfile.read(length)
 
     def _request_json(self, limit: int = 4096) -> dict:
         try:
@@ -1106,6 +1488,15 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         path = parsed.path
         if path == "/api/state":
             self._json(HTTPStatus.OK, self.context.state.snapshot()); return
+        if path == "/api/actions":
+            try:
+                status, value = self.context.agent_json("/api/v1/actions")
+            except Exception as error:
+                self._json(HTTPStatus.BAD_GATEWAY, {
+                    "error": "agent_actions_unavailable",
+                    "detail": f"{type(error).__name__}: {error}",
+                }); return
+            self._json(status, value); return
         if path == "/api/ear-history":
             query = parse_qs(parsed.query)
             try:
@@ -1133,9 +1524,16 @@ class SimulationHandler(SimpleHTTPRequestHandler):
             if content_type is None:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "asset_not_available"}); return
             self._asset(asset, content_type); return
+        if path == "/api/expression-frame":
+            self._expression_frame(); return
         if path == "/api/audio":
             with self.context.state.lock: asset = self.context.state.audio_path
             self._asset(asset, "audio/mpeg"); return
+        if path.startswith("/complete-robot-assets/"):
+            filename = Path(unquote(path.removeprefix("/complete-robot-assets/"))).name
+            if not filename.endswith(".STL"):
+                self._json(HTTPStatus.NOT_FOUND, {"error": "asset_not_available"}); return
+            self._asset(COMPLETE_ROBOT_VISUAL_ROOT / filename, "model/stl"); return
         if path == "/api/vision-frame":
             self._vision_frame(); return
         if path == "/api/vision-stream":
@@ -1144,6 +1542,54 @@ class SimulationHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/expression-frame":
+            try:
+                sequence = self.context.state.update_expression_raster(
+                    self._request_bytes(MAX_EXPRESSION_RASTER_BYTES),
+                    self.headers.get("Content-Type", ""),
+                    self.headers.get("X-Bangboo-Expression-Key"),
+                )
+            except ValueError as error:
+                self._json(HTTPStatus.BAD_REQUEST, {
+                    "ok": False, "error": str(error),
+                }); return
+            self._json(HTTPStatus.OK, {"ok": True, "sequence": sequence}); return
+        if path == "/api/isaac-neutral":
+            try:
+                payload = self._request_json(1024)
+                active = payload.get("active")
+                self.context.state.set_isaac_neutral_override(active)
+            except (ValueError, json.JSONDecodeError) as error:
+                self._json(HTTPStatus.BAD_REQUEST, {
+                    "ok": False, "error": f"{type(error).__name__}: {error}",
+                }); return
+            self._json(HTTPStatus.OK, {
+                "ok": True,
+                "neutral_override": active,
+            }); return
+        if path == "/api/action-override":
+            try:
+                payload = self._request_json(1024)
+                action_code = payload.get("action_code")
+                if action_code is not None and (
+                    not isinstance(action_code, str) or len(action_code) > 32
+                ):
+                    raise ValueError("invalid action_code")
+            except (ValueError, json.JSONDecodeError) as error:
+                self._json(HTTPStatus.BAD_REQUEST, {
+                    "ok": False, "error": f"{type(error).__name__}: {error}",
+                }); return
+            try:
+                status, value = self.context.agent_json(
+                    "/api/v1/action-override", {"action_code": action_code}
+                )
+            except Exception as error:
+                self._json(HTTPStatus.BAD_GATEWAY, {
+                    "ok": False,
+                    "error": "agent_action_override_unavailable",
+                    "detail": f"{type(error).__name__}: {error}",
+                }); return
+            self._json(status, value); return
         if path == "/api/touch-input":
             try:
                 self.context.state.update_touch_input(self._request_json())
@@ -1159,6 +1605,40 @@ class SimulationHandler(SimpleHTTPRequestHandler):
         self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
 
+def receive_isaac_udp(state: SimulationState, port: int, stopping) -> None:
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.settimeout(0.5)
+    receiver.bind(("127.0.0.1", port))
+    try:
+        while not stopping():
+            try:
+                payload, _ = receiver.recvfrom(262144)
+            except socket.timeout:
+                continue
+            state.update_isaac_link_poses(payload.decode("utf-8"))
+    finally:
+        receiver.close()
+
+
+def send_isaac_task_udp(
+    state: SimulationState, host: str, port: int, rate_hz: float, stopping
+) -> None:
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    period = 1.0 / rate_hz
+    next_send = time.monotonic()
+    try:
+        while not stopping():
+            now = time.monotonic()
+            if now < next_send:
+                time.sleep(min(next_send - now, 0.02))
+                continue
+            sender.sendto(state.isaac_task_packet(now), (host, port))
+            state.mark_isaac_task_sent()
+            next_send = max(next_send + period, now)
+    finally:
+        sender.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Bangboo ROS 2 physical-output web simulator")
     parser.add_argument("--web-root", required=True)
@@ -1166,6 +1646,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--agent-api", default="http://127.0.0.1:8878")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8890)
+    parser.add_argument("--isaac-state-port", type=int, default=8892)
+    parser.add_argument("--isaac-command-port", type=int, default=8893)
+    parser.add_argument("--isaac-command-hz", type=float, default=60.0)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-host-audio", action="store_true")
     parser.add_argument(
@@ -1187,6 +1670,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"web build not found: {', '.join(missing_pages)}")
     if not action_root.is_dir():
         raise SystemExit(f"action library not found: {action_root}")
+    if args.isaac_command_hz <= 0.0:
+        raise SystemExit("--isaac-command-hz must be positive")
 
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
@@ -1194,6 +1679,21 @@ def main(argv: list[str] | None = None) -> int:
     audio = HostAudioPlayer(not args.no_host_audio, args.audio_device)
     state = SimulationState(action_root, audio)
     context = WebContext(state, args.agent_api)
+    isaac_state_thread = threading.Thread(
+        target=receive_isaac_udp,
+        args=(state, args.isaac_state_port, lambda: context.stopping),
+        name="isaac-state-receiver", daemon=True,
+    )
+    isaac_state_thread.start()
+    isaac_command_thread = threading.Thread(
+        target=send_isaac_task_udp,
+        args=(
+            state, ISAAC_TASK_COMMAND_HOST, args.isaac_command_port,
+            args.isaac_command_hz, lambda: context.stopping,
+        ),
+        name="isaac-task-sender", daemon=True,
+    )
+    isaac_command_thread.start()
     rclpy.init(args=None)
     ros_receiver = RosReceiverManager(state, SingleThreadedExecutor)
     ros_receiver.start()
@@ -1234,6 +1734,8 @@ def main(argv: list[str] | None = None) -> int:
         watchdog_thread.join(timeout=1.0)
         ros_receiver.stop()
         if rclpy.ok(): rclpy.shutdown()
+        isaac_state_thread.join(timeout=1.0)
+        isaac_command_thread.join(timeout=1.0)
         poller_thread.join(timeout=1.0); vision_thread.join(timeout=1.0)
         print("[simulation] stopped", flush=True)
     return 0

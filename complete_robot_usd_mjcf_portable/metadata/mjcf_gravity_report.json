@@ -1,0 +1,28 @@
+{
+  "mjcf": "/home/mytheo/project/并联测试耳朵_urdf1/generated/坐姿布-完整机器人_closed_chain.xml",
+  "mujoco_version": "3.11.0",
+  "mode": "stationary",
+  "duration_s": 5.000000000000004,
+  "steps": 5000,
+  "gravity_m_s2": 9.81,
+  "driven_joints": [],
+  "finite": true,
+  "warning_count": 0,
+  "peak_closure_error_m": 0.00010160193617505984,
+  "peak_closure_error_by_name_m": {
+    "Left_arm_1_1_to_1_2_Spherical": 1.921977066257752e-05,
+    "Left_arm_2_1_to_2_2_Spherical": 1.7554373178836206e-05,
+    "Right_arm_1_1_to_1_2_Spherical": 1.2978543623236067e-05,
+    "Right_arm_2_1_to_2_2_Spherical": 1.2978546024904556e-05,
+    "Left_ear_1_1_to_1_2_Spherical": 0.00010160193617505984,
+    "Left_ear_2_1_to_2_2_Spherical": 8.758387662433506e-05,
+    "Right_ear_1_1_to_1_2_Spherical": 6.721951051216301e-05,
+    "Right_ear_2_1_to_2_2_Spherical": 7.527775634709015e-05,
+    "neck_2_2_to_neck_1_3_Spherical": 9.748286403694555e-05,
+    "neck_3_2_to_neck_1_3_Spherical": 5.1548282506452796e-05
+  },
+  "max_body_displacement_m": 0.10268477987082805,
+  "max_driven_joint_displacement_rad": 0.0,
+  "max_linear_speed_m_s": 0.6400262319325162,
+  "max_angular_speed_rad_s": 9.26494023154076
+}

@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlparse
 
 from .ipc import put_latest
+from .decision_engine import ACTION_NAMES
 from .motion import ActionLibrary
 from .state_io import read_json
 
@@ -187,6 +188,31 @@ class StateApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/v1/action-override":
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if length < 2 or length > 1024:
+                    raise ValueError("invalid_content_length")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                action_code = payload.get("action_code")
+                if action_code is not None:
+                    assets = self.server.asset_summary.get(action_code)  # type: ignore[attr-defined]
+                    if not isinstance(action_code, str) or not assets or not assets.get("playable"):
+                        raise ValueError("action_not_playable")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+                self._reply(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
+            command = {
+                "command_id": time.monotonic_ns(),
+                "action_code": action_code,
+            }
+            put_latest(self.server.action_command_queue, command)  # type: ignore[attr-defined]
+            self._reply(HTTPStatus.ACCEPTED, {
+                "ok": True,
+                "mode": "manual" if action_code is not None else "automatic",
+                "action_code": action_code,
+            })
+            return
         if path != REMOTE_AUDIO_PATH:
             self._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
@@ -229,7 +255,10 @@ class StateApiHandler(BaseHTTPRequestHandler):
         self._reply(HTTPStatus.ACCEPTED, {"ok": True, "sequence": sequence})
 
 
-def api_worker(config: dict, stop_event, video_queue=None, audio_queue=None) -> None:
+def api_worker(
+    config: dict, stop_event, video_queue=None, audio_queue=None,
+    action_command_queue=None,
+) -> None:
     api = config["api"]
     server = ThreadingHTTPServer((api["host"], int(api["port"])), StateApiHandler)
     server.timeout = 0.05
@@ -237,6 +266,9 @@ def api_worker(config: dict, stop_event, video_queue=None, audio_queue=None) -> 
     state_path = config.get("_instance", {}).get("state_path")
     server.instance_state_path = Path(state_path) if state_path else None
     server.asset_summary = ActionLibrary(config["paths"]["action_library"]).summary()
+    for code, details in server.asset_summary.items():
+        details["name"] = ACTION_NAMES.get(code, code)
+    server.action_command_queue = action_command_queue
     server.video_lock = threading.Lock()
     server.video_frame = None
     server.video_captured_at = None

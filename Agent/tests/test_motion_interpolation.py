@@ -75,6 +75,18 @@ def test_motion_player_interpolates_between_native_bvh_frames():
     np.testing.assert_allclose(sample["joints"], np.arange(1.0, 8.0) * 0.5)
 
 
+def test_motion_player_can_restart_the_current_action_on_manual_replay():
+    player = MotionPlayer(_Library(), blend_seconds=0.0)
+    player.request("M1U0I0E0", now=0.0)
+    player.sample(0.09)
+
+    player.request("M1U0I0E0", now=0.09, restart=True)
+    replayed = player.sample(0.09)
+
+    assert replayed["frame"] == 0
+    np.testing.assert_allclose(replayed["joints"], np.zeros(7))
+
+
 def test_motion_amplitude_scale_applies_to_every_joint_and_keeps_limits():
     player = MotionPlayer(
         _Library(), blend_seconds=0.0, motion_amplitude_scale=1.2
