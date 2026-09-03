@@ -6,7 +6,23 @@
 - 三人格对比：6008增加`--compare-characters`；只调用一次4B，Windows同时显示01、06、18。
 - 切换模式或人格只需重启6008；若单人格模式下6006的人格参数不同，再同时重启6006。
 
-## 云机终端 1：Qwen3-VL-4B
+## 云机终端 1：Qwen3-VL-4B（FP8）
+
+```bash
+cd /root/autodl-tmp/Sitting_Bangboo_Agent/Agent
+/root/miniconda3/bin/vllm serve \
+  /root/autodl-tmp/models/Qwen/Qwen3-VL-4B-Instruct-FP8 \
+  --served-model-name qwen3-vl-4b-instruct \
+  --host 127.0.0.1 \
+  --port 8001 \
+  --dtype bfloat16 \
+  --max-model-len 8192 \
+  --gpu-memory-utilization 0.55
+```
+
+这是官方预量化FP8权重；vLLM会从模型配置自动识别`quantization=fp8`，无需再添加`--quantization`。不要添加`--enforce-eager`；当前配置使用Flash Attention、FlashInfer和CUDA Graph降低稳定推理延迟。
+
+若FP8出现兼容性或精度问题，停止8001服务后使用原BF16权重回滚：
 
 ```bash
 cd /root/autodl-tmp/Sitting_Bangboo_Agent/Agent
@@ -19,8 +35,6 @@ cd /root/autodl-tmp/Sitting_Bangboo_Agent/Agent
   --max-model-len 8192 \
   --gpu-memory-utilization 0.55
 ```
-
-不要添加`--enforce-eager`；当前配置使用CUDA Graph降低稳定推理延迟。
 
 ## 云机终端 2：音频/VAD/ASR
 
