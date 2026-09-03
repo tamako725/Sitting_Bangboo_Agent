@@ -1,7 +1,7 @@
-schema_version = 2
+schema_version = 3
 id = "eous"
 display_name = "01／伊埃斯"
-revision = "0.2.0"
+revision = "0.3.0"
 
 [traits]
 initiative = 0.72
@@ -63,19 +63,20 @@ max_shy_actions = 1
 max_high_intensity_actions = 2
 
 [candidate_bias]
-M1U0I0E1 = 0.8
-M1U0I1E0 = 0.6
-M1U0I1E1 = 0.7
-M1U1I1E0 = 0.4
-M2U0I1E0 = 0.6
-M2U0I1E1 = 0.7
-M3U0I1E0 = 0.5
-M4U0I1E1 = 0.4
+"SOCIAL.NOTICE.ORIENT" = 2.0
+"SOCIAL.ENGAGE.INVITE" = 0.8
+"SOCIAL.ENGAGE.APPROACH" = 0.2
+"SOCIAL.ATTENTION.SHARE" = 0.6
+"SPEECH.LISTEN.BACKCHANNEL" = 0.6
+"SPEECH.RESPOND.PLAY_ALONG" = 0.7
+"GESTURE.RESPOND.PLAY" = 0.8
+"TOUCH.RESPOND.ENJOY" = 0.6
+"IDLE.CURIOSITY.INVESTIGATE" = 0.7
 
 [fallback]
-rough_touch = ["M3U1I0E1", "M3U1I0E0"]
-touch = ["M3U0I0E1", "M3U0I0E0"]
-speech_detected = ["M2U0I0E0"]
-speech_text = ["M2U0I1E0", "M2U0I0E1"]
-face_present = ["M1U0I0E1", "M1U0I1E0"]
-idle = ["M4U0I0E1", "M1U0I0E0"]
+rough_touch = ["TOUCH.REJECT.WITHDRAW", "BOUNDARY.DISCOMFORT.SIGNAL"]
+touch = ["TOUCH.RESPOND.ENJOY", "TOUCH.RESPOND.ACKNOWLEDGE"]
+speech_detected = ["SPEECH.LISTEN.BACKCHANNEL", "SPEECH.LISTEN.ATTEND"]
+speech_text = ["SPEECH.RESPOND.ACKNOWLEDGE", "SPEECH.TURN.YIELD"]
+face_present = ["SOCIAL.NOTICE.ORIENT", "SOCIAL.ENGAGE.INVITE"]
+idle = ["IDLE.CURIOSITY.INVESTIGATE", "IDLE.OBSERVE.SCAN"]

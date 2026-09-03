@@ -56,7 +56,7 @@ def main() -> None:
                 actions[result["selected_action"]] += 1
                 assert result["selected_action"] in result["allowed_actions"]
                 if not sample["lines"]["D"]["data"]["touch_state"]["touch_detected"]:
-                    assert not result["selected_action"].startswith("M3")
+                    assert not result["selected_action"].startswith("TOUCH.")
             character_report[name] = dict(actions)
         report[character_id] = character_report
     assert len({max(report[c]["new_visitor"], key=report[c]["new_visitor"].get)

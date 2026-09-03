@@ -277,8 +277,10 @@ class VisionService:
                     shared_result = self.last_shared_model_result
                     shared_error = None
                     if (should_infer and self.semantic_selector is not None
-                            and not any(code in {"SAFETY_OVERRIDE", "COMMAND_STOP"}
-                                        for code in union_allowed)):
+                            and not any(code in {
+                                "BOUNDARY.INTERRUPT.EMERGENCY",
+                                "BOUNDARY.INTERRUPT.COMMAND",
+                            } for code in union_allowed)):
                         base = previews["eous"]
                         payload = {
                             "phase": base["session"]["phase"],
@@ -296,11 +298,9 @@ class VisionService:
                                     "pool": self.engine.cards[code].pool,
                                     "intensity": self.engine.cards[code].intensity,
                                     "style_features": self.engine.cards[code].style_features,
-                                    "character_ids": [
-                                        character_id
-                                        for character_id in ("eous", "06", "18")
-                                        if code in previews[character_id]["allowed_actions"]
-                                    ],
+                                    "trigger_events": list(
+                                        self.engine.cards[code].trigger_events
+                                    ),
                                 }
                                 for code in union_allowed if code in self.engine.cards
                             ],

@@ -13,18 +13,12 @@ from urllib import request
 from .character import load_character_profile, public_character
 
 
-IDLE = "M4U0I0E1"
-SAFETY_CODES = frozenset({"COMMAND_STOP", "SAFETY_OVERRIDE"})
-TOUCH_CODES = frozenset({
-    "M3U0I0E0", "M3U0I0E1", "M3U0I1E0", "M3U0I1E1",
-    "M3U1I0E0", "M3U1I0E1", "M3U1I1E0", "M3U1I1E1",
-})
-BOUNDARY_CODES = frozenset({
-    "M1U1I0E0", "M1U1I0E1", "M2U1I0E0", "M2U1I0E1",
-    "M3U1I0E0", "M3U1I0E1", "M3U1I1E1", "M4U1I0E1",
-})
-HIGH_INTENSITY_CODES = frozenset({"M2U0I1E1", "M2U1I1E1", "M3U0I1E1", "M3U1I1E1"})
-SHY_CODES = frozenset({"M1U1I1E0", "M2U1I1E1", "M3U1I1E0", "M4U1I1E0"})
+IDLE = "IDLE.OBSERVE.SCAN"
+SAFETY_CODES = frozenset({"BOUNDARY.INTERRUPT.COMMAND", "BOUNDARY.INTERRUPT.EMERGENCY"})
+TOUCH_CODES = frozenset({"TOUCH.RESPOND.ACKNOWLEDGE", "TOUCH.RESPOND.ENJOY", "TOUCH.RESPOND.RECIPROCATE", "TOUCH.SUSTAIN.RELAX", "TOUCH.SUSTAIN.PLAY"})
+BOUNDARY_CODES = frozenset({"BOUNDARY.DISCOMFORT.SIGNAL", "BOUNDARY.WARNING.SOFT", "BOUNDARY.WARNING.STRONG", "BOUNDARY.REJECT.ACTION", "BOUNDARY.RECOVER.CAUTIOUS", "TOUCH.REJECT.WITHDRAW", "TOUCH.REJECT.PROTEST", "PROXIMITY.SPACE.REQUEST"})
+HIGH_INTENSITY_CODES = frozenset({"SOCIAL.ENGAGE.APPROACH", "SPEECH.RESPOND.CELEBRATE", "GESTURE.RESPOND.PLAY", "TOUCH.SUSTAIN.PLAY", "TOUCH.REJECT.PROTEST", "BOUNDARY.WARNING.STRONG", "BOUNDARY.REJECT.ACTION", "IDLE.SELF_PLAY.ACTIVE"})
+SHY_CODES = frozenset({"GESTURE.RESPOND.UNCERTAIN", "PROXIMITY.APPROACH.OBSERVE", "BOUNDARY.RECOVER.CAUTIOUS", "SPEECH.RESPOND.CLARIFY"})
 
 
 @dataclass(frozen=True)
@@ -39,76 +33,112 @@ class ActionCard:
     allowed_phases: tuple[str, ...] = ()
     cooldown_seconds: float = 0.0
     playable: bool = True
+    trigger_events: tuple[str, ...] = ()
     style_features: dict[str, float] = field(default_factory=dict)
 
 
 def default_action_cards() -> dict[str, ActionCard]:
-    definitions = {
-        "M1U0I0E0": ("低能主动环境确认", "ambient"),
-        "M4U0I0E1": ("待机", "ambient"),
-        "M4U0I1E1": ("安静陪伴", "ambient"),
-        "M1U0I0E1": ("主动发现感", "greeting"),
-        "M1U0I1E0": ("温和找人", "greeting"),
-        "M1U0I1E1": ("主动邀请关注", "greeting"),
-        "M1U1I1E1": ("害羞主动发起", "greeting"),
-        "M2U0I0E0": ("低强度接收", "response"),
-        "M2U0I0E1": ("短促确认", "response"),
-        "M2U0I1E0": ("温柔回应", "response"),
-        "M2U0I1E1": ("积极回应", "response"),
-        "M2U1I1E0": ("谨慎但想回应", "response"),
-        "M1U1I1E0": ("害羞偷看", "shy"),
-        "M2U1I1E1": ("慌张害羞", "shy"),
-        "M3U1I1E0": ("害羞接受", "touch"),
-        "M4U1I1E0": ("装睡偷看", "ambient"),
-        "M3U0I0E0": ("接受触碰", "touch"),
-        "M3U0I0E1": ("被碰确认", "touch"),
-        "M3U0I1E0": ("抚摸融化", "touch"),
-        "M3U0I1E1": ("享受互动", "touch"),
-        "M1U1I0E0": ("谨慎环境确认", "boundary"),
-        "M1U1I0E1": ("紧张确认来源", "boundary"),
-        "M2U1I0E0": ("谨慎语言确认", "boundary"),
-        "M2U1I0E1": ("辱骂边界回应", "boundary"),
-        "M3U1I0E0": ("不舒服收缩", "boundary"),
-        "M3U1I0E1": ("短促回避", "boundary"),
-        "M3U1I1E1": ("慌张被摸", "boundary"),
-        "M4U1I0E1": ("不安待机", "boundary"),
-        "M4U0I0E0": ("睡觉", "rest"),
-        "M4U0I1E0": ("半梦半醒", "rest"),
-        "M4U1I0E0": ("厌倦休息", "rest"),
-        "M4U1I1E1": ("犹豫陪伴", "farewell"),
-    }
+    definitions = (
+        ("SOCIAL.NOTICE.ORIENT", "发现并转向用户", "social", ("user_appeared",)),
+        ("SOCIAL.NOTICE.ACKNOWLEDGE", "确认用户存在", "social", ("user_present",)),
+        ("SOCIAL.ENGAGE.INVITE", "主动邀请互动", "social", ("interaction_open",)),
+        ("SOCIAL.ENGAGE.APPROACH", "积极拉近互动", "social", ("interaction_open",)),
+        ("SOCIAL.ENGAGE.MAINTAIN", "维持当前互动", "social", ("user_present",)),
+        ("SOCIAL.ATTENTION.RETURN", "重新吸引注意", "social", ("attention_lost",)),
+        ("SOCIAL.ATTENTION.SHARE", "建立共同关注", "social", ("eye_contact",)),
+        ("SOCIAL.TRANSITION.WELCOME", "欢迎进入互动", "social", ("user_approached",)),
+        ("SPEECH.LISTEN.ATTEND", "认真聆听", "speech_listen", ("speech_started",)),
+        ("SPEECH.LISTEN.BACKCHANNEL", "讲话中给予反馈", "speech_listen", ("speech_streaming",)),
+        ("SPEECH.LISTEN.ENCOURAGE", "鼓励继续讲话", "speech_listen", ("speech_paused",)),
+        ("SPEECH.RESPOND.ACKNOWLEDGE", "表示听到和理解", "speech_response", ("speech_finished",)),
+        ("SPEECH.RESPOND.ANSWER", "回应问题", "speech_response", ("question_or_request",)),
+        ("SPEECH.RESPOND.ACCEPT", "接受用户请求", "speech_response", ("request",)),
+        ("SPEECH.RESPOND.DECLINE", "拒绝用户请求", "speech_response", ("request",)),
+        ("SPEECH.RESPOND.CLARIFY", "请求用户澄清", "speech_response", ("speech_unclear",)),
+        ("SPEECH.RESPOND.CELEBRATE", "积极回应好消息", "speech_response", ("positive_news",)),
+        ("SPEECH.RESPOND.COMFORT", "安慰和陪伴用户", "speech_response", ("distress_disclosed",)),
+        ("SPEECH.RESPOND.PLAY_ALONG", "配合用户玩笑", "speech_response", ("playful_speech",)),
+        ("SPEECH.TURN.YIELD", "把表达机会留给用户", "speech_response", ("turn_transition",)),
+        ("GESTURE.RESPOND.ACKNOWLEDGE", "确认看见手势", "gesture", ("gesture_detected",)),
+        ("GESTURE.RESPOND.MIRROR", "模仿或呼应手势", "gesture", ("gesture_detected",)),
+        ("GESTURE.RESPOND.RECIPROCATE", "回以对应互动", "gesture", ("gesture_detected",)),
+        ("GESTURE.RESPOND.PLAY", "把手势转为游戏", "gesture", ("gesture_detected",)),
+        ("GESTURE.RESPOND.UNCERTAIN", "对手势表示疑惑", "gesture", ("gesture_unclear",)),
+        ("PROXIMITY.APPROACH.WELCOME", "欢迎用户靠近", "proximity", ("user_approaching",)),
+        ("PROXIMITY.APPROACH.OBSERVE", "谨慎观察靠近", "proximity", ("user_approaching",)),
+        ("PROXIMITY.NEAR.ENGAGE", "增强近距离互动", "proximity", ("user_near",)),
+        ("PROXIMITY.RETREAT.FOLLOW", "关注正在离开的用户", "proximity", ("user_retreating",)),
+        ("PROXIMITY.RETREAT.RETAIN", "尝试挽留用户", "proximity", ("user_retreating",)),
+        ("PROXIMITY.DEPARTURE.FAREWELL", "回应用户离开", "proximity", ("user_departed",)),
+        ("PROXIMITY.SPACE.REQUEST", "请求保持距离", "proximity", ("too_close",)),
+        ("TOUCH.RESPOND.ACKNOWLEDGE", "确认触摸", "touch", ("touch_started",)),
+        ("TOUCH.RESPOND.ENJOY", "享受温和触摸", "touch", ("gentle_touch",)),
+        ("TOUCH.RESPOND.RECIPROCATE", "积极回应触摸", "touch", ("gentle_touch",)),
+        ("TOUCH.SUSTAIN.RELAX", "持续触摸时放松", "touch", ("touch_held",)),
+        ("TOUCH.SUSTAIN.PLAY", "持续触摸中互动", "touch", ("touch_held",)),
+        ("TOUCH.END.RELEASE", "触摸结束后恢复", "transition", ("touch_ended",)),
+        ("TOUCH.REJECT.WITHDRAW", "躲避不适触摸", "boundary", ("rough_touch",)),
+        ("TOUCH.REJECT.PROTEST", "抗议粗暴触摸", "boundary", ("rough_touch",)),
+        ("BOUNDARY.DISCOMFORT.SIGNAL", "表达不适", "boundary", ("boundary_violation",)),
+        ("BOUNDARY.WARNING.SOFT", "温和警告", "boundary", ("boundary_violation",)),
+        ("BOUNDARY.WARNING.STRONG", "强烈警告", "boundary", ("threat",)),
+        ("BOUNDARY.REJECT.ACTION", "明确拒绝", "boundary", ("boundary_violation",)),
+        ("BOUNDARY.INTERRUPT.EMERGENCY", "紧急停止", "safety", ("safety_stop",)),
+        ("BOUNDARY.INTERRUPT.COMMAND", "响应停止命令", "safety", ("command_stop",)),
+        ("BOUNDARY.RECOVER.CAUTIOUS", "警戒后谨慎恢复", "boundary", ("threat_cleared",)),
+        ("IDLE.OBSERVE.SCAN", "待机观察周围", "idle", ("no_active_event",)),
+        ("IDLE.SELF_PLAY.SMALL", "轻微自娱", "idle", ("idle",)),
+        ("IDLE.SELF_PLAY.ACTIVE", "活跃自娱", "idle", ("idle",)),
+        ("IDLE.CURIOSITY.INVESTIGATE", "好奇探索", "idle", ("ambient_change",)),
+        ("IDLE.BOREDOM.FIDGET", "无聊小动作", "idle", ("idle_long",)),
+        ("IDLE.ATTENTION.SEEK", "吸引附近用户", "idle", ("idle_long",)),
+        ("IDLE.REST.SETTLE", "逐渐安静", "idle", ("rest_ready",)),
+        ("IDLE.REST.DOZE", "打瞌睡", "idle", ("rest_ready",)),
+        ("IDLE.REST.SLEEP", "进入睡眠", "idle", ("idle_very_long",)),
+        ("IDLE.WAKE.ORIENT", "醒来观察", "idle", ("wake_event",)),
+        ("IDLE.WAKE.ENGAGE", "醒来恢复互动", "idle", ("wake_event",)),
+        ("TRANSITION.INTERACTION.CLOSE", "自然结束本轮互动", "transition", ("interaction_closing",)),
+        ("TRANSITION.INTERACTION.REOPEN", "重新开始互动", "transition", ("interaction_reopened",)),
+        ("TRANSITION.EMOTION.SETTLE", "从强烈反应恢复", "transition", ("reaction_finished",)),
+        ("TRANSITION.ATTENTION.RELEASE", "结束持续关注", "transition", ("attention_ended",)),
+        ("TRANSITION.CONFUSION.RECOVER", "从疑惑中恢复", "transition", ("uncertainty_resolved",)),
+        ("TRANSITION.FAILURE.RECOVER", "识别或执行失败后恢复", "transition", ("processing_failed",)),
+    )
+    if len(definitions) != 64:
+        raise AssertionError(f"event action catalog must contain 64 actions, got {len(definitions)}")
     phase_by_pool = {
-        "ambient": ("waiting", "greeting", "responding"),
-        "greeting": ("discovered", "greeting"),
-        "response": ("listening", "responding"),
-        "shy": ("greeting", "responding"),
+        "social": ("discovered", "greeting"),
+        "speech_listen": ("listening",),
+        "speech_response": ("responding",),
+        "gesture": ("greeting", "responding"),
+        "proximity": ("discovered", "greeting", "farewell"),
         "touch": ("touching",),
         "boundary": ("boundary",),
-        "rest": ("waiting", "resetting"),
-        "farewell": ("farewell",),
+        "safety": ("boundary",),
+        "idle": ("waiting", "resetting"),
+        "transition": ("greeting", "responding", "farewell", "resetting"),
     }
     result = {}
-    for code, (name, pool) in definitions.items():
-        initiative = 0.9 if pool == "greeting" else (0.6 if pool == "response" else 0.25)
-        energy = 0.8 if code in HIGH_INTENSITY_CODES else (0.25 if pool in {"rest", "ambient"} else 0.5)
-        interaction = 0.9 if pool in {"greeting", "response", "touch"} else 0.25
+    for code, name, pool, triggers in definitions:
+        initiative = 0.9 if pool == "social" else (0.6 if pool in {"speech_response", "gesture"} else 0.25)
+        energy = 0.8 if code in HIGH_INTENSITY_CODES else (0.25 if pool in {"idle", "transition"} else 0.5)
+        interaction = 0.9 if pool in {"social", "speech_listen", "speech_response", "gesture", "touch"} else 0.25
         unease = 0.85 if code in BOUNDARY_CODES else (0.65 if code in SHY_CODES else 0.1)
         result[code] = ActionCard(
             code, name, pool,
             intensity=0.8 if code in HIGH_INTENSITY_CODES else 0.4,
             requires_touch=code in TOUCH_CODES,
-            allowed_phases=phase_by_pool[pool],
+            allowed_phases=(("touching",) + phase_by_pool[pool] if code == "TOUCH.END.RELEASE" else phase_by_pool[pool]),
             cooldown_seconds=120.0 if code in HIGH_INTENSITY_CODES | SHY_CODES else 30.0,
-            playable=code != "M1U1I1E1",
+            trigger_events=triggers,
             style_features={
-                "initiative": initiative, "energy": energy,
-                "interaction": interaction,
+                "initiative": initiative, "energy": energy, "interaction": interaction,
                 "shyness": 0.9 if code in SHY_CODES else 0.05,
                 "vigilance": unease,
-                "warmth": 0.8 if pool in {"greeting", "response", "touch"} else 0.35,
-                "playfulness": 0.75 if code in SHY_CODES or pool == "greeting" else 0.25,
-                "touch_affinity": 0.9 if pool == "touch" and code not in BOUNDARY_CODES else 0.0,
-                "boundary_strength": 0.9 if pool == "boundary" else 0.0,
+                "warmth": 0.8 if pool in {"social", "speech_listen", "speech_response", "touch"} else 0.35,
+                "playfulness": 0.75 if code in HIGH_INTENSITY_CODES or pool == "gesture" else 0.25,
+                "touch_affinity": 0.9 if pool == "touch" else 0.0,
+                "boundary_strength": 0.9 if pool in {"boundary", "safety"} else 0.0,
             },
         )
     return result
@@ -274,6 +304,10 @@ def normalize_perception(snapshot: dict) -> dict:
         "eye_contact": bool(vision.get("eye_contact")),
         "track_id": identity.get("session_id") or vision.get("track_id"),
         "gesture": vision.get("hand_gesture") or vision.get("gesture") or "none",
+        "distance": str(vision.get("distance") or "unknown"),
+        "distance_trend": str(
+            vision.get("distance_trend") or vision.get("approach_trend") or "unknown"
+        ),
         "speech_detected": bool(audio.get("speech_detected")),
         "speech_text": str(audio.get("asr_text") or ""),
         "speech_final": bool(audio.get("asr_is_final", bool(audio.get("asr_text")))),
@@ -317,9 +351,9 @@ class CandidateBuilder:
 
     def build(self, session: VisitorSession, facts: dict, now: float) -> list[str]:
         if facts["safety_stop"]:
-            return ["SAFETY_OVERRIDE"]
+            return ["BOUNDARY.INTERRUPT.EMERGENCY"]
         if facts["intent"] == "command_stop":
-            return ["COMMAND_STOP"]
+            return ["BOUNDARY.INTERRUPT.COMMAND"]
         candidates = []
         boundary_evidence = max(
             1.0 if facts["rough_touch"] or facts["safety_stop"] else 0.0,
@@ -335,18 +369,35 @@ class CandidateBuilder:
                 continue
             if card.requires_touch and not facts["touch_active"]:
                 continue
+            if code == "TOUCH.END.RELEASE" and "touch_ended" not in facts.get("events", ()):
+                continue
             if code in BOUNDARY_CODES and not (
                 boundary_evidence >= float(self.thresholds.get("boundary_evidence", 0.7))
             ):
                 continue
-            if card.pool == "rest":
+            if card.pool == "idle" and code.startswith("IDLE.REST."):
                 idle_at = session.idle_started_at
                 if idle_at is None or now - idle_at < float(
                     self.thresholds.get("idle_action_seconds", 10.0)
                 ):
                     continue
-            if code in {"M4U0I0E0", "M4U1I0E0"} and facts["face_present"]:
+            if card.pool == "idle" and facts["face_present"]:
                 continue
+            if card.pool == "gesture" and facts["gesture"] in {"none", "unknown", ""}:
+                continue
+            if card.pool == "proximity" and session.phase != "farewell":
+                trend = facts.get("distance_trend", "unknown")
+                distance = facts.get("distance", "unknown")
+                if ".APPROACH." in code and trend != "approaching":
+                    continue
+                if ".RETREAT." in code and trend != "retreating":
+                    continue
+                if code == "PROXIMITY.NEAR.ENGAGE" and distance != "near":
+                    continue
+                if code == "PROXIMITY.SPACE.REQUEST" and not (
+                    distance == "near" and boundary_evidence > 0.0
+                ):
+                    continue
             if session.recent_actions and session.recent_actions[-1] == code:
                 continue
             if code in SHY_CODES and (
@@ -374,12 +425,12 @@ class CandidateBuilder:
             candidates.append(code)
         candidates.sort(key=lambda code: self.candidate_bias.get(code, 0.0), reverse=True)
         if session.phase == "greeting":
-            initiative = [code for code in candidates if self.cards[code].pool == "greeting"]
+            initiative = [code for code in candidates if self.cards[code].pool == "social"]
             trait_limit = max(1, round(float(self.traits.get("initiative", 0.5)) * 3))
             keep = set(initiative[:min(self.max_initiative_actions, trait_limit)])
             candidates = [
                 code for code in candidates
-                if self.cards[code].pool != "greeting" or code in keep
+                if self.cards[code].pool != "social" or code in keep
             ]
         return candidates or [IDLE]
 
@@ -392,12 +443,12 @@ class OpenAICompatibleSelector:
         image_jpeg = payload.get("_image_jpeg")
         facts = payload.get("perception") or {}
         semantic_fact_names = (
-            "face_present", "eye_contact", "gesture",
+            "face_present", "eye_contact", "gesture", "distance", "distance_trend",
             "speech_detected", "speech_text", "speech_final", "asr_stage",
             "intent", "intent_confidence", "keyword",
             "touch_active", "touch_area", "rough_touch", "touch_force",
             "being_moved", "shake_detected", "body_posture",
-            "physical_state", "fall_detected", "abuse_level", "safety_stop",
+            "physical_state", "fall_detected", "abuse_level", "safety_stop", "events",
         )
         # Persona/style vectors and tracking metadata stay in local fusion.
         # Sending them to the semantic model increases prefill latency and
@@ -413,7 +464,7 @@ class OpenAICompatibleSelector:
                     card.get("display_name"),
                     card.get("pool"),
                     card.get("intensity"),
-                    card.get("character_ids") or [],
+                    card.get("trigger_events") or [],
                 ]
                 for card in payload.get("allowed_action_cards", [])
             ],
@@ -424,8 +475,8 @@ class OpenAICompatibleSelector:
             "只输出单行紧凑JSON，格式必须为{\"r\":[[动作序号,整数分]],\"w\":\"场景依据\"}。"
             "动作序号是actions中的0起始位置；入选动作整数分必须为5到9。"
             "r按分数降序且必须恰好3项（候选不足3项除外）；w最多6个汉字。"
-            "actions每项依次是动作码、名称、动作池、强度、适用人格列表。"
-            "r中的动作组合必须让eous、06、18每个人格至少有一项可用；优先选择能同时覆盖多人格的动作。"
+            "actions每项依次是事件动作码、行为目的、动作域、强度、相关触发事件。"
+            "根据刚发生的事件和当前状态选择真正回应事件的动作，不要只按情绪或强度选择。"
             "w只能描述画面、语音或触觉依据，禁止写覆盖、人格、格式或动作码。"
             "不得输出空白解释、字段全名或actions外动作。"
         )
@@ -564,6 +615,7 @@ class ExperienceEngine:
         self._last_model_at = float("-inf")
         self._last_model_signature: tuple | None = None
         self._last_model_result: dict | None = None
+        self._previous_facts: dict | None = None
 
     def update(self, snapshot: dict, now: float | None = None, *, commit: bool = False,
                allow_model_inference: bool = True,
@@ -574,9 +626,12 @@ class ExperienceEngine:
                advance_state: bool = True) -> dict:
         now = time.monotonic() if now is None else float(now)
         facts = normalize_perception(snapshot)
+        previous_facts = self._previous_facts
+        facts["events"] = sorted(self._derive_events(facts, previous_facts))
         if advance_state:
             self.session.update(facts, now, self.character["thresholds"])
             self.runtime_state.update(facts, now, self.character)
+            self._previous_facts = dict(facts)
         allowed = self.candidates.build(self.session, facts, now)
         fallback = self._fallback(facts, allowed)
         payload = {
@@ -592,6 +647,7 @@ class ExperienceEngine:
                     "pool": self.cards[code].pool,
                     "intensity": self.cards[code].intensity,
                     "style_features": self.cards[code].style_features,
+                    "trigger_events": list(self.cards[code].trigger_events),
                 }
                 for code in allowed
                 if code in self.cards
@@ -606,7 +662,7 @@ class ExperienceEngine:
         signature = (
             self.session.phase, facts["speech_text"], facts["speech_final"],
             facts["intent"], facts["touch_active"], facts["rough_touch"],
-            facts["abuse_level"], tuple(allowed),
+            facts["abuse_level"], tuple(facts["events"]), tuple(allowed),
         )
         should_infer = signature != self._last_model_signature or now - self._last_model_at >= 0.3
         if external_model_result is not None:
@@ -700,6 +756,51 @@ class ExperienceEngine:
             "monotonic_at": now,
         }
 
+    @staticmethod
+    def _derive_events(facts: dict, previous: dict | None) -> set[str]:
+        """Turn sensor/ASR state into coarse decision events.
+
+        These labels are evidence for candidate gating and the 4B prompt. They
+        deliberately describe interaction changes, not personality or motion.
+        """
+        events: set[str] = set()
+        was = previous or {}
+        if facts["face_present"]:
+            events.add("user_present")
+            events.add("user_appeared" if not was.get("face_present") else "interaction_open")
+        elif was.get("face_present"):
+            events.update(("user_departed", "interaction_closing"))
+        if facts["eye_contact"]:
+            events.add("eye_contact")
+        gesture = facts["gesture"]
+        if gesture not in {"none", "unknown", ""}:
+            events.add("gesture_detected")
+        trend = facts["distance_trend"]
+        if trend == "approaching":
+            events.add("user_approaching")
+        elif trend == "retreating":
+            events.add("user_retreating")
+        if facts["distance"] == "near":
+            events.add("user_near")
+        if facts["touch_active"]:
+            events.add("touch_held" if was.get("touch_active") else "touch_started")
+            events.add("rough_touch" if facts["rough_touch"] else "gentle_touch")
+        elif was.get("touch_active"):
+            events.add("touch_ended")
+        if facts["rough_touch"] or facts["abuse_level"] >= 2:
+            events.add("boundary_violation")
+        if facts["safety_stop"]:
+            events.add("safety_stop")
+        if facts["intent"] == "command_stop":
+            events.add("command_stop")
+        if facts["speech_detected"]:
+            events.add("speech_streaming" if was.get("speech_detected") else "speech_started")
+        if facts["speech_text"]:
+            events.add("speech_finished" if facts["speech_final"] else "speech_streaming")
+        if not events:
+            events.add("no_active_event")
+        return events
+
     def _semantic_scores(self, result: dict, allowed: list[str]) -> dict[str, float]:
         scores = {}
         threshold = self.character["thresholds"]["response_confidence"]
@@ -728,10 +829,29 @@ class ExperienceEngine:
                 continue
             personality, contributions = self.personality.score(card)
             context = 0.5
-            if card.pool == "touch": context = 1.0 if facts["touch_active"] else 0.0
-            elif card.pool == "boundary": context = 1.0 if facts["rough_touch"] or facts["abuse_level"] >= 2 else 0.0
-            elif card.pool == "response": context = 0.9 if facts["speech_detected"] or facts["speech_text"] else 0.35
-            elif card.pool == "greeting": context = 0.85 if facts["face_present"] else 0.2
+            if card.pool == "touch":
+                context = 1.0 if facts["touch_active"] else 0.0
+            elif card.pool in {"boundary", "safety"}:
+                context = 1.0 if (
+                    facts["rough_touch"] or facts["abuse_level"] >= 2
+                    or facts["safety_stop"] or facts["intent"] == "command_stop"
+                ) else 0.0
+            elif card.pool == "speech_listen":
+                context = 1.0 if facts["speech_detected"] else 0.0
+            elif card.pool == "speech_response":
+                context = 0.95 if facts["speech_text"] else 0.2
+            elif card.pool == "gesture":
+                context = 1.0 if facts["gesture"] not in {"none", "unknown", ""} else 0.0
+            elif card.pool == "proximity":
+                context = 0.9 if (
+                    facts["distance"] != "unknown"
+                    or facts["distance_trend"] != "unknown"
+                    or self.session.phase == "farewell"
+                ) else 0.3
+            elif card.pool == "social":
+                context = 0.85 if facts["face_present"] else 0.2
+            elif card.pool == "idle":
+                context = 0.9 if not facts["face_present"] else 0.1
             window = int(self.character["history"]["repeat_window"])
             history = (self.session.recent_actions[-window:].count(code) / max(1, window)
                        * self.character["history"]["repeat_penalty"])
@@ -772,10 +892,10 @@ class ExperienceEngine:
         return max(rows, key=lambda code: (rows[code]["final_score"], -allowed.index(code))), rows
 
     def _fallback(self, facts: dict, allowed: list[str]) -> str:
-        if facts["safety_stop"] and "SAFETY_OVERRIDE" in allowed:
-            return "SAFETY_OVERRIDE"
-        if facts["intent"] == "command_stop" and "COMMAND_STOP" in allowed:
-            return "COMMAND_STOP"
+        if facts["safety_stop"] and "BOUNDARY.INTERRUPT.EMERGENCY" in allowed:
+            return "BOUNDARY.INTERRUPT.EMERGENCY"
+        if facts["intent"] == "command_stop" and "BOUNDARY.INTERRUPT.COMMAND" in allowed:
+            return "BOUNDARY.INTERRUPT.COMMAND"
         fallback = self.character.get("fallback", {})
         preferences = []
         if facts["rough_touch"]:

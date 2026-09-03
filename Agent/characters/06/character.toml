@@ -1,7 +1,7 @@
-schema_version = 2
+schema_version = 3
 id = "06"
 display_name = "06号"
-revision = "0.2.0"
+revision = "0.3.0"
 
 [traits]
 initiative = 0.35
@@ -63,21 +63,20 @@ max_shy_actions = 0
 max_high_intensity_actions = 1
 
 [candidate_bias]
-M1U0I0E0 = 0.9
-M1U0I0E1 = 0.3
-M1U0I1E0 = 0.7
-M2U0I0E0 = 0.9
-M2U0I0E1 = 0.8
-M4U0I0E1 = 0.9
-M4U0I1E1 = 0.6
-M1U1I1E0 = -1.5
-M2U1I1E1 = -1.5
-M4U1I1E0 = -1.5
+"SOCIAL.NOTICE.ACKNOWLEDGE" = 0.9
+"SOCIAL.NOTICE.ORIENT" = 0.7
+"SOCIAL.ENGAGE.MAINTAIN" = 0.7
+"SPEECH.LISTEN.ATTEND" = 0.9
+"SPEECH.RESPOND.ACKNOWLEDGE" = 0.9
+"SPEECH.RESPOND.CLARIFY" = 0.6
+"PROXIMITY.APPROACH.OBSERVE" = 0.8
+"BOUNDARY.WARNING.SOFT" = 0.8
+"IDLE.OBSERVE.SCAN" = 0.9
 
 [fallback]
-rough_touch = ["M3U1I0E0", "M3U1I0E1"]
-touch = ["M3U0I0E0", "M3U0I0E1"]
-speech_detected = ["M2U0I0E0"]
-speech_text = ["M2U0I0E1", "M2U0I1E0"]
-face_present = ["M1U0I1E0", "M1U0I0E0", "M1U0I0E1"]
-idle = ["M4U0I0E1", "M4U0I1E1"]
+rough_touch = ["BOUNDARY.WARNING.SOFT", "TOUCH.REJECT.WITHDRAW"]
+touch = ["TOUCH.RESPOND.ACKNOWLEDGE", "TOUCH.SUSTAIN.RELAX"]
+speech_detected = ["SPEECH.LISTEN.ATTEND", "SPEECH.TURN.YIELD"]
+speech_text = ["SPEECH.RESPOND.ACKNOWLEDGE", "SPEECH.RESPOND.CLARIFY"]
+face_present = ["SOCIAL.NOTICE.ACKNOWLEDGE", "SOCIAL.NOTICE.ORIENT"]
+idle = ["IDLE.OBSERVE.SCAN", "IDLE.REST.SETTLE"]

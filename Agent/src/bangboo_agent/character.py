@@ -6,7 +6,7 @@ import tomllib
 
 
 CHARACTER_IDS = frozenset({"eous", "06", "18"})
-ACTION_CODE_PATTERN = re.compile(r"^M[1-4]U[01]I[01]E[01]$")
+ACTION_CODE_PATTERN = re.compile(r"^[A-Z][A-Z_]*(?:\.[A-Z][A-Z_]*){2}$")
 FALLBACK_KEYS = frozenset({
     "rough_touch",
     "touch",
@@ -71,7 +71,7 @@ def load_character_profile(root: str | Path, character_id: str) -> dict:
     with config_path.open("rb") as stream:
         raw = tomllib.load(stream)
     schema_version = int(raw.get("schema_version", 0))
-    if schema_version not in {1, 2}:
+    if schema_version not in {1, 2, 3}:
         raise ValueError(f"unsupported character schema in {config_path}")
     if str(raw.get("id", "")).strip().lower() != normalized_id:
         raise ValueError(f"character id mismatch in {config_path}")
