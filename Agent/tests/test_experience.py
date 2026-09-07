@@ -56,6 +56,23 @@ def test_touch_end_action_requires_a_real_falling_edge():
     assert "touch_ended" in released["facts"]["events"]
     assert "TOUCH.END.RELEASE" in released["allowed_actions"]
 
+
+def test_same_snapshot_fusion_preserves_edge_events_and_candidates():
+    engine = ExperienceEngine()
+    engine.update(
+        snapshot(face=True, touch=True), 1.0, allow_model_inference=False
+    )
+    released_snapshot = snapshot(face=True, sequence=2)
+    preview = engine.update(
+        released_snapshot, 2.0, allow_model_inference=False
+    )
+    fused = engine.update(
+        released_snapshot, 2.0, allow_model_inference=False,
+        advance_state=False,
+    )
+    assert "touch_ended" in fused["facts"]["events"]
+    assert fused["allowed_actions"] == preview["allowed_actions"]
+
 def test_no_touch_never_allows_touch_actions():
     result = ExperienceEngine().update(snapshot(face=True, text="你好", intent="greeting"), 1.0)
     assert not any(code.startswith("TOUCH.") for code in result["allowed_actions"])
@@ -254,45 +271,58 @@ def test_selector_normalizes_compact_low_latency_schema():
     assert result["compact_output"] is True
 
 
-def test_one_external_semantic_result_drives_three_independent_characters():
-    engines = {
-        character_id: ExperienceEngine(
-            character_profile=load_character_profile(CHARACTERS, character_id)
-        )
-        for character_id in ("eous", "06", "18")
-    }
-    sample = snapshot(face=True)
-    previews = {
-        character_id: engine.update(sample, 1.0, allow_model_inference=False)
-        for character_id, engine in engines.items()
-    }
-    union = []
-    for preview in previews.values():
-        union.extend(code for code in preview["allowed_actions"] if code not in union)
-    calls = 0
-    def shared_selector():
-        nonlocal calls
-        calls += 1
-        return {"ranked_actions": [
-            {"action_code": code, "semantic_fit": 0.75} for code in union
-        ], "reason": "共享语义"}
-    shared = shared_selector()
-    results = {
-        character_id: engine.update(
-            sample, 1.0, allow_model_inference=False,
-            external_model_result=shared, advance_state=False,
-        )
-        for character_id, engine in engines.items()
-    }
-    assert calls == 1
-    assert len({id(engine.session) for engine in engines.values()}) == 3
-    assert all(result["model_result"] is shared for result in results.values())
-    assert {
-        results["eous"]["selected_action"],
-        results["06"]["selected_action"],
-        results["18"]["selected_action"],
-    } == {"SOCIAL.NOTICE.ORIENT", "SOCIAL.NOTICE.ACKNOWLEDGE", "SOCIAL.ENGAGE.APPROACH"}
 
+def test_selector_keeps_six_shared_rankings():
+    codes = list(ExperienceEngine().cards)[:6]
+    compact = json.dumps({
+        "r": [[index, 9 - index // 2] for index in range(6)],
+        "w": "共享覆盖",
+    })
+    result = OpenAICompatibleSelector._parse_result(compact, "stop", codes)
+    assert [item["action_code"] for item in result["ranked_actions"]] == codes
+
+
+def test_single_legal_candidate_accepts_shared_low_rank_score():
+    engine = ExperienceEngine(
+        character_profile=load_character_profile(CHARACTERS, "06")
+    )
+    allowed = ["SOCIAL.NOTICE.ACKNOWLEDGE"]
+    result = {
+        "ranked_actions": [{
+            "action_code": allowed[0],
+            "semantic_fit": 0.5,
+        }]
+    }
+    assert engine._semantic_scores(result, allowed) == {allowed[0]: 0.5}
+
+
+def test_shared_union_keeps_best_legal_score_below_role_threshold():
+    engine = ExperienceEngine(
+        character_profile=load_character_profile(CHARACTERS, "06")
+    )
+    allowed = ["SPEECH.LISTEN.ATTEND", "SPEECH.LISTEN.ENCOURAGE"]
+    result = {
+        "shared_union_ranking": True,
+        "ranked_actions": [
+            {"action_code": "SPEECH.LISTEN.ATTEND", "semantic_fit": 0.5},
+            {"action_code": "SPEECH.LISTEN.ENCOURAGE", "semantic_fit": 0.4},
+        ],
+    }
+    assert engine._semantic_scores(result, allowed) == {
+        "SPEECH.LISTEN.ATTEND": 0.5
+    }
+
+
+def test_transition_and_departure_actions_require_real_events():
+    engine = ExperienceEngine()
+    engine.update(snapshot(face=True), 1.0, allow_model_inference=False)
+    result = engine.update(
+        snapshot(face=True, sequence=2), 2.0, allow_model_inference=False
+    )
+    assert not any(
+        code.startswith("TRANSITION.") for code in result["allowed_actions"]
+    )
+    assert "PROXIMITY.DEPARTURE.FAREWELL" not in result["allowed_actions"]
 
 def test_one_external_semantic_result_drives_three_independent_characters():
     engines = {

@@ -124,6 +124,7 @@ class VisionService:
                 for character_id in ("eous", "06", "18")
             }
         self.last_shared_model_result = None
+        self.last_single_model_failed = False
         self.audio_state_url = audio_state_url
         self.llm_image_enabled = bool(llm_image_enabled)
         experience_config = config.get("experience", {})
@@ -141,6 +142,8 @@ class VisionService:
         self.http: aiohttp.ClientSession | None = None
         self.audio_task: asyncio.Task | None = None
         self.last_decision_signature = None
+        self.last_single_signature = None
+        self.last_comparison_signature = None
         self.last_inference_at = float("-inf")
         self.inference_count = 0
         self.last_sent_action = None
@@ -274,6 +277,49 @@ class VisionService:
                         for code in previews[character_id]["allowed_actions"]:
                             if code not in union_allowed:
                                 union_allowed.append(code)
+                    comparison_signature = tuple(
+                        (
+                            character_id,
+                            previews[character_id]["session"]["phase"],
+                            tuple(previews[character_id]["allowed_actions"]),
+                        )
+                        for character_id in ("eous", "06", "18")
+                    )
+                    comparison_changed = (
+                        comparison_signature != self.last_comparison_signature
+                    )
+                    comparison_retry = (
+                        self.last_shared_model_result is None
+                        and now - self.last_inference_at >= 1.0
+                    )
+                    if comparison_changed or comparison_retry:
+                        self.last_comparison_signature = comparison_signature
+                        if not should_infer:
+                            should_infer = True
+                            self.last_decision_signature = decision_signature
+                            self.last_inference_at = now
+                            self.inference_count += 1
+                            if self.llm_image_enabled:
+                                model_frame = frame
+                                if frame.shape[1] > self.llm_image_max_width:
+                                    scale = self.llm_image_max_width / frame.shape[1]
+                                    model_frame = cv2.resize(
+                                        frame,
+                                        (
+                                            self.llm_image_max_width,
+                                            max(1, round(frame.shape[0] * scale)),
+                                        ),
+                                        interpolation=cv2.INTER_AREA,
+                                    )
+                                encoded_ok, encoded_model_frame = cv2.imencode(
+                                    ".jpg", model_frame,
+                                    [
+                                        cv2.IMWRITE_JPEG_QUALITY,
+                                        self.llm_image_jpeg_quality,
+                                    ],
+                                )
+                                if encoded_ok:
+                                    model_jpeg = encoded_model_frame.tobytes()
                     shared_result = self.last_shared_model_result
                     shared_error = None
                     if (should_infer and self.semantic_selector is not None
@@ -313,6 +359,7 @@ class VisionService:
                             shared_result = await asyncio.to_thread(
                                 self.semantic_selector, payload
                             )
+                            shared_result["shared_union_ranking"] = True
                             request_cpu_ms = round(
                                 (time.process_time() - request_cpu_started) * 1000.0, 2
                             )
@@ -332,6 +379,7 @@ class VisionService:
                             )
                         except Exception as error:
                             shared_result = None
+                            self.last_shared_model_result = None
                             shared_error = f"{type(error).__name__}: {error}"
                             print(
                                 f"[4b] seq={self.inference_count} error={shared_error}",
@@ -352,6 +400,18 @@ class VisionService:
                     else:
                         decisions = previews
                     decision = decisions[self.primary_character_id]
+                    if should_infer:
+                        print(
+                            "[decision] "
+                            + " ".join(
+                                f"{character_id}="
+                                f"{decisions[character_id].get('selection_source')}:"
+                                f"{decisions[character_id].get('selected_action')}:"
+                                f"{decisions[character_id].get('model_error') or decisions[character_id].get('rejection_reason') or '-'}"
+                                for character_id in ("eous", "06", "18")
+                            ),
+                            flush=True,
+                        )
                     comparison = {
                         "schema_version": 1,
                         "shared_perception_sequence": snapshot["sequence"],
@@ -361,12 +421,62 @@ class VisionService:
                         "characters": decisions,
                     }
                 else:
+                    preview = self.engine.update(
+                        snapshot, now, commit=False, allow_model_inference=False
+                    )
+                    single_signature = (
+                        preview["session"]["phase"],
+                        tuple(preview["allowed_actions"]),
+                    )
+                    single_retry = (
+                        self.last_single_model_failed
+                        and now - self.last_inference_at >= 1.0
+                    )
+                    if single_signature != self.last_single_signature or single_retry:
+                        self.last_single_signature = single_signature
+                        if not should_infer:
+                            should_infer = True
+                            self.last_decision_signature = decision_signature
+                            self.last_inference_at = now
+                            self.inference_count += 1
+                            if self.llm_image_enabled:
+                                model_frame = frame
+                                if frame.shape[1] > self.llm_image_max_width:
+                                    scale = self.llm_image_max_width / frame.shape[1]
+                                    model_frame = cv2.resize(
+                                        frame,
+                                        (
+                                            self.llm_image_max_width,
+                                            max(1, round(frame.shape[0] * scale)),
+                                        ),
+                                        interpolation=cv2.INTER_AREA,
+                                    )
+                                encoded_ok, encoded_model_frame = cv2.imencode(
+                                    ".jpg", model_frame,
+                                    [
+                                        cv2.IMWRITE_JPEG_QUALITY,
+                                        self.llm_image_jpeg_quality,
+                                    ],
+                                )
+                                if encoded_ok:
+                                    model_jpeg = encoded_model_frame.tobytes()
                     decision = await asyncio.to_thread(
                         self.engine.update, snapshot, now, commit=False,
                         allow_model_inference=should_infer,
                         force_model_inference=should_infer,
                         image_jpeg=model_jpeg,
+                        advance_state=False,
                     )
+                    self.last_single_model_failed = bool(decision.get("model_error"))
+                    if should_infer:
+                        print(
+                            "[decision] "
+                            f"{self.primary_character_id}="
+                            f"{decision.get('selection_source')}:"
+                            f"{decision.get('selected_action')}:"
+                            f"{decision.get('model_error') or decision.get('rejection_reason') or '-'}",
+                            flush=True,
+                        )
                 self.latest = {"status": "ready", "vision": vision, "decision": decision,
                                "audio_age_seconds": round(audio_age, 3),
                                "physical_age_seconds": (

@@ -371,6 +371,9 @@ class CandidateBuilder:
                 continue
             if code == "TOUCH.END.RELEASE" and "touch_ended" not in facts.get("events", ()):
                 continue
+            events = set(facts.get("events", ()))
+            if card.pool == "transition" and not events.intersection(card.trigger_events):
+                continue
             if code in BOUNDARY_CODES and not (
                 boundary_evidence >= float(self.thresholds.get("boundary_evidence", 0.7))
             ):
@@ -385,7 +388,7 @@ class CandidateBuilder:
                 continue
             if card.pool == "gesture" and facts["gesture"] in {"none", "unknown", ""}:
                 continue
-            if card.pool == "proximity" and session.phase != "farewell":
+            if card.pool == "proximity":
                 trend = facts.get("distance_trend", "unknown")
                 distance = facts.get("distance", "unknown")
                 if ".APPROACH." in code and trend != "approaching":
@@ -393,6 +396,10 @@ class CandidateBuilder:
                 if ".RETREAT." in code and trend != "retreating":
                     continue
                 if code == "PROXIMITY.NEAR.ENGAGE" and distance != "near":
+                    continue
+                if code == "PROXIMITY.DEPARTURE.FAREWELL" and not (
+                    session.phase == "farewell" or "user_departed" in events
+                ):
                     continue
                 if code == "PROXIMITY.SPACE.REQUEST" and not (
                     distance == "near" and boundary_evidence > 0.0
@@ -474,7 +481,7 @@ class OpenAICompatibleSelector:
             "你只评估当前场景中合法动作的语义适合度，不扮演角色。"
             "只输出单行紧凑JSON，格式必须为{\"r\":[[动作序号,整数分]],\"w\":\"场景依据\"}。"
             "动作序号是actions中的0起始位置；入选动作整数分必须为5到9。"
-            "r按分数降序且必须恰好3项（候选不足3项除外）；w最多6个汉字。"
+            "r按分数降序且必须恰好6项（候选不足6项除外）；w最多6个汉字。"
             "actions每项依次是事件动作码、行为目的、动作域、强度、相关触发事件。"
             "根据刚发生的事件和当前状态选择真正回应事件的动作，不要只按情绪或强度选择。"
             "w只能描述画面、语音或触觉依据，禁止写覆盖、人格、格式或动作码。"
@@ -494,7 +501,7 @@ class OpenAICompatibleSelector:
             "temperature": 0.3,
             # The compact wire schema keeps decode latency bounded. It is
             # normalized back to ranked_actions/reason before leaving here.
-            "max_tokens": 56,
+            "max_tokens": 72,
             "response_format": {"type": "json_object"},
             "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
@@ -556,7 +563,7 @@ class OpenAICompatibleSelector:
         compact_ranked = result.get("r")
         if isinstance(compact_ranked, list):
             ranked = []
-            for item in compact_ranked[:3]:
+            for item in compact_ranked[:6]:
                 if not isinstance(item, list) or len(item) < 2:
                     continue
                 raw_code = item[0]
@@ -627,7 +634,14 @@ class ExperienceEngine:
         now = time.monotonic() if now is None else float(now)
         facts = normalize_perception(snapshot)
         previous_facts = self._previous_facts
-        facts["events"] = sorted(self._derive_events(facts, previous_facts))
+        if (
+            not advance_state
+            and previous_facts is not None
+            and facts["source_sequence"] == previous_facts.get("source_sequence")
+        ):
+            facts["events"] = list(previous_facts.get("events", ()))
+        else:
+            facts["events"] = sorted(self._derive_events(facts, previous_facts))
         if advance_state:
             self.session.update(facts, now, self.character["thresholds"])
             self.runtime_state.update(facts, now, self.character)
@@ -803,13 +817,22 @@ class ExperienceEngine:
 
     def _semantic_scores(self, result: dict, allowed: list[str]) -> dict[str, float]:
         scores = {}
+        legal_ranked = {}
         threshold = self.character["thresholds"]["response_confidence"]
+        sole_allowed = allowed[0] if len(allowed) == 1 else None
         for item in result.get("ranked_actions", []) if isinstance(result, dict) else []:
             code = str(item.get("action_code", ""))
             if code in allowed:
                 value = min(1.0, max(0.0, float(item.get("semantic_fit", 0.0))))
-                if value >= threshold:
+                legal_ranked[code] = max(value, legal_ranked.get(code, 0.0))
+                # Shared ranking is relative to the union of all three roles.
+                # A role-specific threshold must not reject the role's only
+                # legal action when 4B explicitly included it in that ranking.
+                if value >= threshold or code == sole_allowed:
                     scores[code] = value
+        if not scores and result.get("shared_union_ranking") and legal_ranked:
+            code = max(legal_ranked, key=legal_ranked.get)
+            scores[code] = legal_ranked[code]
         legacy = str(result.get("action_code", "")) if isinstance(result, dict) else ""
         if legacy in allowed and legacy not in scores:
             value = min(1.0, max(0.0, float(result.get("confidence", 1.0))))
